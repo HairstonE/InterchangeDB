@@ -34,6 +34,12 @@ checker has teeth.
 | SnapshotIsolation       | PASS             | **PASS**             | FAIL (write skew — expected) |
 | ReadCommitted           | **PASS**         | FAIL (lost update — expected) | FAIL |
 
+NOTE (as-built deviation, 2026-11-09): the driver asserts the PASS cells on
+the *random storm* histories but owns every guaranteed-FAIL cell with the
+*deterministic E3 scenarios* instead — a random storm cannot promise a
+specific anomaly occurs, so its FAIL-side cells are print-only in
+`scripts/elle_check.sh`.
+
 ## Steps
 
 ### E0 — Format spike (de-risks everything)

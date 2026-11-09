@@ -17,6 +17,7 @@
 //! - `workload` — seeded op streams. `equivalence` — the differential helper.
 
 pub mod disk;
+pub mod elle;
 pub mod engine;
 pub mod equivalence;
 pub mod faults;

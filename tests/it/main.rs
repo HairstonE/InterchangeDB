@@ -38,6 +38,7 @@ mod derived_table_test;
 mod deterministic_test;
 mod disk_manager_conformance;
 mod dst_recovery_test;
+mod elle_history_test;
 mod engine_conformance;
 mod explain_goldens;
 mod fault_injection_test;

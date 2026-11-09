@@ -100,6 +100,25 @@ presumed a harness bug — it is potentially a real MVCC bug and becomes
 the top priority. The E0 teeth check (known-bad history must be flagged)
 exists so a clean verdict is credible.
 
-## E0 findings
+## E0 findings (2026-11-09)
 
-(Recorded after the spike runs.)
+Spike ran against elle-cli 0.1.11 (zip sha256
+`9d3c72eaf3ccc4d0c7dc1da710264dee01f03af58c9fa177fec3f78ff5af1779`),
+Java 23, on three hand-written histories. All format unknowns are locked:
+
+- **Format: JSON works directly** — a single JSON array of op maps,
+  `{"index": n, "process": p, "type": "invoke|ok|fail", "value": [...]}`;
+  micro-ops encode as `["append", key, val]` and `["r", key, list]`
+  (`null` for the list in invoke events). No EDN needed.
+- **Invocation:** `java -jar elle-cli-<v>-standalone.jar -m list-append
+  -f json -c <model> <file>`; output is `<file>\ttrue|false|unknown`.
+  Models verified: `read-committed`, `snapshot-isolation`, `serializable`.
+- **Verdicts: 9/9 cells matched prediction.** Clean history: true at all
+  three models. Lost-update history (two txns read `[1]`, both append,
+  final read `[1,2,3]`): true at read-committed, false at
+  snapshot-isolation — the exact model-sensitivity the RC matrix row
+  needs. Write-skew history (T1 reads k1 appends k2, T2 reads k2 appends
+  k1): true at snapshot-isolation, false at serializable — the SI row's
+  expected-FAIL cell.
+- Java 21+ is required by the bundled Jepsen (documented in elle-cli's
+  README); the driver script must check `java -version`.

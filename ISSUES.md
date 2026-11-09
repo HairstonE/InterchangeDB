@@ -20,6 +20,7 @@ Effort: S (hours), M (1-2 days), L (several days), XL (week+).
 | #    | Item                                                                                                                                                      | Sev  | Effort | Status |
 | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ------ | ------ |
 | Q-23 | Plan-vs-code checkbox audit. Walk every `[x]` in `plan.md`, verify against code, downgrade overstated ones. Cost: hours. Value: removes credibility risk. | High | M      | Open   |
+| Q-36 | B-tree leaf split gated on entry count, not bytes: cumulative value growth on a hot leaf overflows the 4096-byte page and panics (`page_layout.rs:451` slice OOB; split gate `node.rs:466-477`). Deterministic repro: Elle list-append storm, 8 keys, ≥30 txns/thread (2026-11-09). Reachable by any value-growing workload; Q-16's guard caps only a single value. Fix: `needs_split`/`is_safe_for_insert` account a byte budget; regression test distilled from the repro. Was the "byte-aware leaf split" lever in `docs/plan-tpch.md`. | High | M      | Open   |
 
 Future-work candidates are not tracked here until adopted. They live
 with their subject: swappable-seam extractions in

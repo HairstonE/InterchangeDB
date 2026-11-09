@@ -105,6 +105,20 @@ impl<E: StorageEngine> Database<E> {
         Self::open_inner(data_dir, engine, policy, crate::wal::SyncMode::Durable)
     }
 
+    /// Open with both an explicit isolation level and an explicit
+    /// [`crate::wal::SyncMode`]. The two single-axis constructors above each
+    /// fix the other axis at its default; harnesses that sweep isolation
+    /// levels under `NoSync` (e.g. the Elle history generators, whose subject
+    /// is isolation, not crash durability) need both free.
+    pub fn open_with_isolation_and_sync_mode(
+        data_dir: &Path,
+        engine: E,
+        policy: Arc<dyn IsolationPolicy>,
+        sync_mode: crate::wal::SyncMode,
+    ) -> Result<Self> {
+        Self::open_inner(data_dir, engine, policy, sync_mode)
+    }
+
     fn open_inner(
         data_dir: &Path,
         engine: E,

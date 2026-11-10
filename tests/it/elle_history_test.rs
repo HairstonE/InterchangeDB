@@ -13,6 +13,17 @@
 //! constructor combined a custom `IsolationPolicy` with `NoSync`) with
 //! `MemoryDiskManager` — matches the test-tier convention: durability is not
 //! under test, so no fsync cost should dilute the timing numbers below.
+//!
+//! WHY the storm driver is generic over `StorageEngine` (ported from the
+//! Q-37 investigation's D1 unit): Q-37 is a B-tree-specific SI escape, and
+//! the fastest way to confirm "specific to the B-tree" is to run the
+//! identical workload, unmodified, against an engine with no buffer-pool /
+//! eviction concept at all (`LsmEngine`) and see whether it stays clean —
+//! same principle as the matrix-first rule (one workload, many configs,
+//! never copy the test). `elle_generate_si_history_btree_no_eviction` and
+//! `elle_generate_si_history_lsm` below are the two extra discriminators
+//! this bought; `ELLE_RUN_ID` lets an external driver repeat any of them
+//! into distinct output files/seeds without clobbering a prior run's history.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -23,6 +34,7 @@ use interchangedb::buffer::BufferPoolManager;
 use interchangedb::common::{Error, Result};
 use interchangedb::database::Database;
 use interchangedb::engines::btree::BTreeEngine;
+use interchangedb::engines::lsm::LsmEngine;
 use interchangedb::storage::{MemoryDiskManager, StorageEngine};
 use interchangedb::txn::{TxnId, TxnMode};
 use interchangedb::wal::SyncMode;
@@ -90,8 +102,9 @@ fn decode_list(bytes: &[u8]) -> Vec<i64> {
 }
 
 /// Reads key's list within `txn_id`; a missing key is an empty list (no
-/// append has landed yet).
-fn read_list(db: &Database<BTreeEngine>, txn_id: TxnId, key: u64) -> Vec<i64> {
+/// append has landed yet). Generic over the storage engine (Q-37 D1): the
+/// workload itself must not care whether it is driving a B-tree or an LSM.
+fn read_list<E: StorageEngine>(db: &Database<E>, txn_id: TxnId, key: u64) -> Vec<i64> {
     match db.txn_get(txn_id, &elle_key(key)).unwrap() {
         Some(bytes) => decode_list(&bytes),
         None => Vec::new(),
@@ -124,7 +137,12 @@ fn read_list(db: &Database<BTreeEngine>, txn_id: TxnId, key: u64) -> Vec<i64> {
 /// the lock is taken, and first-committer-wins at commit — not this lock —
 /// remains the guard under test. The lock here only serializes the RMW's
 /// write ordering, which SI's own commit-time check already serializes.
-fn append_atomic(db: &Database<BTreeEngine>, txn_id: TxnId, key: u64, val: i64) -> Result<MicroOp> {
+fn append_atomic<E: StorageEngine>(
+    db: &Database<E>,
+    txn_id: TxnId,
+    key: u64,
+    val: i64,
+) -> Result<MicroOp> {
     let handle = db.txn_engine_handle(txn_id)?;
     handle.lock_for_write(&elle_key(key))?;
     let mut list = read_list(db, txn_id, key);
@@ -160,7 +178,11 @@ fn invoke_ops_for(plan: &[PlannedOp]) -> Vec<MicroOp> {
 /// `txn_put` conflict error to the caller (`run_txn` sorts definite-abort
 /// errors from programmer bugs); any other panic path is upstream of this
 /// function.
-fn run_ops(db: &Database<BTreeEngine>, txn_id: TxnId, plan: &[PlannedOp]) -> Result<Vec<MicroOp>> {
+fn run_ops<E: StorageEngine>(
+    db: &Database<E>,
+    txn_id: TxnId,
+    plan: &[PlannedOp],
+) -> Result<Vec<MicroOp>> {
     assert!(!plan.is_empty(), "a transaction must have at least one op");
     let mut completed = Vec::with_capacity(plan.len() * 2);
     for op in plan {
@@ -191,8 +213,8 @@ fn run_ops(db: &Database<BTreeEngine>, txn_id: TxnId, plan: &[PlannedOp]) -> Res
 /// chosen as victim", a normal designed outcome, not a bug). The two hand-
 /// sequenced E3 scenarios never trigger it (no lock cycles), but the storm's
 /// 5 threads crossing 8 shared keys did. Same family, same handling.
-fn run_txn(
-    db: &Database<BTreeEngine>,
+fn run_txn<E: StorageEngine>(
+    db: &Database<E>,
     recorder: &HistoryRecorder,
     process: u32,
     plan: Vec<PlannedOp>,
@@ -215,14 +237,37 @@ fn run_txn(
     }
 }
 
-/// Fresh BTree-backed DB at `policy`'s isolation level: in-memory disk, no
+/// Fresh BTree-backed DB at `policy`'s isolation level, with an explicit
+/// buffer-pool `pool_size` (Q-37 D1 eviction-hypothesis knob, ported): a
+/// small pool (the historical default, 64) lets the storm's hot pages
+/// contend for frames and evict; a pool sized past the storm's total page
+/// footprint makes eviction structurally impossible, so a clean/dirty flip
+/// between the two pool sizes would implicate eviction specifically rather
+/// than the B-tree or lock manager in the abstract. In-memory disk, no
 /// fsync — durability is not under test here (test-tier convention).
-fn fresh_db(
+fn fresh_db_btree(
     policy: std::sync::Arc<dyn interchangedb::txn::isolation::IsolationPolicy>,
+    pool_size: usize,
 ) -> (Database<BTreeEngine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let bpm = BufferPoolManager::new(64, MemoryDiskManager::new());
+    let bpm = BufferPoolManager::new(pool_size, MemoryDiskManager::new());
     let engine = BTreeEngine::new(bpm).unwrap();
+    let db =
+        Database::open_with_isolation_and_sync_mode(dir.path(), engine, policy, SyncMode::NoSync)
+            .unwrap();
+    (db, dir)
+}
+
+/// Fresh LSM-backed DB at `policy`'s isolation level (Q-37 D1 engine-seam
+/// discriminator, ported): `LsmEngine` has no buffer pool / eviction concept
+/// at all — it owns its memtable + SSTables directly on `dir` — so a clean
+/// history here while the B-tree fails would place the bug above the engine
+/// seam (lock manager / MVCC), not inside BPM eviction or the B-tree itself.
+fn fresh_db_lsm(
+    policy: std::sync::Arc<dyn interchangedb::txn::isolation::IsolationPolicy>,
+) -> (Database<LsmEngine>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmEngine::new(dir.path()).unwrap();
     let db =
         Database::open_with_isolation_and_sync_mode(dir.path(), engine, policy, SyncMode::NoSync)
             .unwrap();
@@ -350,9 +395,11 @@ fn gen_plan(
 /// Runs the storm against `db`/`recorder` with `PROCESS_COUNT` worker
 /// threads (= Elle processes) sharing one `KeyWindow`, each a
 /// deterministically seeded generator over `txns_per_thread` transactions.
-/// Returns (committed, aborted) totals.
-fn run_storm(
-    db: &Database<BTreeEngine>,
+/// Returns (committed, aborted) totals. Generic over `E` (Q-37 D1, ported):
+/// the exact same interleaving-sensitive driver runs unmodified against any
+/// `StorageEngine`.
+fn run_storm<E: StorageEngine>(
+    db: &Database<E>,
     recorder: &HistoryRecorder,
     base_seed: u64,
     txns_per_thread: usize,
@@ -386,6 +433,21 @@ fn run_storm(
     })
 }
 
+/// WHY (Q-37 D1, ported): an external driver sets `ELLE_RUN_ID` to get a
+/// distinct output file and RNG seed offset per repeated run of one of the
+/// new engine-discriminator generators below, so N runs land in N separate
+/// history files instead of overwriting one. Defaults to 0 so every test
+/// here is still runnable bare. Not used by the two original generators
+/// (`elle_generate_si_history`/`elle_generate_rc_history`) — their output
+/// filenames are matched literally by `scripts/elle_check.sh`'s verdict
+/// matrix and must stay fixed.
+fn run_id() -> u64 {
+    std::env::var("ELLE_RUN_ID")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
 /// GOAL: generate a large randomized SI history that elle-cli's matrix row
 /// expects to come back PASS at `read-committed` and `snapshot-isolation`,
 /// FAIL only at `serializable` (write skew is SI's documented gap).
@@ -393,11 +455,12 @@ fn run_storm(
 /// txns; the recorder's own real-time ordering guarantee (see testkit::elle
 /// module docs) is what makes the resulting history sound to feed Elle.
 /// `#[ignore]`: this is a storm, not a fast conformance check — E4's driver
-/// script runs it on demand.
+/// script runs it on demand. B-tree, pool=64 (the historical default) — the
+/// baseline the two Q-37 D1 discriminators below compare against.
 #[test]
 #[ignore]
 fn elle_generate_si_history() {
-    let (db, _dir) = fresh_db(testkit::isolation::si());
+    let (db, _dir) = fresh_db_btree(testkit::isolation::si(), 64);
     let recorder = HistoryRecorder::new();
 
     let started = Instant::now();
@@ -416,6 +479,68 @@ fn elle_generate_si_history() {
     );
 }
 
+/// GOAL (Q-37 D1 — eviction discriminator, ported): identical SI storm
+/// against the B-tree, but with the pool sized so large (100,000 frames)
+/// that eviction can never occur — the storm's total page footprint is
+/// nowhere close to that many pages. Clean here while the baseline above
+/// fails would implicate eviction (Q-30/Q-35 family); still failing rules
+/// eviction out. `ELLE_RUN_ID` lets a driver repeat this into distinct files.
+#[test]
+#[ignore]
+fn elle_generate_si_history_btree_no_eviction() {
+    let (db, _dir) = fresh_db_btree(testkit::isolation::si(), 100_000);
+    let recorder = HistoryRecorder::new();
+    let run = run_id();
+
+    let started = Instant::now();
+    let (committed, aborted) = run_storm(&db, &recorder, 0x5200_0000 + run, TXNS_PER_THREAD);
+    let elapsed = started.elapsed();
+
+    std::fs::create_dir_all("target/elle/histories").unwrap();
+    recorder
+        .write_json(Path::new(&format!(
+            "target/elle/histories/si-storm-btree-no-eviction-{run}.json"
+        )))
+        .unwrap();
+
+    eprintln!(
+        "elle si-storm-btree-no-eviction run={run}: elapsed={elapsed:?} txns={} committed={committed} aborted={aborted} events={}",
+        PROCESS_COUNT as usize * TXNS_PER_THREAD,
+        recorder.event_count()
+    );
+}
+
+/// GOAL (Q-37 D1 — engine-seam discriminator, ported): identical SI storm
+/// against `LsmEngine` instead of `BTreeEngine`. LSM has no buffer pool /
+/// eviction concept at all. Also failing here would place the bug above the
+/// storage-engine seam (lock manager / MVCC); clean here while the B-tree
+/// fails confines it to the B-tree/BPM cone. `ELLE_RUN_ID` lets a driver
+/// repeat this into distinct files.
+#[test]
+#[ignore]
+fn elle_generate_si_history_lsm() {
+    let (db, _dir) = fresh_db_lsm(testkit::isolation::si());
+    let recorder = HistoryRecorder::new();
+    let run = run_id();
+
+    let started = Instant::now();
+    let (committed, aborted) = run_storm(&db, &recorder, 0x5300_0000 + run, TXNS_PER_THREAD);
+    let elapsed = started.elapsed();
+
+    std::fs::create_dir_all("target/elle/histories").unwrap();
+    recorder
+        .write_json(Path::new(&format!(
+            "target/elle/histories/si-storm-lsm-{run}.json"
+        )))
+        .unwrap();
+
+    eprintln!(
+        "elle si-storm-lsm run={run}: elapsed={elapsed:?} txns={} committed={committed} aborted={aborted} events={}",
+        PROCESS_COUNT as usize * TXNS_PER_THREAD,
+        recorder.event_count()
+    );
+}
+
 /// GOAL: generate the matching randomized RC history — same workload shape,
 /// different isolation policy — so the verdict matrix's RC row (PASS at
 /// read-committed, FAIL at snapshot-isolation and serializable) is checked
@@ -425,7 +550,7 @@ fn elle_generate_si_history() {
 #[test]
 #[ignore]
 fn elle_generate_rc_history() {
-    let (db, _dir) = fresh_db(testkit::isolation::read_committed());
+    let (db, _dir) = fresh_db_btree(testkit::isolation::read_committed(), 64);
     let recorder = HistoryRecorder::new();
 
     let started = Instant::now();
@@ -463,7 +588,7 @@ fn elle_generate_rc_history() {
 fn elle_scenario_si_write_skew() {
     const K1: u64 = 1;
     const K2: u64 = 2;
-    let (db, _dir) = fresh_db(testkit::isolation::si());
+    let (db, _dir) = fresh_db_btree(testkit::isolation::si(), 64);
     let recorder = HistoryRecorder::new();
 
     run_txn(
@@ -540,7 +665,7 @@ fn elle_scenario_si_write_skew() {
 #[test]
 fn elle_scenario_rc_lost_update() {
     const K1: u64 = 1;
-    let (db, _dir) = fresh_db(testkit::isolation::read_committed());
+    let (db, _dir) = fresh_db_btree(testkit::isolation::read_committed(), 64);
     let recorder = HistoryRecorder::new();
 
     run_txn(&db, &recorder, 0, vec![PlannedOp::Append(K1, 1)]);

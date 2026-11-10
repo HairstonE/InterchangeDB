@@ -148,8 +148,10 @@ run_elle_check() {
   # Output ends in true/false/unknown, preceded by filename and tab.
   # elle-cli exits NONZERO when the history is invalid — that is a verdict,
   # not a tool failure, so the exit code must not abort the script here.
+  # -s 30000: cycle-search timeout in ms (default 1000 returns "unknown" on
+  # our ~2500-txn storms; found during Q-39 prototyping).
   local output
-  output=$(java -jar "$ELLE_JAR" -m list-append -f json -c "$model" "$history_file" 2>&1) || true
+  output=$(java -jar "$ELLE_JAR" -m list-append -f json -c "$model" -s 30000 "$history_file" 2>&1) || true
 
   # Extract the verdict from the line naming this history file (format:
   # "<file> \t <verdict>", padding spaces around the tab). Matching on the

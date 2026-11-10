@@ -197,7 +197,8 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
         let values = self.validate_and_default(values)?;
         let pk_encoded = self.encode_pk(&values)?;
         // No-op for raw engines; Phase 10's TxnEngine acquires X-lock here.
-        self.engine.lock_for_write(&pk_encoded)?;
+        self.engine
+            .lock_for_write(&self.row_lock_key(&pk_encoded))?;
         let column_types = self.column_types_vec();
         let ctx = LayoutCtx {
             column_types: &column_types,
@@ -229,7 +230,8 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
     pub fn upsert(&self, values: &[Value]) -> Result<()> {
         let values = self.validate_and_default(values)?;
         let pk_encoded = self.encode_pk(&values)?;
-        self.engine.lock_for_write(&pk_encoded)?;
+        self.engine
+            .lock_for_write(&self.row_lock_key(&pk_encoded))?;
         let column_types = self.column_types_vec();
         let ctx = LayoutCtx {
             column_types: &column_types,
@@ -254,7 +256,8 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
     pub fn update_by_pk(&self, pk_values: &[Value], new_values: &[Value]) -> Result<()> {
         let new_values = self.validate_and_default(new_values)?;
         let pk_encoded = self.encode_pk_components(pk_values)?;
-        self.engine.lock_for_write(&pk_encoded)?;
+        self.engine
+            .lock_for_write(&self.row_lock_key(&pk_encoded))?;
         let column_types = self.column_types_vec();
         let ctx = LayoutCtx {
             column_types: &column_types,
@@ -285,7 +288,8 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
             check_value_bounds_one(&self.schema, *col_idx, new_val)?;
         }
         let pk_encoded = self.encode_pk_components(pk_values)?;
-        self.engine.lock_for_write(&pk_encoded)?;
+        self.engine
+            .lock_for_write(&self.row_lock_key(&pk_encoded))?;
         let column_types = self.column_types_vec();
         let ctx = LayoutCtx {
             column_types: &column_types,
@@ -334,7 +338,8 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
     /// Idempotent delete: `Ok(())` whether the row existed or not.
     pub fn delete_by_pk(&self, pk_values: &[Value]) -> Result<()> {
         let pk_encoded = self.encode_pk_components(pk_values)?;
-        self.engine.lock_for_write(&pk_encoded)?;
+        self.engine
+            .lock_for_write(&self.row_lock_key(&pk_encoded))?;
         let column_types = self.column_types_vec();
         let ctx = LayoutCtx {
             column_types: &column_types,
@@ -401,6 +406,27 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
         check_value_bounds(&self.schema, &values)?;
         check_pk_not_null(&self.schema, &values)?;
         Ok(values)
+    }
+
+    /// Lock token for the row at `pk_encoded` — MUST match the storage key
+    /// `RowLayout::put_row`/`get_row`/etc. actually read and write
+    /// (`[table_id_be:4][pk_encoded]`, see `layout::row::make_row_key`).
+    ///
+    /// NOTE (deviation found while hardening Q-39, M1): this used to lock
+    /// bare `pk_encoded` — missing the `table_id` prefix the layout writes
+    /// under. Two different tables whose PK encodings happened to collide
+    /// byte-for-byte would therefore share a lock (harmless over-locking,
+    /// never under-locking, so it never broke MVCC ordering), but it did
+    /// violate `TxnEngine::put`/`delete`'s new debug_assert that the caller
+    /// holds the X-lock on the EXACT key being written. Duplicates
+    /// `make_row_key`'s format rather than threading a `DataLayout` method
+    /// through, since `RowLayout` is the only impl today; revisit when
+    /// `ColumnLayout` (Phase 19) lands with a different physical key shape.
+    fn row_lock_key(&self, pk_encoded: &[u8]) -> Vec<u8> {
+        let mut key = Vec::with_capacity(4 + pk_encoded.len());
+        key.extend_from_slice(&self.schema.table_id.0.to_be_bytes());
+        key.extend_from_slice(pk_encoded);
+        key
     }
 
     /// Extract PK columns from a full-row value vector and encode them.

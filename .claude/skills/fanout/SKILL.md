@@ -43,6 +43,14 @@ verifies independently, and explains everything that landed.
    timeout (600000ms) and never end the turn to "wait" for a backgrounded
    build — a turn that ends waiting delivers no report and must be
    manually resumed (this stalled 3/3 units on 2026-11-09).
+   The root mechanism: any command exceeding the 600s foreground ceiling
+   is AUTO-BACKGROUNDED by the harness, and the agent then tends to end
+   its turn waiting. So spec CHUNKING, not patience: split long work into
+   sequential commands that each finish well under 600s (per-run test
+   invocations instead of loops; `cargo build --release` as its own
+   command before timed runs — if it times out, re-run it: incremental
+   compilation resumes where it stopped; per-crate test splits when a
+   whole-workspace run is near the ceiling).
 4. **Poll, don't just wait.** For units running longer than a few
    minutes, send the agent a progress-check message at intervals
    (current step, done/remaining, blockers) and relay meaningful updates

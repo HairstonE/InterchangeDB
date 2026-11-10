@@ -5,6 +5,7 @@
 use std::ops::{Bound, RangeBounds};
 
 use crate::buffer::{BufferPoolManager, PageReadGuard, PageWriteGuard};
+use crate::common::config::PAGE_SIZE;
 use crate::common::{Error, PageId, Result};
 
 use super::context::Context;
@@ -279,6 +280,31 @@ impl<'a> BTree<'a> {
             return Ok(false);
         }
 
+        // Q-36: if the new entry would overflow the page AND lands strictly
+        // between two existing entries, no split afterward can isolate it —
+        // a contiguous 2-way split can only ever put an interior entry on
+        // one side or the other, never alone. Pre-split the still-valid
+        // leaf exactly at the insertion boundary instead: splitting a leaf
+        // that already fits, at ANY point, always leaves both halves
+        // fitting too (each half's bytes can only shrink relative to a
+        // leaf that already fit, and the extra per-half header is covered
+        // by the same slack that made the original fit). Then retry the
+        // insert from the root — it lands in one of the two smaller
+        // leaves, where it's no longer interior.
+        let insert_index = leaf.find_insert_index(key);
+        let new_entry_bytes = 4 + key.len() + value.len();
+        let would_overflow = leaf.encoded_size() + new_entry_bytes > PAGE_SIZE;
+        let lands_interior = insert_index > 0 && insert_index < leaf.physical_size();
+        if would_overflow && lands_interior {
+            let split =
+                self.split_leaf_ctx(&mut leaf, leaf_page_id, &mut leaf_guard, insert_index)?;
+            drop(leaf_guard);
+            let result = self.propagate_split_up_ctx(ctx, split);
+            ctx.release_ancestors(); // guarantee no locks held into the retry below
+            result?;
+            return self.insert(key, value);
+        }
+
         leaf.insert(key.to_vec(), value.to_vec());
 
         // No split needed — release ancestors and write back.
@@ -288,14 +314,17 @@ impl<'a> BTree<'a> {
             return Ok(true);
         }
 
-        // Split needed — split the leaf using the held guard.
-        let split = self.split_leaf_ctx(&mut leaf, leaf_page_id, &mut leaf_guard)?;
+        // Split needed — split the leaf using the held guard. The entry
+        // that overflowed it is guaranteed not to be strictly interior
+        // (handled above), so `safe_split_index` always finds a fitting cut.
+        let mid = leaf.safe_split_index();
+        let split = self.split_leaf_ctx(&mut leaf, leaf_page_id, &mut leaf_guard, mid)?;
 
         // Propagate split up through held ancestor guards.
         self.propagate_split_up_ctx(ctx, split)
     }
 
-    /// Split a leaf node using a held write guard.
+    /// Split a leaf node at `mid` using a held write guard.
     ///
     /// Modifies `leaf` in place (keeps left half), creates a new right leaf,
     /// and writes both. Returns split info for parent insertion.
@@ -304,9 +333,8 @@ impl<'a> BTree<'a> {
         leaf: &mut LeafNode,
         leaf_page_id: PageId,
         leaf_guard: &mut PageWriteGuard<'a>,
+        mid: usize,
     ) -> Result<SplitResult> {
-        let mid = leaf.physical_size() / 2;
-
         debug_assert!(mid > 0);
         debug_assert!(mid < leaf.physical_size());
 
@@ -355,6 +383,20 @@ impl<'a> BTree<'a> {
         debug_assert!(!leaf.keys.is_empty());
         debug_assert!(leaf.keys.last().unwrap().as_slice() < separator.as_slice());
 
+        // `mid` is either `safe_split_index()` (searched to fit) or the
+        // exact insertion boundary of a pre-split on a still-valid leaf
+        // (provably fits, see `insert_into_leaf`) — assert it, don't trust
+        // it silently, since a violation means a corrupt page is about to
+        // be written.
+        debug_assert!(
+            !leaf.needs_split(),
+            "leaf split left half still over budget"
+        );
+        debug_assert!(
+            !right_leaf.needs_split(),
+            "leaf split right half still over budget"
+        );
+
         // Write both leaves.
         encode_leaf_node(leaf, leaf_guard.as_mut_slice());
         {
@@ -401,6 +443,24 @@ impl<'a> BTree<'a> {
         debug_assert_eq!(internal.keys.len(), internal.children.len());
         debug_assert_eq!(right_internal.keys.len(), right_internal.children.len());
 
+        // NOTE (Q-36 scope decision): `InternalNode::needs_split`/
+        // `is_safe_for_insert` are byte-aware (see node.rs), but — unlike
+        // leaves — this split point is still the plain entry-count
+        // midpoint, with no `safe_split_index` search and no pre-split
+        // guard for a key landing strictly interior. Separator keys are
+        // leaves' first keys after a split, not independently user-grown
+        // values (no list-append analogue), and no repro exercises a key
+        // large enough to trigger this; deferred rather than ported
+        // speculatively. Asserted, not silently trusted, in the meantime.
+        debug_assert!(
+            !internal.needs_split(),
+            "internal split left half still over budget"
+        );
+        debug_assert!(
+            !right_internal.needs_split(),
+            "internal split right half still over budget"
+        );
+
         // Write both.
         encode_internal_node(internal, parent_guard.as_mut_slice());
         {
@@ -431,9 +491,7 @@ impl<'a> BTree<'a> {
                     let old_root_id = parent_guard.page_id();
                     internal.insert_separator(split.separator_key, split.new_page_id);
 
-                    let needs_split = internal.keys.len() as u16 > internal.header.max_size;
-
-                    if !needs_split {
+                    if !internal.needs_split() {
                         // Parent absorbed the separator. Done.
                         encode_internal_node(&internal, parent_guard.as_mut_slice());
                         return Ok(true);
@@ -634,30 +692,45 @@ impl<'a> BTree<'a> {
             .ok_or_else(|| Error::StorageCorrupted("Leaf not found in parent".into()))?;
 
         // Try redistribute from left sibling.
+        //
+        // Q-36: stealing one entry is normally harmless, but a byte-heavy
+        // entry landing on an already-near-full destination can overflow
+        // it just like a merge can — check before committing, and fall
+        // through (to the right sibling, then merge/no-op) if so.
         if child_index > 0 {
             let left_page_id = parent.child_at(child_index - 1);
             let left_leaf = self.read_leaf(left_page_id)?;
             if left_leaf.is_safe_for_delete() {
-                return self.redistribute_leaf_from_left_ctx(
-                    &mut parent_guard,
-                    child_index,
-                    left_page_id,
-                    leaf_page_id,
-                );
+                let moved_key = left_leaf.keys.last().unwrap();
+                let moved_value = left_leaf.values.last().unwrap();
+                let this_leaf = self.read_leaf(leaf_page_id)?;
+                if !this_leaf.would_overflow_receiving(moved_key, moved_value) {
+                    return self.redistribute_leaf_from_left_ctx(
+                        &mut parent_guard,
+                        child_index,
+                        left_page_id,
+                        leaf_page_id,
+                    );
+                }
             }
         }
 
-        // Try redistribute from right sibling.
+        // Try redistribute from right sibling (same Q-36 check).
         if child_index < parent.children.len() - 1 {
             let right_page_id = parent.child_at(child_index + 1);
             let right_leaf = self.read_leaf(right_page_id)?;
             if right_leaf.is_safe_for_delete() {
-                return self.redistribute_leaf_from_right_ctx(
-                    &mut parent_guard,
-                    child_index,
-                    leaf_page_id,
-                    right_page_id,
-                );
+                let moved_key = &right_leaf.keys[0];
+                let moved_value = &right_leaf.values[0];
+                let this_leaf = self.read_leaf(leaf_page_id)?;
+                if !this_leaf.would_overflow_receiving(moved_key, moved_value) {
+                    return self.redistribute_leaf_from_right_ctx(
+                        &mut parent_guard,
+                        child_index,
+                        leaf_page_id,
+                        right_page_id,
+                    );
+                }
             }
         }
 
@@ -684,11 +757,27 @@ impl<'a> BTree<'a> {
         }
 
         // Merge with a sibling. Parent guard is used to update parent.
+        //
+        // Q-36: two byte-heavy siblings, each below min_size by entry count
+        // (that's how we got here — neither was safe_for_delete), can still
+        // together exceed a page. If so, skip the merge rather than corrupt
+        // the combined page on write — the leaf stays a little under
+        // min_size, same as the already-accepted no-siblings case above.
         if has_left {
             let left_page_id = parent.child_at(child_index - 1);
+            let left_leaf = self.read_leaf(left_page_id)?;
+            let this_leaf = self.read_leaf(leaf_page_id)?;
+            if left_leaf.would_overflow_merged_with(&this_leaf) {
+                return Ok(());
+            }
             self.merge_leaves_ctx(&mut parent_guard, child_index, left_page_id, leaf_page_id)?;
         } else {
             let right_page_id = parent.child_at(child_index + 1);
+            let this_leaf = self.read_leaf(leaf_page_id)?;
+            let right_leaf = self.read_leaf(right_page_id)?;
+            if this_leaf.would_overflow_merged_with(&right_leaf) {
+                return Ok(());
+            }
             self.merge_leaves_ctx(
                 &mut parent_guard,
                 child_index + 1,
@@ -926,10 +1015,17 @@ impl<'a> BTree<'a> {
             .ok_or_else(|| Error::StorageCorrupted("Internal node not found in parent".into()))?;
 
         // Try redistribute from left sibling.
+        //
+        // Q-36: the entry that moves down is the parent's *current*
+        // separator at this boundary (see `redistribute_internal_from_left_ctx`),
+        // not anything from `left` itself — check it against `node` (still
+        // live here) before committing, same reasoning as the leaf gate.
         if child_index > 0 {
             let left_page_id = parent.child_at(child_index - 1);
             let left = self.read_internal(left_page_id)?;
-            if left.is_safe_for_delete() {
+            if left.is_safe_for_delete()
+                && !node.would_overflow_receiving(parent.key_at(child_index))
+            {
                 drop(node);
                 drop(node_guard);
                 return self.redistribute_internal_from_left_ctx(
@@ -941,11 +1037,13 @@ impl<'a> BTree<'a> {
             }
         }
 
-        // Try redistribute from right sibling.
+        // Try redistribute from right sibling (same Q-36 check).
         if child_index < parent.children.len() - 1 {
             let right_page_id = parent.child_at(child_index + 1);
             let right = self.read_internal(right_page_id)?;
-            if right.is_safe_for_delete() {
+            if right.is_safe_for_delete()
+                && !node.would_overflow_receiving(parent.key_at(child_index + 1))
+            {
                 drop(node);
                 drop(node_guard);
                 return self.redistribute_internal_from_right_ctx(
@@ -966,15 +1064,30 @@ impl<'a> BTree<'a> {
             return self.rebalance_internal_ctx(parent_guard, ctx);
         }
 
-        // Cannot redistribute — must merge.
-        drop(node);
-        drop(node_guard);
-
+        // Cannot redistribute — must merge, unless the combined page would
+        // overflow (Q-36: long separator keys, same reasoning as the leaf
+        // merge gate above). Check with `node` still live, before dropping it.
         if has_left {
             let left_page_id = parent.child_at(child_index - 1);
+            let left = self.read_internal(left_page_id)?;
+            if left.would_overflow_merged_with(&node) {
+                drop(node);
+                drop(node_guard);
+                return Ok(());
+            }
+            drop(node);
+            drop(node_guard);
             self.merge_internals_ctx(&mut parent_guard, child_index, left_page_id, node_page_id)?;
         } else {
             let right_page_id = parent.child_at(child_index + 1);
+            let right = self.read_internal(right_page_id)?;
+            if node.would_overflow_merged_with(&right) {
+                drop(node);
+                drop(node_guard);
+                return Ok(());
+            }
+            drop(node);
+            drop(node_guard);
             self.merge_internals_ctx(
                 &mut parent_guard,
                 child_index + 1,

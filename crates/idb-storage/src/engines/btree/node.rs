@@ -3,6 +3,7 @@
 //! Defines the in-memory representation of internal and leaf nodes.
 //! These are deserialized from pages for manipulation, then serialized back.
 
+use crate::common::config::PAGE_SIZE;
 use crate::common::PageId;
 
 /// Maximum number of tombstones per leaf node.
@@ -224,9 +225,51 @@ impl InternalNode {
         self.children.iter().position(|&c| c == child)
     }
 
-    /// Check if this node is safe for insert (won't split).
+    /// Bytes this node's header + current entries would occupy when encoded
+    /// (mirrors `encode_internal_node`'s layout: each entry is key_len(2) +
+    /// key + child_page_id(4), including the unused key at index 0).
+    ///
+    /// Separator keys come straight from user keys (a leaf's first key after
+    /// a split) with no length cap of their own — `calculate_internal_max_size`
+    /// only assumes `DEFAULT_AVG_KEY_SIZE` (32 bytes), so few-but-long keys
+    /// can overflow a page the same way few-but-fat leaf values do (Q-36).
+    pub fn encoded_size(&self) -> usize {
+        let entries_bytes: usize = self.keys.iter().map(|k| 6 + k.len()).sum();
+        INTERNAL_HEADER_SIZE + entries_bytes
+    }
+
+    /// Check if this node is safe for insert (won't split from one more entry).
+    ///
+    /// Entry-count headroom alone assumes `DEFAULT_AVG_KEY_SIZE`; the byte
+    /// check guards the actual page regardless of how large separator keys
+    /// really are.
     pub fn is_safe_for_insert(&self) -> bool {
-        self.header.is_safe_for_insert()
+        self.header.is_safe_for_insert() && self.encoded_size() < PAGE_SIZE
+    }
+
+    /// Check if this node needs to be split (overflowed past max size, by
+    /// entry count or by encoded bytes). Mirrors `LeafNode::needs_split`.
+    pub fn needs_split(&self) -> bool {
+        self.keys.len() as u16 > self.header.max_size || self.encoded_size() > PAGE_SIZE
+    }
+
+    /// Whether merging `other` into this node would overflow a page — the
+    /// merge-side counterpart to `needs_split` (Q-36): two half-full-by-count
+    /// siblings with long separator keys can together exceed PAGE_SIZE even
+    /// though neither alone is close to its entry-count ceiling. Subtracting
+    /// one `INTERNAL_HEADER_SIZE` accounts for the merged result having only
+    /// one header, not two.
+    pub fn would_overflow_merged_with(&self, other: &InternalNode) -> bool {
+        self.encoded_size() + other.encoded_size() - INTERNAL_HEADER_SIZE > PAGE_SIZE
+    }
+
+    /// Whether receiving one more separator `key` (via redistribution from
+    /// a sibling) would overflow this node's page — the redistribution-side
+    /// counterpart to `would_overflow_merged_with` (Q-36): stealing a
+    /// single long-keyed separator into an already-full destination can
+    /// overflow it even though moving just one entry looks "safe" by count.
+    pub fn would_overflow_receiving(&self, key: &[u8]) -> bool {
+        self.encoded_size() + 6 + key.len() > PAGE_SIZE
     }
 
     /// Check if this node is safe for delete (won't underflow).
@@ -462,18 +505,122 @@ impl LeafNode {
         self.tombstones.len()
     }
 
-    /// Check if this node is safe for insert (won't split).
-    pub fn is_safe_for_insert(&self) -> bool {
-        // Use physical size since that's what determines page space
-        (self.physical_size() as u16) < self.header.max_size - 1
+    /// Bytes this leaf's header + tombstone slots + current entries would
+    /// occupy when encoded (mirrors `encode_leaf_node`'s layout exactly:
+    /// header, up to `MAX_TOMBSTONES` tombstone indices, then each entry's
+    /// key_len(2) + key + val_len(2) + value).
+    ///
+    /// Q-36: `calculate_leaf_max_size` sizes `max_size` assuming
+    /// `DEFAULT_AVG_VALUE_SIZE` (64 bytes) per entry. A hot leaf with few
+    /// keys but values grown well past that average stays far under
+    /// `max_size` by count while blowing past the real 4096-byte page —
+    /// `needs_split`/`is_safe_for_insert` must check both.
+    pub fn encoded_size(&self) -> usize {
+        let tombstone_bytes = self.tombstones.len().min(MAX_TOMBSTONES) * 2;
+        let entries_bytes: usize = self
+            .keys
+            .iter()
+            .zip(self.values.iter())
+            .map(|(k, v)| 4 + k.len() + v.len())
+            .sum();
+        LEAF_HEADER_SIZE + tombstone_bytes + entries_bytes
     }
 
-    /// Check if node needs to be split (overflowed past max size).
+    /// Check if this node is safe for insert (won't split).
+    pub fn is_safe_for_insert(&self) -> bool {
+        // Use physical size since that's what determines page space.
+        (self.physical_size() as u16) < self.header.max_size - 1 && self.encoded_size() < PAGE_SIZE
+    }
+
+    /// Check if node needs to be split (overflowed past max size, by entry
+    /// count or by encoded bytes).
     ///
-    /// Called after insert. A leaf can hold max_size entries; split only
-    /// when the (max_size + 1)th entry is inserted.
+    /// Called after insert. A leaf can hold max_size entries (and fit in
+    /// one page); split once either bound is exceeded by the just-inserted
+    /// entry — the "insert first, then split" window covers one overflow
+    /// entry of either kind.
     pub fn needs_split(&self) -> bool {
-        self.physical_size() as u16 > self.header.max_size
+        self.physical_size() as u16 > self.header.max_size || self.encoded_size() > PAGE_SIZE
+    }
+
+    /// Choose a split index for this leaf's sorted entries.
+    ///
+    /// Prefers the entry-count midpoint (matches historical behavior when
+    /// entries are roughly uniform in size) but walks outward until both
+    /// resulting halves fit a page: Q-36's byte-aware `needs_split` means a
+    /// few outsized entries can leave the naive midpoint over budget on one
+    /// side even though a safe cut exists elsewhere in the same leaf.
+    ///
+    /// Only valid when the entry that pushed this leaf over budget sits at
+    /// an *edge* (not strictly between two other entries) — a strictly
+    /// interior entry can't be isolated by any contiguous 2-way split, no
+    /// matter where the cut lands. `BTree::insert_into_leaf` guarantees
+    /// that by pre-splitting before an over-budget entry would land
+    /// mid-leaf, so a safe index always exists by the time this runs.
+    pub fn safe_split_index(&self) -> usize {
+        let n = self.physical_size();
+        debug_assert!(n >= 2, "a leaf must have at least 2 entries to split");
+
+        // Prefix sums of entry bytes so any half's entries_bytes is one
+        // subtraction away.
+        let mut prefix = vec![0usize; n + 1];
+        for i in 0..n {
+            prefix[i + 1] = prefix[i] + 4 + self.keys[i].len() + self.values[i].len();
+        }
+        let total_entries_bytes = prefix[n];
+
+        let half_fits = |m: usize| -> bool {
+            let left_tombstones = self
+                .tombstones
+                .iter()
+                .filter(|&&t| (t as usize) < m)
+                .count();
+            let right_tombstones = self.tombstones.len() - left_tombstones;
+            LEAF_HEADER_SIZE + left_tombstones * 2 + prefix[m] <= PAGE_SIZE
+                && LEAF_HEADER_SIZE + right_tombstones * 2 + (total_entries_bytes - prefix[m])
+                    <= PAGE_SIZE
+        };
+
+        let mid = n / 2;
+        if half_fits(mid) {
+            return mid;
+        }
+        for offset in 1..n {
+            if mid >= offset && half_fits(mid - offset) {
+                return mid - offset;
+            }
+            if mid + offset < n && half_fits(mid + offset) {
+                return mid + offset;
+            }
+        }
+        panic!(
+            "no byte-safe leaf split index exists — caller must pre-split before an \
+             over-budget entry lands strictly between two others (Q-36)"
+        );
+    }
+
+    /// Whether merging `other` into this leaf would overflow a page — the
+    /// merge-side counterpart to `needs_split` (Q-36): two half-full-by-count
+    /// siblings with byte-heavy entries can together exceed PAGE_SIZE even
+    /// though neither alone is close to its entry-count ceiling. Subtracting
+    /// one `LEAF_HEADER_SIZE` accounts for the merged result having only one
+    /// header, not two; tombstone bytes are double-counted by at most
+    /// `MAX_TOMBSTONES * 2` (16) bytes before `merge_leaves_ctx` evicts back
+    /// down — an overestimate, which only makes this check more conservative.
+    pub fn would_overflow_merged_with(&self, other: &LeafNode) -> bool {
+        self.encoded_size() + other.encoded_size() - LEAF_HEADER_SIZE > PAGE_SIZE
+    }
+
+    /// Whether receiving one more entry (via redistribution from a
+    /// sibling) would overflow this leaf's page — the redistribution-side
+    /// counterpart to `would_overflow_merged_with` (Q-36): stealing a
+    /// single byte-heavy entry into an already-full destination can
+    /// overflow it even though moving just one entry looks "safe" by
+    /// count. The `+ 2` covers the entry carrying its own tombstone marker
+    /// across (one more tombstone index) — an overestimate, which only
+    /// makes this check more conservative.
+    pub fn would_overflow_receiving(&self, key: &[u8], value: &[u8]) -> bool {
+        self.encoded_size() + 4 + key.len() + value.len() + 2 > PAGE_SIZE
     }
 
     /// Check if this node is safe for delete (won't underflow).

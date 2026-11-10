@@ -14,6 +14,7 @@ mod acid_test;
 mod analyze_table_test;
 mod binder_predicate_coercion_test;
 mod binder_proptest;
+mod btree_byte_overflow_test;
 mod btree_concurrent_test;
 mod btree_delete_test;
 mod btree_engine_test;

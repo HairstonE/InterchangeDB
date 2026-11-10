@@ -243,34 +243,24 @@ const TXNS_PER_THREAD: usize = 500;
 /// are "hot" at a time, drawn from an unbounded minted-id counter; a slot's
 /// key is retired (replaced by the next minted id) once it crosses
 /// `RETIRE_AT` appends. This keeps contention high — always `WINDOW_SIZE`
-/// live append targets — while bounding every list to ~`RETIRE_AT` elements,
-/// which is what lets this harness-side cap work around a real engine gap:
-/// the B+Tree's split heuristic (`needs_split` in
-/// `crates/idb-storage/src/engines/btree/node.rs`) is entry-count-based, not
-/// byte-based, sized for a ~64-byte average value (`DEFAULT_AVG_VALUE_SIZE`
-/// in `tree.rs`/`engine.rs`) — an unbounded list-append value blows the
-/// actual 4096-byte page well before the entry count reaches that
-/// threshold. The engine-side byte-aware split fix is being routed
-/// separately.
+/// live append targets — while bounding every list to ~`RETIRE_AT` elements.
 ///
-/// NOTE (deviation from the 64-element/~700-byte brief): empirically, 64 —
-/// and even 30 and 15 — still panic `encode_leaf_node` (confirmed: 3/3 runs
-/// at 64, 1/1 at 30, 1/2 at 15). Why bounding *each* key doesn't bound the
-/// *leaf*: a leaf's default capacity (`calculate_leaf_max_size(32, 64)` in
-/// `tree.rs`) is 40 entries, sized for a ~100-byte average entry — but at
+/// NOTE (Q-36 closed, ceiling lifted 10 -> 64): `RETIRE_AT` was capped at 10
+/// because the B+Tree's split heuristics (`needs_split`/`is_safe_for_insert`
+/// in `crates/idb-storage/src/engines/btree/node.rs`) were entry-count-only,
+/// sized for a ~64-byte average value (`DEFAULT_AVG_VALUE_SIZE`). A leaf's
+/// default capacity (`calculate_leaf_max_size(32, 64)`) is 40 entries, but at
 /// RETIRE_AT=64 each of `WINDOW_SIZE`'s 8 *concurrently* growing lists can
-/// reach ~700 bytes, so just the active window alone (8 x ~700 = ~5.6KB)
-/// exceeds the leaf's real ~4047-byte budget *before* any single key is
-/// ever retired, let alone before entry count nears 40 — the split the
-/// count-based heuristic is waiting for never gets a chance to fire. The
-/// same inequality bounds every RETIRE_AT choice: for the *first* split to
-/// have a chance to land before overflow, roughly
-/// `40 * (RETIRE_AT * ~10 + 13) <= ~4047` is needed, i.e. RETIRE_AT <= ~9.
-/// 10 is the empirically verified value (3/3 clean reruns below, both
-/// isolation levels) — well short of the ~700-byte target; reaching it
-/// needs the engine-side fix, not a smaller harness knob.
+/// reach ~700 bytes — the active window alone (8 x ~700 = ~5.6KB) blew past
+/// the leaf's real ~4047-byte budget well before entry count neared 40, so
+/// the count-based heuristic never got a chance to split. Both checks are
+/// now also byte-aware (`LeafNode`/`InternalNode::encoded_size`,
+/// `node.rs`), so a leaf splits the moment its encoded bytes — not just its
+/// entry count — would exceed the page, regardless of how few keys are on
+/// it. `RETIRE_AT=64` matches the original brief's ~700-byte-per-list
+/// target.
 const WINDOW_SIZE: usize = 8;
-const RETIRE_AT: u32 = 10;
+const RETIRE_AT: u32 = 64;
 
 /// Shared window state: `active[slot]` is the key id currently targeted by
 /// `slot`; `counts[slot]` is its append count since last retirement.

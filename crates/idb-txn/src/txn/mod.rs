@@ -314,6 +314,25 @@ impl TransactionManager {
         self.policy.as_ref()
     }
 
+    /// Draw a fresh timestamp from the shared oracle at WRITE time (Q-39
+    /// option A). `put`/`delete` stamp the MVCC version key with this instead
+    /// of the writer's `begin_ts`.
+    ///
+    /// Why this is sound: writes to the same key are serialized by the
+    /// X-lock, held from acquire through commit-or-abort (`Database::
+    /// commit_txn`/`txn_abort` release it). So whichever writer's `put`/
+    /// `delete` call reaches this method first is guaranteed to commit (or
+    /// abort) and release the lock before the next writer's call can reach
+    /// it — draws on the single shared, monotonic oracle therefore land in
+    /// the same relative order as commit order for every version of a given
+    /// key. Begin_ts had no such guarantee (a txn can begin long before it
+    /// gets around to writing/committing a given key), which is what let a
+    /// later-committed write sort *before* an earlier-committed one in the
+    /// version scan and be permanently shadowed.
+    pub fn next_write_ts(&self) -> Timestamp {
+        self.ts_oracle.next()
+    }
+
     /// Begin a new transaction, returning its assigned ID.
     pub fn begin(&self, mode: TxnMode, start_lsn: Lsn) -> Result<TxnId> {
         let mut active = self.active_txns.lock();

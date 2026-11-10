@@ -334,3 +334,64 @@ fn gc_status_without_txn_manager_returns_error() {
         Err(interchangedb::Error::TxnNotSupported)
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Q-39 GC leg: keeper selection must follow commit order, not begin order.
+// ---------------------------------------------------------------------------
+
+/// Q-39's GC leg: `gc_collect` scans a key's versions newest-first and keeps
+/// the first committed one it sees as the "current" value — correct only if
+/// the newest-first scan order matches commit order. Before the fix, version
+/// keys were stamped with `begin_ts`, so a txn that began EARLIER but
+/// committed LATER (because another txn grabbed the key's X-lock first) sorted
+/// BEHIND the earlier committer and GC reclaimed the wrong (later-committed)
+/// version as if it were stale. This drives exactly that inversion — `first`
+/// begins first but locks/writes/commits second — and asserts GC keeps
+/// `first`'s (the later-committed) value.
+///
+/// Needs `ReadCommitted`: under the default `SnapshotIsolation`,
+/// first-committer-wins would abort `first`'s commit on this exact
+/// inversion instead of letting both commit with the wrong keeper — that
+/// abort is how SI structurally masks Q-39 (see ISSUES.md Q-39).
+#[test]
+fn gc_keeper_follows_commit_order_not_begin_order() {
+    use std::sync::Arc;
+
+    use interchangedb::txn::isolation::ReadCommitted;
+
+    let dir = tempdir().unwrap();
+    let dm = MemoryDiskManager::new();
+    let bpm = BufferPoolManager::new(1000, dm);
+    let engine = BTreeEngine::new(bpm).unwrap();
+    let db = Database::open_with_isolation_and_sync_mode(
+        dir.path(),
+        engine,
+        Arc::new(ReadCommitted),
+        SyncMode::NoSync,
+    )
+    .unwrap();
+
+    let first = db.begin_txn(TxnMode::ReadWrite).unwrap();
+    let second = db.begin_txn(TxnMode::ReadWrite).unwrap(); // begins after `first`.
+
+    // `second` locks, writes, and commits FIRST — inverting begin order.
+    db.txn_put(second, b"key", b"from_second").unwrap();
+    db.commit_txn(second).unwrap();
+
+    // `first` locks, writes, and commits SECOND — later in commit order
+    // despite having begun first.
+    db.txn_put(first, b"key", b"from_first").unwrap();
+    db.commit_txn(first).unwrap();
+
+    // No active txns remain, so the watermark covers both versions and GC
+    // must pick exactly one keeper between them.
+    let stats = db.gc().unwrap();
+    assert_eq!(
+        stats.versions_removed, 1,
+        "exactly one stale version should be reclaimed"
+    );
+
+    // The keeper must be the LATER-COMMITTED value (`first`'s), not
+    // whichever txn happened to begin first.
+    assert_eq!(db.get(b"key").unwrap(), Some(b"from_first".to_vec()));
+}

@@ -318,6 +318,17 @@ impl LockManager {
         self.state.lock().lock_table.len()
     }
 
+    /// Whether `txn_id` currently holds the X-lock on `key`. Exists solely to
+    /// back the `TxnEngine::put`/`delete` debug_assert that Q-39's write-time
+    /// stamping (`TransactionManager::next_write_ts`) only ever runs under
+    /// the lock it depends on for ordering.
+    pub fn holds_exclusive(&self, txn_id: TxnId, key: &[u8]) -> bool {
+        let state = self.state.lock();
+        state.lock_table.get(key).is_some_and(|entry| {
+            entry.granted_mode == Some(LockMode::Exclusive) && entry.holders.contains(&txn_id)
+        })
+    }
+
     // -----------------------------------------------------------------------
     // Private: immediate grant logic
     // -----------------------------------------------------------------------

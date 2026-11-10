@@ -14,6 +14,22 @@
 //!
 //! Tag 1 = live value, tag 0 = tombstone (deletion marker).
 //! The txn_id identifies the writer for visibility checks.
+//!
+//! ## What `ts` means in a version key (Q-39)
+//!
+//! The embedded `ts` is the writer's WRITE-TIME timestamp (`TransactionManager
+//! ::next_write_ts`, drawn when `TxnEngine::put`/`delete` actually runs), NOT
+//! the writer's `begin_ts`. Versions of one user key are always written under
+//! that key's X-lock, held from acquire through commit-or-abort, so the writer
+//! that reaches `put`/`delete` first is guaranteed to release the lock (by
+//! committing or aborting) before the next writer's call can run — the
+//! write-time draws on the shared monotonic oracle therefore land in the same
+//! relative order as commit order. `begin_ts` had no such guarantee (a txn can
+//! begin long before it gets around to writing a given key), which let a
+//! later-committed write sort *before* an earlier-committed one in the
+//! newest-first scan below and be permanently shadowed — see `is_visible`'s
+//! doc comment for the visibility side of this and `TxnEngine::put` for the
+//! write side.
 
 use std::collections::{HashMap, HashSet};
 

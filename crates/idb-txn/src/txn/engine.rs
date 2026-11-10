@@ -140,13 +140,30 @@ impl<E: StorageEngine> StorageEngine for TxnEngine<E> {
     /// `lock_for_write` step in their get-then-put pair; `Database::txn_put`
     /// does it explicitly in its shim. No internal re-acquire (saves a
     /// hash-table hit on the hot Table path).
+    ///
+    /// Q-39 option A: the version key is stamped with a fresh write-time
+    /// timestamp (`next_write_ts`), NOT `begin_ts`. `begin_ts` is still used
+    /// for the FCW conflict check below (SI's first-committer-wins compares
+    /// against the txn's own begin time, which is unrelated to version-key
+    /// ordering). See `TransactionManager::next_write_ts` for why this is sound.
     fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         if self.txn_mgr.mode(self.txn_id)? == TxnMode::ReadOnly {
             return Err(Error::TxnReadOnly(self.txn_id.0));
         }
         let begin_ts = self.txn_mgr.begin_ts(self.txn_id)?;
         self.check_write(key, begin_ts)?;
-        let mvcc_key = mvcc::encode_mvcc_key(key, begin_ts);
+        // Q-39 soundness rests on every writer holding the X-lock for the
+        // full span of its write-time timestamp draw (see next_write_ts's
+        // doc comment) — crash loudly in debug/test builds if that's ever
+        // violated instead of silently corrupting version order.
+        debug_assert!(
+            self.txn_mgr
+                .lock_manager()
+                .holds_exclusive(self.txn_id, key),
+            "put() requires the caller to hold the X-lock on key"
+        );
+        let write_ts = self.txn_mgr.next_write_ts();
+        let mvcc_key = mvcc::encode_mvcc_key(key, write_ts);
         let mvcc_val = mvcc::encode_mvcc_value(&MvccValue::Value {
             txn_id: self.txn_id,
             data: value.to_vec(),
@@ -165,14 +182,23 @@ impl<E: StorageEngine> StorageEngine for TxnEngine<E> {
     }
 
     /// MVCC delete: writes a `Tombstone` version under the bound txn.
-    /// Same locking contract as `put` — caller holds the X-lock.
+    /// Same locking contract as `put` — caller holds the X-lock. Same
+    /// write-time-stamp rationale as `put` (Q-39 option A).
     fn delete(&self, key: &[u8]) -> Result<()> {
         if self.txn_mgr.mode(self.txn_id)? == TxnMode::ReadOnly {
             return Err(Error::TxnReadOnly(self.txn_id.0));
         }
         let begin_ts = self.txn_mgr.begin_ts(self.txn_id)?;
         self.check_write(key, begin_ts)?;
-        let mvcc_key = mvcc::encode_mvcc_key(key, begin_ts);
+        // Same invariant guard as put() — see its comment.
+        debug_assert!(
+            self.txn_mgr
+                .lock_manager()
+                .holds_exclusive(self.txn_id, key),
+            "delete() requires the caller to hold the X-lock on key"
+        );
+        let write_ts = self.txn_mgr.next_write_ts();
+        let mvcc_key = mvcc::encode_mvcc_key(key, write_ts);
         let mvcc_val = mvcc::encode_mvcc_value(&MvccValue::Tombstone {
             txn_id: self.txn_id,
         });

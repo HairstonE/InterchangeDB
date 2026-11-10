@@ -75,6 +75,7 @@ mod predicate_pushdown_test;
 mod prepared_statement_test;
 mod proptest_test;
 mod push_equivalence_test;
+mod q37_lost_write_probe;
 mod replacer_conformance;
 mod selinger_reorder_test;
 mod session_planner_test;

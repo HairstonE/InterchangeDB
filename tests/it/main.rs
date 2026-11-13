@@ -9,6 +9,8 @@ mod common;
 
 #[cfg(feature = "shuttle")]
 mod bpm_swap_shuttle;
+#[cfg(feature = "shuttle")]
+mod btree_scan_shuttle;
 
 mod acid_test;
 mod analyze_table_test;

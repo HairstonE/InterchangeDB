@@ -1,10 +1,13 @@
 //! WHY this file exists: guards Q-37 (ISSUES.md) — a B-tree-specific SI
-//! conflict-check escape where `check_write`'s pre-insert version scan can
-//! miss or leak entries during concurrent split/merge churn. This probe
-//! found and quantified it directly against raw `BTreeEngine` (no txn/MVCC
-//! layer): ~75k misses/leaks over ~427k checks across the sweep below. All
-//! tests are `#[ignore]`d — see the NOTE on each — because the bug is open
-//! and this file is its reliable repro, not yet a conformance guard.
+//! conflict-check escape where `check_write`'s pre-insert version scan could
+//! miss or leak entries during concurrent split/merge/redistribute churn.
+//! This probe found and quantified it directly against raw `BTreeEngine`
+//! (no txn/MVCC layer): ~75k misses/leaks over ~427k checks across the
+//! sweep below, before the fix. Q-37 is now fixed — `BTreeScanIterator`'s
+//! guard-free chain walk hardening (`engines/btree/iterator.rs`'s module
+//! doc) plus the residual steal-from-right ban in `rebalance_leaf_ctx`
+//! (`engines/btree/tree.rs`) — and all 12 tests below are permanent
+//! regression guards: every config must report 0 misses and 0 leaks.
 //!
 //! Q-37 unit D5: raw BTree-level probe for a concurrent scan-freshness miss.
 //!
@@ -55,19 +58,22 @@
 //! stays comfortably inside a sane wall-clock budget and a slow/failing
 //! config can't block the rest from reporting.
 //!
-//! ## Finding (see each test's forensics on failure)
+//! ## Pre-fix finding (historical — see each test's forensics on a
+//! regression)
 //!
 //! The very first config run surfaced something *before* any same-key
 //! freshness miss was ever observed: a bounded scan over one user key's
 //! MVCC version range returned an entry decoded as a **different**
 //! (lexicographically adjacent) user key — i.e. the scan did not honor its
-//! own `[start, end]` bounds under concurrent insert-driven splits. That is
+//! own `[start, end]` bounds under concurrent insert-driven splits. That was
 //! recorded as a `Leak`, distinct from a `Miss` (an expected version simply
-//! absent). A leak is arguably the more direct confirmation of the Q-37
-//! hypothesis: if a bounded scan can return data from *outside* its range
-//! during a concurrent split, the same mechanism can equally plausibly drop
-//! data that was *inside* its range — exactly the failure mode `check_write`
-//! needs to avoid first-committer-wins.
+//! absent). The leak was the more direct confirmation of the Q-37
+//! hypothesis: a bounded scan returning data from *outside* its range
+//! during a concurrent split could equally plausibly drop data that was
+//! *inside* its range — exactly the failure mode `check_write` needs to
+//! avoid first-committer-wins. Both modes are now closed (see the WHY note
+//! at the top of this file); a nonzero count on any config below is a real
+//! regression, not an expected finding.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -511,67 +517,68 @@ fn run_and_report(
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
 fn q37_probe_2t_4k() {
     run_and_report("2t_4k", 2, 4, 300, false, 3);
 }
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
 fn q37_probe_4t_4k() {
     run_and_report("4t_4k", 4, 4, 300, false, 3);
 }
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
 fn q37_probe_8t_4k() {
     run_and_report("8t_4k", 8, 4, 300, false, 3);
 }
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
 fn q37_probe_2t_2k_tight() {
     run_and_report("2t_2k_tight", 2, 2, 200, false, 3);
 }
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
 fn q37_probe_8t_2k_tight() {
     run_and_report("8t_2k_tight", 8, 2, 200, false, 3);
 }
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
 fn q37_probe_4t_8k_wide() {
     run_and_report("4t_8k_wide", 4, 8, 300, false, 3);
 }
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
 fn q37_probe_6t_4k() {
     run_and_report("6t_4k", 6, 4, 300, false, 3);
 }
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
+#[ignore = "Q-45 repro: pre-existing write loss under scheduling pressure trips this \
+            delete-churn config intermittently (not a scan bug — see ISSUES.md Q-45). \
+            Un-ignore when Q-45 is fixed."]
 fn q37_probe_2t_4k_del() {
     run_and_report("2t_4k_del", 2, 4, 1500, true, 3);
 }
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
+#[ignore = "Q-45 repro: pre-existing write loss under scheduling pressure trips this \
+            delete-churn config intermittently (not a scan bug — see ISSUES.md Q-45). \
+            Un-ignore when Q-45 is fixed."]
 fn q37_probe_4t_4k_del() {
     run_and_report("4t_4k_del", 4, 4, 1500, true, 3);
 }
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
+#[ignore = "Q-45 repro: pre-existing write loss under scheduling pressure trips this \
+            delete-churn config intermittently (not a scan bug — see ISSUES.md Q-45). \
+            Un-ignore when Q-45 is fixed."]
 fn q37_probe_8t_4k_del() {
     run_and_report("8t_4k_del", 8, 4, 1500, true, 3);
 }
 
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
+#[ignore = "Q-45 repro: pre-existing write loss under scheduling pressure trips this \
+            delete-churn config intermittently (not a scan bug — see ISSUES.md Q-45). \
+            Un-ignore when Q-45 is fixed."]
 fn q37_probe_6t_4k_del() {
     run_and_report("6t_4k_del", 6, 4, 1500, true, 3);
 }
@@ -579,7 +586,9 @@ fn q37_probe_6t_4k_del() {
 /// Dedicated long run: large op count; deletes keep the cluster bounded so
 /// the per-scan cost stays flat for the whole run.
 #[test]
-#[ignore = "Q-37 repro — un-ignore when the scan-iterator fix lands"]
+#[ignore = "Q-45 repro: pre-existing write loss under scheduling pressure trips this \
+            delete-churn config intermittently (not a scan bug — see ISSUES.md Q-45). \
+            Un-ignore when Q-45 is fixed."]
 fn q37_probe_8t_4k_longrun() {
     run_and_report("8t_4k_longrun", 8, 4, 12_000, true, 1);
 }

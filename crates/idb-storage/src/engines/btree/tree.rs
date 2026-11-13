@@ -715,25 +715,35 @@ impl<'a> BTree<'a> {
             }
         }
 
-        // Try redistribute from right sibling (same Q-36 check).
-        if child_index < parent.children.len() - 1 {
-            let right_page_id = parent.child_at(child_index + 1);
-            let right_leaf = self.read_leaf(right_page_id)?;
-            if right_leaf.is_safe_for_delete() {
-                let moved_key = &right_leaf.keys[0];
-                let moved_value = &right_leaf.values[0];
-                let this_leaf = self.read_leaf(leaf_page_id)?;
-                if !this_leaf.would_overflow_receiving(moved_key, moved_value) {
-                    return self.redistribute_leaf_from_right_ctx(
-                        &mut parent_guard,
-                        child_index,
-                        leaf_page_id,
-                        right_page_id,
-                    );
-                }
-            }
-        }
-
+        // Q-37 residual fix: no steal-from-right arm here. Steal-from-right
+        // removes an entry from the right sibling while that page STAYS
+        // LIVE on the leaf chain — a guard-free `BTreeScanIterator` that
+        // later fetches it (its pointer was always going to lead there)
+        // simply never sees the entry: it moved behind the scan's
+        // frontier, and the page is still fully valid, so nothing looks
+        // wrong and nothing trips re-seek. A merge is different: the
+        // absorbed page is pulled off the leaf chain and orphaned, but —
+        // since this engine never reuses page ids (see iterator.rs's
+        // module doc) — its content stays intact. A scanner still holding
+        // a pointer to it sees a complete, consistent OLD view: stale,
+        // but it was never missing an entry that existed in it at scan
+        // time. That's the asymmetry: steal-from-right can silently drop
+        // an entry a scan was entitled to see; a merge can only ever make
+        // a scan see a page that's behind, never one that's incomplete.
+        // Confirmed by the freshness probe
+        // (`tests/stress/q37_raw_btree_scan_freshness_probe.rs`): it was
+        // the sole source of the residual misses left after the rest of
+        // the Q-37 fix (zero leaks, a handful of misses, all in
+        // delete-churn configs — the only configs that exercise this
+        // arm). Steal-from-LEFT (above) stays: it moves an entry forward,
+        // and the per-page bounds/ordering filters make a forward move at
+        // worst a skip of an already-yielded key, not a loss. Internal-
+        // level redistributes also stay: leaf-chain walks never traverse
+        // internal nodes, and a re-seek's root descent always reads
+        // current internal state. Falling through below means a leaf that
+        // can't steal from the left either now goes straight to merge/
+        // no-merge — same outcome as if its right sibling had never been
+        // eligible to begin with.
         let has_left = child_index > 0;
         let has_right = child_index < parent.children.len() - 1;
 
@@ -791,6 +801,24 @@ impl<'a> BTree<'a> {
     }
 
     /// Steal the last physical entry from the left sibling. Uses held parent guard.
+    ///
+    /// Q-37: holds the write guards on *both* `left_page_id` and
+    /// `leaf_page_id` for the whole remove-then-insert handoff (acquired
+    /// left-then-leaf). Safe against AB-BA: this function is reachable
+    /// only from `rebalance_leaf_ctx`, which holds `parent_guard` — the
+    /// shared parent's write guard — for its entire call. Two
+    /// sibling-touching rebalances under the same parent can therefore
+    /// never run concurrently in the first place, so there's no other
+    /// in-flight acquisition this left-then-leaf order could deadlock
+    /// against. The earlier version fetched, mutated, encoded, and
+    /// dropped the left guard entirely
+    /// before even fetching the leaf guard: a concurrent guard-free reader
+    /// (`BTreeScanIterator`) landing in that window would find the stolen
+    /// entry in *neither* leaf — a miss no re-seek can recover, since a
+    /// fresh root descent at that exact instant also finds nothing. Doing
+    /// both mutations under both guards removes the window entirely: any
+    /// reader's `fetch_page_read` on either page now either sees the state
+    /// fully before or fully after this function runs.
     fn redistribute_leaf_from_left_ctx(
         &self,
         parent_guard: &mut PageWriteGuard<'a>,
@@ -798,9 +826,11 @@ impl<'a> BTree<'a> {
         left_page_id: PageId,
         leaf_page_id: PageId,
     ) -> Result<()> {
+        let mut left_guard = self.bpm.fetch_page_write(left_page_id)?;
+        let mut leaf_guard = self.bpm.fetch_page_write(leaf_page_id)?;
+
         let (stolen_key, stolen_value, was_tombstoned) = {
-            let mut guard = self.bpm.fetch_page_write(left_page_id)?;
-            let mut left = decode_leaf_node(guard.as_slice());
+            let mut left = decode_leaf_node(left_guard.as_slice());
 
             debug_assert!(!left.keys.is_empty());
             let last = left.keys.len() - 1;
@@ -812,13 +842,12 @@ impl<'a> BTree<'a> {
             }
             left.header.size = left.keys.len() as u16;
 
-            encode_leaf_node(&left, guard.as_mut_slice());
+            encode_leaf_node(&left, left_guard.as_mut_slice());
             (key, value, was_tomb)
         };
 
         let new_separator = {
-            let mut guard = self.bpm.fetch_page_write(leaf_page_id)?;
-            let mut leaf = decode_leaf_node(guard.as_slice());
+            let mut leaf = decode_leaf_node(leaf_guard.as_slice());
 
             for tomb in &mut leaf.tombstones {
                 *tomb += 1;
@@ -834,72 +863,26 @@ impl<'a> BTree<'a> {
                 leaf.process_oldest_tombstone();
             }
 
+            // The Q-36 `would_overflow_receiving` pre-check in
+            // `rebalance_leaf_ctx` guarantees this insert fits — assert
+            // the guarantee rather than trust it silently, same as
+            // `split_leaf_ctx`'s post-condition asserts below.
+            debug_assert!(
+                !leaf.needs_split(),
+                "redistribute receiver over byte budget"
+            );
+
             let separator = leaf.keys[0].clone();
-            encode_leaf_node(&leaf, guard.as_mut_slice());
+            encode_leaf_node(&leaf, leaf_guard.as_mut_slice());
             separator
         };
+
+        drop(leaf_guard);
+        drop(left_guard);
 
         // Update parent separator using held guard.
         let mut parent = decode_internal_node(parent_guard.as_slice());
         parent.set_key_at(child_index, new_separator);
-        encode_internal_node(&parent, parent_guard.as_mut_slice());
-
-        Ok(())
-    }
-
-    /// Steal the first physical entry from the right sibling. Uses held parent guard.
-    fn redistribute_leaf_from_right_ctx(
-        &self,
-        parent_guard: &mut PageWriteGuard<'a>,
-        child_index: usize,
-        leaf_page_id: PageId,
-        right_page_id: PageId,
-    ) -> Result<()> {
-        let (stolen_key, stolen_value, was_tombstoned, new_separator) = {
-            let mut guard = self.bpm.fetch_page_write(right_page_id)?;
-            let mut right = decode_leaf_node(guard.as_slice());
-
-            debug_assert!(!right.keys.is_empty());
-            let was_tomb = right.is_tombstone(0);
-            let key = right.keys.remove(0);
-            let value = right.values.remove(0);
-            let mut new_tombs = Vec::new();
-            for &t in &right.tombstones {
-                if (t as usize) > 0 {
-                    new_tombs.push(t - 1);
-                }
-            }
-            right.tombstones = new_tombs;
-            right.header.size = right.keys.len() as u16;
-
-            debug_assert!(!right.keys.is_empty());
-            let separator = right.keys[0].clone();
-            encode_leaf_node(&right, guard.as_mut_slice());
-            (key, value, was_tomb, separator)
-        };
-
-        {
-            let mut guard = self.bpm.fetch_page_write(leaf_page_id)?;
-            let mut leaf = decode_leaf_node(guard.as_slice());
-
-            let new_index = leaf.keys.len();
-            leaf.keys.push(stolen_key);
-            leaf.values.push(stolen_value);
-            if was_tombstoned {
-                leaf.tombstones.push(new_index as u16);
-            }
-            leaf.header.size = leaf.keys.len() as u16;
-
-            while leaf.tombstones.len() > self.max_tombstones {
-                leaf.process_oldest_tombstone();
-            }
-
-            encode_leaf_node(&leaf, guard.as_mut_slice());
-        }
-
-        // Update parent separator using held guard.
-        let mut parent = decode_internal_node(parent_guard.as_slice());
-        parent.set_key_at(child_index + 1, new_separator);
         encode_internal_node(&parent, parent_guard.as_mut_slice());
 
         Ok(())
@@ -1101,6 +1084,25 @@ impl<'a> BTree<'a> {
     }
 
     /// Steal from left internal sibling. Uses held parent guard.
+    ///
+    /// Q-37: same fix as the leaf redistribute function — holds the write
+    /// guards on both `left_page_id` and `node_page_id` across the whole
+    /// remove-then-insert handoff of the moved child pointer (acquired
+    /// left-then-node). Safe against AB-BA with
+    /// `redistribute_internal_from_right_ctx`'s right-then-node order:
+    /// both functions are reachable only from `rebalance_internal_ctx`,
+    /// which holds the shared parent's write guard for its entire call —
+    /// two sibling-touching rebalances under the same parent can never be
+    /// concurrent, which is what rules out this function's left→node
+    /// order ever racing the other's right→node order on the same pages.
+    /// The earlier version released the left guard entirely before
+    /// acquiring the node guard; a concurrent descent (ordinary
+    /// `find_leaf`, or a Q-37 re-seek) threading through this parent in
+    /// that window would find
+    /// the moved child's separator range claimed by *neither* sibling —
+    /// losing an entire subtree, not just one entry, since everything
+    /// below that child pointer becomes unreachable until the window
+    /// closes. One level up from the leaf case, same root cause.
     fn redistribute_internal_from_left_ctx(
         &self,
         parent_guard: &mut PageWriteGuard<'a>,
@@ -1112,29 +1114,41 @@ impl<'a> BTree<'a> {
         let old_separator = parent.key_at(child_index).to_vec();
         drop(parent);
 
+        let mut left_guard = self.bpm.fetch_page_write(left_page_id)?;
+        let mut node_guard = self.bpm.fetch_page_write(node_page_id)?;
+
         let (new_separator, moved_child) = {
-            let mut guard = self.bpm.fetch_page_write(left_page_id)?;
-            let mut left = decode_internal_node(guard.as_slice());
+            let mut left = decode_internal_node(left_guard.as_slice());
 
             let last = left.keys.len() - 1;
             let key = left.keys.remove(last);
             let child = left.children.remove(last);
             left.header.size = left.keys.len() as u16;
 
-            encode_internal_node(&left, guard.as_mut_slice());
+            encode_internal_node(&left, left_guard.as_mut_slice());
             (key, child)
         };
 
         {
-            let mut guard = self.bpm.fetch_page_write(node_page_id)?;
-            let mut node = decode_internal_node(guard.as_slice());
+            let mut node = decode_internal_node(node_guard.as_slice());
 
             node.keys.insert(1, old_separator);
             node.children.insert(0, moved_child);
             node.header.size = node.keys.len() as u16;
 
-            encode_internal_node(&node, guard.as_mut_slice());
+            // Mirrors the leaf redistribute's post-insert assert: the
+            // Q-36 `would_overflow_receiving` pre-check in
+            // `rebalance_internal_ctx` guarantees this insert fits.
+            debug_assert!(
+                !node.needs_split(),
+                "internal redistribute receiver over byte budget"
+            );
+
+            encode_internal_node(&node, node_guard.as_mut_slice());
         }
+
+        drop(node_guard);
+        drop(left_guard);
 
         // Update parent separator using held guard.
         let mut parent = decode_internal_node(parent_guard.as_slice());
@@ -1145,6 +1159,15 @@ impl<'a> BTree<'a> {
     }
 
     /// Steal from right internal sibling. Uses held parent guard.
+    ///
+    /// Q-37: same fix — holds both `right_page_id` and `node_page_id`
+    /// write guards across the handoff (acquired right-then-node). Safe
+    /// against AB-BA with `redistribute_internal_from_left_ctx`'s
+    /// left-then-node order for the same reason: both are reachable only
+    /// from `rebalance_internal_ctx` under the shared parent's write
+    /// guard, held for its entire call, so the two orders can never be
+    /// acquired concurrently in the first place. See
+    /// `redistribute_internal_from_left_ctx`.
     fn redistribute_internal_from_right_ctx(
         &self,
         parent_guard: &mut PageWriteGuard<'a>,
@@ -1156,28 +1179,40 @@ impl<'a> BTree<'a> {
         let old_separator = parent.key_at(child_index + 1).to_vec();
         drop(parent);
 
+        let mut right_guard = self.bpm.fetch_page_write(right_page_id)?;
+        let mut node_guard = self.bpm.fetch_page_write(node_page_id)?;
+
         let (new_separator, moved_child) = {
-            let mut guard = self.bpm.fetch_page_write(right_page_id)?;
-            let mut right = decode_internal_node(guard.as_slice());
+            let mut right = decode_internal_node(right_guard.as_slice());
 
             let key = right.keys.remove(1);
             let child = right.children.remove(0);
             right.header.size = right.keys.len() as u16;
 
-            encode_internal_node(&right, guard.as_mut_slice());
+            encode_internal_node(&right, right_guard.as_mut_slice());
             (key, child)
         };
 
         {
-            let mut guard = self.bpm.fetch_page_write(node_page_id)?;
-            let mut node = decode_internal_node(guard.as_slice());
+            let mut node = decode_internal_node(node_guard.as_slice());
 
             node.keys.push(old_separator);
             node.children.push(moved_child);
             node.header.size = node.keys.len() as u16;
 
-            encode_internal_node(&node, guard.as_mut_slice());
+            // Mirrors the leaf redistribute's post-insert assert: the
+            // Q-36 `would_overflow_receiving` pre-check in
+            // `rebalance_internal_ctx` guarantees this insert fits.
+            debug_assert!(
+                !node.needs_split(),
+                "internal redistribute receiver over byte budget"
+            );
+
+            encode_internal_node(&node, node_guard.as_mut_slice());
         }
+
+        drop(node_guard);
+        drop(right_guard);
 
         // Update parent separator using held guard.
         let mut parent = decode_internal_node(parent_guard.as_slice());
@@ -1345,6 +1380,7 @@ impl<'a> BTree<'a> {
 
         Ok(BTreeScanIterator::new(
             self.bpm,
+            self.header_page_id,
             start_page_id,
             start_bound,
             end_bound,
@@ -1480,8 +1516,9 @@ impl<'a> BTree<'a> {
     /// Find the leaf page that should contain the given key.
     ///
     /// Returns the PageId only (no held guard). Used by scan() which does
-    /// its own page-at-a-time reads.
-    fn find_leaf(&self, key: &[u8]) -> Result<Option<PageId>> {
+    /// its own page-at-a-time reads, and by `BTreeScanIterator`'s Q-37
+    /// re-seek (which re-descends from the root on a broken leaf chain).
+    pub(super) fn find_leaf(&self, key: &[u8]) -> Result<Option<PageId>> {
         match self.find_leaf_read(key)? {
             Some(guard) => Ok(Some(guard.page_id())),
             None => Ok(None),

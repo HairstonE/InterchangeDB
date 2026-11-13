@@ -5,6 +5,11 @@
 //! forward leaf-chain walk and never missed in ~1.6M checks. Kept as the
 //! Q-40 repro plus a permanent "scan is safe" guard.
 //!
+//! STATUS (2026-11-13): Q-40 FIXED — `get_root_read_guard` latch-couples the
+//! header→root hop. Post-fix: minimal repro 0 misses (was 73/167K every
+//! run), full sweep 0/600,909. The minimal repro runs un-ignored as the
+//! permanent guard; the full sweep stays `#[ignore]`d as soak.
+//!
 //! Q-37 investigation probe — raw B+Tree, no txn/MVCC layer.
 //!
 //! ISSUES.md Q-37: under concurrent SI storms, two overlapping txns both
@@ -508,7 +513,7 @@ const MINIMAL_CONFIG: Config = Config {
 /// 1.6M checks) is documented in the module doc rather than split into its
 /// own always-on test, to avoid inventing test shapes beyond what was ported.
 #[test]
-#[ignore = "Q-40 repro — un-ignore when the first-hop latch coupling lands"]
+#[ignore = "slow soak (~56s) — the minimal repro below is the always-on Q-40 guard"]
 fn q37_raw_btree_concurrent_scan_get_miss_probe() {
     let forensics: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut summary = Vec::new();
@@ -565,7 +570,6 @@ fn q37_raw_btree_concurrent_scan_get_miss_probe() {
 /// Standalone run of just `MINIMAL_CONFIG` — fast isolated check of the
 /// tightest known-failing shape without re-running the full sweep above.
 #[test]
-#[ignore = "Q-40 repro — un-ignore when the first-hop latch coupling lands"]
 fn q37_minimal_repro_2w1r_1sentinel() {
     let forensics: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut total_checks = 0u64;

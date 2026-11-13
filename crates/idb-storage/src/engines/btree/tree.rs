@@ -1389,12 +1389,10 @@ impl<'a> BTree<'a> {
 
     /// Get the first leaf page (leftmost). Uses latch coupling.
     pub fn get_first_leaf(&self) -> Result<Option<PageId>> {
-        let root_page_id = match self.get_root_page_id()? {
-            Some(id) => id,
+        let mut current_guard = match self.get_root_read_guard()? {
+            Some(guard) => guard,
             None => return Ok(None),
         };
-
-        let mut current_guard = self.bpm.fetch_page_read(root_page_id)?;
 
         for _depth in 0..MAX_TREE_HEIGHT {
             let data = current_guard.as_slice();
@@ -1427,12 +1425,10 @@ impl<'a> BTree<'a> {
 
     /// Get the last leaf page (rightmost). Uses latch coupling.
     pub fn get_last_leaf(&self) -> Result<Option<PageId>> {
-        let root_page_id = match self.get_root_page_id()? {
-            Some(id) => id,
+        let mut current_guard = match self.get_root_read_guard()? {
+            Some(guard) => guard,
             None => return Ok(None),
         };
-
-        let mut current_guard = self.bpm.fetch_page_read(root_page_id)?;
 
         for _depth in 0..MAX_TREE_HEIGHT {
             let data = current_guard.as_slice();
@@ -1502,6 +1498,15 @@ impl<'a> BTree<'a> {
     // =========================================================================
 
     /// Get the root page ID from the header.
+    ///
+    /// Only safe for callers that don't go on to lock the root — this
+    /// drops the header read latch before returning, so the `PageId` it
+    /// hands back can go stale the instant a concurrent root transition
+    /// (`shrink_root_ctx`, or the empty-tree-to-first-root-leaf jump in
+    /// `insert_into_empty_tree`) runs. `is_empty()` only needs the
+    /// boolean, never a root-page latch, so this gap doesn't apply to it.
+    /// Every caller that *does* need to lock the root uses
+    /// `get_root_read_guard` instead (Q-40).
     fn get_root_page_id(&self) -> Result<Option<PageId>> {
         let guard = self.bpm.fetch_page_read(self.header_page_id)?;
         let header = BTreeHeaderPage::decode(guard.as_slice());
@@ -1511,6 +1516,37 @@ impl<'a> BTree<'a> {
         } else {
             Ok(Some(header.root_page_id))
         }
+    }
+
+    /// Get a read latch on the root page, latch-coupled with the header
+    /// (Q-40: `get_root_page_id` alone releases the header read latch
+    /// before the caller can lock the root it names — a concurrent root
+    /// transition in that window strands the caller on a now-orphaned
+    /// page with no recovery, the same first-hop gap every *other* hop
+    /// in this file already closes via latch coupling). Acquiring the
+    /// root's read latch before dropping the header's extends this file's
+    /// existing header→root write order by one step, not a new order —
+    /// see `insert`/`delete`, which already hold the header *write*
+    /// latch through their own root acquisition; this gives every
+    /// read-only first hop the matching guarantee.
+    ///
+    /// Callers of this function never already hold another page latch
+    /// (confirmed: `get`/`contains`/`scan`/`reseek` are entry points or
+    /// run after their previous guard was explicitly dropped), so there
+    /// is no second lock order for header→root to collide with.
+    fn get_root_read_guard(&self) -> Result<Option<PageReadGuard<'a>>> {
+        let header_guard = self.bpm.fetch_page_read(self.header_page_id)?;
+        let header = BTreeHeaderPage::decode(header_guard.as_slice());
+
+        if header.is_empty() {
+            return Ok(None);
+        }
+
+        // Latch coupling: acquire the root's read latch before releasing
+        // the header's.
+        let root_guard = self.bpm.fetch_page_read(header.root_page_id)?;
+        drop(header_guard);
+        Ok(Some(root_guard))
     }
 
     /// Find the leaf page that should contain the given key.
@@ -1531,12 +1567,10 @@ impl<'a> BTree<'a> {
     /// parent read latch while acquiring the child read latch, then releases
     /// the parent — eliminating the race window between release and acquire.
     fn find_leaf_read(&self, key: &[u8]) -> Result<Option<PageReadGuard<'a>>> {
-        let root_page_id = match self.get_root_page_id()? {
-            Some(id) => id,
+        let mut current_guard = match self.get_root_read_guard()? {
+            Some(guard) => guard,
             None => return Ok(None),
         };
-
-        let mut current_guard = self.bpm.fetch_page_read(root_page_id)?;
 
         for _depth in 0..MAX_TREE_HEIGHT {
             let data = current_guard.as_slice();

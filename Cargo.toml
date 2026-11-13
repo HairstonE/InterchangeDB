@@ -112,7 +112,7 @@ harness = false
 all = "warn"
 
 [features]
-shuttle = ["dep:shuttle", "idb-core/shuttle"]
+shuttle = ["dep:shuttle", "idb-core/shuttle", "idb-storage/shuttle"]
 
 [profile.dev]
 # Full debuginfo dominates ld64 link time and we rarely step-debug; line

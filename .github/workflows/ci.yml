@@ -53,6 +53,17 @@ jobs:
       - name: Test (release)
         run: cargo test --workspace --release
 
+  # Q-44: the shuttle feature rotted silently for months because nothing
+  # compiled it. Check-only (model runs stay manual/long-form by design).
+  shuttle-check:
+    name: check (shuttle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Check shuttle feature compiles
+        run: cargo check --features shuttle --all-targets
+
   doc:
     name: doc
     runs-on: ubuntu-latest

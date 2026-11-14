@@ -103,6 +103,12 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
     ///
     /// Consistency level: the index engines' current contents — the same
     /// as index maintenance itself (entries are unversioned; E1 recheck).
+    ///
+    /// Q-43: locks each unique value BEFORE scanning for a conflict (see
+    /// `unique_prefix_lock_key`) — two different rows (different PKs, so
+    /// not already serialized by `row_lock_key`) racing the same unique
+    /// value could otherwise both pass this scan before either writes its
+    /// entry, duplicating a value the index exists to forbid.
     fn check_unique_indexes(&self, new_row: &[Value]) -> Result<()> {
         for ix in &self.indexes {
             if !ix.def.unique {
@@ -114,6 +120,16 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
             }
             let prefix =
                 keyenc::encode_key_components(&components, &ix.key_types[..components.len()])?;
+            // Held via 2PL until this txn's commit/abort (same as the PK
+            // lock above every write path's call site), so a racing writer
+            // either sees our committed entry on its own turn, or finds the
+            // value free again if we abort. NOT the index entry's own key
+            // (value ++ pk, unique per row) — that's already covered by the
+            // row's PK lock whenever two writers would actually collide on
+            // it (see Q-43's probe/finding for why entry-key locking alone
+            // protects nothing here).
+            self.engine
+                .lock_for_write(&self.unique_prefix_lock_key(ix, &prefix))?;
             let self_key = self.build_index_key(ix, new_row)?;
             // `prefix_increment`, not `byte_increment`: entries carry an
             // arbitrary PK suffix after the prefix, so the upper bound
@@ -426,6 +442,23 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
         let mut key = Vec::with_capacity(4 + pk_encoded.len());
         key.extend_from_slice(&self.schema.table_id.0.to_be_bytes());
         key.extend_from_slice(pk_encoded);
+        key
+    }
+
+    /// Lock token serializing a UNIQUE index's check-then-insert for one
+    /// value (`check_unique_indexes`, Q-43). Deliberately NOT the index
+    /// entry's own storage key (`value ++ pk`) — that key is unique per
+    /// row by construction (`build_index_key`), so two writers can only
+    /// collide on it by writing the SAME row, which is already serialized
+    /// by `row_lock_key` above every call site. The race this closes is
+    /// between DIFFERENT rows (different PKs, so different row locks)
+    /// racing the SAME unique value — the lock has to be keyed on the
+    /// value alone, prefixed with `ix.id` (never `table_id`, so it can't
+    /// collide with `row_lock_key`'s namespace or another index's).
+    fn unique_prefix_lock_key(&self, ix: &IndexHandle, prefix: &[u8]) -> Vec<u8> {
+        let mut key = Vec::with_capacity(4 + prefix.len());
+        key.extend_from_slice(&ix.id.0.to_be_bytes());
+        key.extend_from_slice(prefix);
         key
     }
 

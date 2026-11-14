@@ -103,6 +103,25 @@ Tracked in `ISSUES.md` when picked up:
 - DST fault extensions: a structurally-valid single-byte corruption to
   exercise the CRC check specifically, reordered and dropped flushes, and
   multi-segment WAL truncation.
+- **Formal specification of the concurrency-critical subsystems** (a
+  deliberate follow-up track, not yet scheduled). `shuttle` explores the
+  *real code's* interleavings up to a bound; a formal spec (TLA+/TLC, or a
+  Rust-native checker like Stateright) proves an *abstract design*
+  exhaustively over all interleavings. They are complementary: the spec
+  catches a protocol that is wrong in principle, shuttle catches code that
+  diverges from a correct protocol — neither subsumes the other, and a spec
+  does not verify the Rust matches it. Highest payoff is specifying a new
+  subsystem *before* building it. Candidate targets, by leverage: (1) **SSI**
+  — its rw-antidependency "dangerous structure" rule is exactly the subtle
+  protocol a spec should validate before implementation; (2) the **2PL lock
+  manager + deadlock detection** — liveness/fairness properties (every
+  waiter eventually proceeds or is aborted; victim selection, see Q-38);
+  (3) **WAL recovery** — replay yields a prefix-consistent state across any
+  crash point; (4) the **BPM pin/evict protocol** — Q-30/Q-35 were
+  design-level races (`evictable ⊆ tracked`, no lost dirty write) a spec
+  could have caught upfront. Scope honesty: this proves the design, not the
+  implementation or the test harness (it would not have caught the Q-45
+  probe-measurement confound, which was neither).
 
 ## When to add more
 

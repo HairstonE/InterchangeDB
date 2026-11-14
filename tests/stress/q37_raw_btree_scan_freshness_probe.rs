@@ -54,6 +54,25 @@
 //!   ones — bounds cluster growth for long runs and adds merge/redistribute
 //!   churn on top of split churn.
 //!
+//! ## Q-45 (2026-11-14): the delete-vs-probe confound, and why it was NOT a bug
+//!
+//! The `_del` configs appeared to lose writes under CPU oversubscription
+//! (thousands of cross_thread misses) and were briefly tracked as Q-45, a
+//! critical data-loss bug. It was a measurement artifact. The cross_thread
+//! prober lags the writer badly under load (unbounded channel + a full scan
+//! per message); the writer races far ahead, inserts >`SELF_HISTORY_CAP`
+//! more versions, and legitimately cap-deletes (variant (c)) the very
+//! version still sitting unprocessed in the prober's queue. When the
+//! backlogged prober finally scans, that version is correctly *gone* —
+//! deleted, not lost. Proven by two lag-immune signals staying at zero
+//! under full load while the phantom misses numbered in the thousands: the
+//! own_write check (a thread reading back its own just-inserted version)
+//! and own_history (re-verifying its own still-live versions). The fix: the
+//! cross_thread prober excludes any absence whose version is in the shared
+//! `deleted` set (see `run_probe`). The B-tree was never at fault; shuttle
+//! model-checking of ~1.5M schedules and full static analysis both found it
+//! correct, consistent with this conclusion.
+//!
 //! Configs are separate `#[test]` functions (not one mega-sweep) so each
 //! stays comfortably inside a sane wall-clock budget and a slow/failing
 //! config can't block the rest from reporting.
@@ -101,6 +120,10 @@ const INTERNAL_MAX: u16 = 4;
 /// How many of its own live versions per key a writer keeps before deleting
 /// the oldest (variant (c)). Bounds cluster size for long runs.
 const SELF_HISTORY_CAP: usize = 20;
+
+/// Shared set of `(user_key, ts)` versions a writer has cap-deleted, so a
+/// lagging cross_thread prober can tell a legitimate delete from a loss.
+type DeletedVersions = Arc<Mutex<std::collections::HashSet<(Vec<u8>, u64)>>>;
 
 /// Cap on full forensic records kept per run — once hit, occurrences still
 /// count (via the atomic totals returned in `RunTotals`) but stop
@@ -304,6 +327,22 @@ fn run_probe(
     let ts_counter = Arc::new(AtomicU64::new(1));
     let forensics = Arc::new(Forensics::new());
 
+    // Versions legitimately cap-deleted by their owning writer (variant
+    // (c)). The cross_thread prober lags the writer under load (unbounded
+    // channel + a full scan per message); by the time it checks a version,
+    // the writer may have raced >SELF_HISTORY_CAP ops ahead and deleted it.
+    // A since-deleted version is *absent*, not *lost* — so a cross_thread
+    // "miss" whose ts is in this set is a measurement confound and must not
+    // count. Without this the probe reports thousands of phantom misses
+    // under CPU oversubscription (the Q-45 false alarm, 2026-11-14). The
+    // lag-immune own_write/own_history checks below need no such guard —
+    // they run on the writer's own thread and `history` already drops
+    // self-deleted versions.
+    let deleted: DeletedVersions = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    // Diagnostic only: how many cross_thread checks hit a since-deleted
+    // version (correctly not counted as misses).
+    let confound_count = Arc::new(AtomicU64::new(0));
+
     let keys: Vec<Vec<u8>> = (0..num_keys)
         .map(|i| format!("q37k{:02}", i).into_bytes())
         .collect();
@@ -322,6 +361,8 @@ fn run_probe(
             let engine = engine.clone();
             let forensics = forensics.clone();
             let config = config.to_string();
+            let deleted = deleted.clone();
+            let confound_count = confound_count.clone();
             prober_handles.push(thread::spawn(move || {
                 let mut op_index = 0u64;
                 while let Ok((key, ts)) = rx.recv() {
@@ -338,15 +379,26 @@ fn run_probe(
                     );
                     forensics.checks.fetch_add(1, Ordering::Relaxed);
                     if !found.contains(&ts) {
-                        forensics.record_miss(Miss {
-                            config: config.clone(),
-                            variant: "cross_thread",
-                            thread: thread_idx,
-                            user_key: key.clone(),
-                            missing_ts: ts,
-                            found,
-                            op_index,
-                        });
+                        // The writer records a version in `deleted` BEFORE
+                        // physically removing it, so if the delete is what
+                        // made `ts` absent, it is already in the set by the
+                        // time this scan observes the absence — a confound,
+                        // not a lost write. Only an absence with no matching
+                        // delete is a genuine miss.
+                        let was_deleted = deleted.lock().unwrap().contains(&(key.clone(), ts));
+                        if was_deleted {
+                            confound_count.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            forensics.record_miss(Miss {
+                                config: config.clone(),
+                                variant: "cross_thread",
+                                thread: thread_idx,
+                                user_key: key.clone(),
+                                missing_ts: ts,
+                                found,
+                                op_index,
+                            });
+                        }
                     }
                     op_index += 1;
                 }
@@ -358,6 +410,7 @@ fn run_probe(
         let forensics = forensics.clone();
         let keys = keys.clone();
         let config = config.to_string();
+        let deleted = deleted.clone();
         writer_handles.push(thread::spawn(move || {
             // This thread's own live (not-yet-self-deleted) versions per key.
             let mut own_history: HashMap<Vec<u8>, Vec<u64>> = HashMap::new();
@@ -381,6 +434,10 @@ fn run_probe(
                 // split churn from inserts.
                 if mix_deletes && history.len() > SELF_HISTORY_CAP {
                     let oldest = history.remove(0);
+                    // Record as deleted BEFORE physically removing it, so a
+                    // concurrent prober observing the absence sees the delete
+                    // record too and classifies it as a confound, not a loss.
+                    deleted.lock().unwrap().insert((key.clone(), oldest));
                     delete_version(&engine, &key, oldest);
                 }
 
@@ -401,6 +458,9 @@ fn run_probe(
                 forensics.checks.fetch_add(1, Ordering::Relaxed);
 
                 if !found.contains(&ts) {
+                    // Lag-immune: same thread, checked right after insert;
+                    // `ts` is just-inserted and never a self-delete target,
+                    // so a miss here is a genuine lost write.
                     forensics.record_miss(Miss {
                         config: config.clone(),
                         variant: "own_write",
@@ -413,6 +473,9 @@ fn run_probe(
                 }
                 for &prior_ts in history.iter() {
                     if !found.contains(&prior_ts) {
+                        // `history` already drops self-deleted versions, so a
+                        // miss here is a genuine loss of a still-live own
+                        // version — lag-immune, no confound possible.
                         forensics.record_miss(Miss {
                             config: config.clone(),
                             variant: "own_history",
@@ -436,6 +499,15 @@ fn run_probe(
     for h in prober_handles {
         h.join().unwrap();
     }
+
+    // Any recorded miss is now a genuine lost write (confounds excluded
+    // above); `confound_count` is reported only as a health signal that the
+    // delete-vs-probe race was actually exercised.
+    eprintln!(
+        "[{}] cross_thread confounds correctly excluded: {}",
+        config,
+        confound_count.load(Ordering::Relaxed),
+    );
 
     let forensics = Arc::try_unwrap(forensics).unwrap();
     RunTotals {
@@ -552,33 +624,21 @@ fn q37_probe_6t_4k() {
 }
 
 #[test]
-#[ignore = "Q-45 repro: pre-existing write loss under scheduling pressure trips this \
-            delete-churn config intermittently (not a scan bug — see ISSUES.md Q-45). \
-            Un-ignore when Q-45 is fixed."]
 fn q37_probe_2t_4k_del() {
     run_and_report("2t_4k_del", 2, 4, 1500, true, 3);
 }
 
 #[test]
-#[ignore = "Q-45 repro: pre-existing write loss under scheduling pressure trips this \
-            delete-churn config intermittently (not a scan bug — see ISSUES.md Q-45). \
-            Un-ignore when Q-45 is fixed."]
 fn q37_probe_4t_4k_del() {
     run_and_report("4t_4k_del", 4, 4, 1500, true, 3);
 }
 
 #[test]
-#[ignore = "Q-45 repro: pre-existing write loss under scheduling pressure trips this \
-            delete-churn config intermittently (not a scan bug — see ISSUES.md Q-45). \
-            Un-ignore when Q-45 is fixed."]
 fn q37_probe_8t_4k_del() {
     run_and_report("8t_4k_del", 8, 4, 1500, true, 3);
 }
 
 #[test]
-#[ignore = "Q-45 repro: pre-existing write loss under scheduling pressure trips this \
-            delete-churn config intermittently (not a scan bug — see ISSUES.md Q-45). \
-            Un-ignore when Q-45 is fixed."]
 fn q37_probe_6t_4k_del() {
     run_and_report("6t_4k_del", 6, 4, 1500, true, 3);
 }
@@ -586,9 +646,6 @@ fn q37_probe_6t_4k_del() {
 /// Dedicated long run: large op count; deletes keep the cluster bounded so
 /// the per-scan cost stays flat for the whole run.
 #[test]
-#[ignore = "Q-45 repro: pre-existing write loss under scheduling pressure trips this \
-            delete-churn config intermittently (not a scan bug — see ISSUES.md Q-45). \
-            Un-ignore when Q-45 is fixed."]
 fn q37_probe_8t_4k_longrun() {
     run_and_report("8t_4k_longrun", 8, 4, 12_000, true, 1);
 }

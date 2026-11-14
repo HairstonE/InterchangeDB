@@ -101,6 +101,10 @@ policy is fused into the WAL. Extract it.
   overlapping commits.
 - **EpochCommit** (planned) — Silo-style. Persist one epoch at a time and
   amortize fsync off the critical path.
+- **FusedLsmLog** (planned) — the LSM engine owns its log: the WAL fuses
+  into the memtable journal (RocksDB-style), so an LSM write is journaled
+  once, not twice. Removes the double-journal the generic key-level WAL
+  imposes on a log-structured engine; flushed SSTables need no log at all.
 - **AsyncCommit** (stretch) — acknowledge before durability, with a
   bounded loss window. For benchmarking the durability/throughput trade.
 

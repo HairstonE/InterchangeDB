@@ -54,7 +54,11 @@ jobs:
         run: cargo test --workspace --release
 
   # Q-44: the shuttle feature rotted silently for months because nothing
-  # compiled it. Check-only (model runs stay manual/long-form by design).
+  # compiled it. The check step keeps that guard across all targets. The
+  # test step runs the un-ignored models (the PCT guards, the BPM
+  # sweeps) so a model that compiles but no longer passes fails CI;
+  # the `#[ignore]`d soaks stay manual. Release: ~70s of model time
+  # versus ~190s in debug, and a cold release build is no slower.
   shuttle-check:
     name: check (shuttle)
     runs-on: ubuntu-latest
@@ -63,6 +67,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check shuttle feature compiles
         run: cargo check --features shuttle --all-targets
+      - name: Run shuttle models
+        run: cargo test --release --features shuttle --test it shuttle
 
   doc:
     name: doc

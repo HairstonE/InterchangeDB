@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Forgejo dump
+
+[Timer]
+OnCalendar=daily
+# Run a missed dump at the next boot, because the machine is not always on at midnight.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

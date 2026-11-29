@@ -1,0 +1,19 @@
+# Forgejo runner configuration for the local task forge (F-3).
+# Install as /etc/forgejo-runner/config.yaml. Keys not listed keep their defaults.
+log:
+  level: info
+runner:
+  # The registration result; relative to the service directory /var/lib/forgejo-runner.
+  file: .runner
+  # One job at a time: this machine has 4 cores and agents also compile on it.
+  capacity: 1
+  timeout: 3h
+  # Every job runs in a container. No label maps to the host, so no job can run on it.
+  labels:
+    - "docker:docker://rust:1-bookworm"
+container:
+  # Host networking lets a job reach the forge at localhost:3000 to clone the private repository.
+  network: host
+  privileged: false
+  # No host directory can be mounted into a job.
+  valid_volumes: []

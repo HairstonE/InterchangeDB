@@ -1,0 +1,14 @@
+# Proves that the local forge runner can run one job in a container (F-3).
+# It runs only when started by hand. Steps use plain shell, because the job image has no Node.js for actions.
+name: runner-smoke
+on:
+  workflow_dispatch:
+jobs:
+  smoke:
+    runs-on: docker
+    timeout-minutes: 15
+    steps:
+      - name: Clone the repository from the local forge
+        run: git -c http.extraHeader="Authorization: token ${{ github.token }}" clone --depth 1 "${{ github.server_url }}/${{ github.repository }}.git" repo
+      - name: Check formatting
+        run: cd repo && cargo --version && cargo fmt --all --check

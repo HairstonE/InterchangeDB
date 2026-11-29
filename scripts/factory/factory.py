@@ -55,7 +55,8 @@ def claim_conflicts(task, tasks):
     assert isinstance(task["claims"], list) and task in tasks
     conflicts = []
     for other in tasks:
-        if other["number"] == task["number"] or IN_PROGRESS not in other["labels"]:
+        # A closed task holds no claims, even if its in-progress label was never removed.
+        if other["number"] == task["number"] or other["state"] != "open" or IN_PROGRESS not in other["labels"]:
             continue
         pairs = [(a, b) for a in task["claims"] for b in other["claims"] if claims_overlap(a, b)]
         if pairs:

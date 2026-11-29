@@ -57,6 +57,16 @@ class FactoryTest(unittest.TestCase):
         other, pairs = factory.claim_conflicts(tasks[1], tasks)[0]
         self.assertEqual((other["number"], pairs), (1, [("src/a.rs", "src/")]))
 
+    def test_closed_task_holds_no_claims(self):
+        # Covers: a closed task that still carries the in-progress label must not block others. This
+        # happened on the live forge: task 2 closed with the label left on, and it hid two ready tasks.
+        tasks = [
+            task(1, state="closed", labels=["status/in-progress"], claims=["src/"]),
+            task(2, claims=["src/a.rs"]),
+        ]
+        self.assertEqual(factory.claim_conflicts(tasks[1], tasks), [])
+        self.assertEqual([t["number"] for t in factory.ready_tasks(tasks)], [2])
+
     def test_race_two_overlapping(self):
         # Covers: the state after two starts race and both set the label. Both must see a conflict and
         # back off, because the caller retries and this is the only rule that cannot let both keep.

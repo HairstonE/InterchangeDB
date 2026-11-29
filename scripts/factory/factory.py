@@ -64,8 +64,16 @@ def claim_conflicts(task, tasks):
     return conflicts
 
 
+def priority_rank(task):
+    """P0 sorts first; a task with no priority label sorts last."""
+    ranks = [int(label[-1]) for label in task["labels"] if re.fullmatch(r"priority/P\d", label)]
+    assert len(ranks) <= 1, "the priority label group is exclusive"
+    return ranks[0] if ranks else 9
+
+
 def ready_tasks(tasks):
-    return [
+    """Ready tasks in the order an agent takes them: by priority, then oldest first."""
+    ready = [
         t
         for t in tasks
         if t["state"] == "open"
@@ -73,6 +81,7 @@ def ready_tasks(tasks):
         and not is_blocked(t, tasks)
         and not claim_conflicts(t, tasks)
     ]
+    return sorted(ready, key=lambda t: (priority_rank(t), t["number"]))
 
 
 def find_cycle(tasks):
@@ -160,7 +169,7 @@ def main():
     tasks = fetch_tasks()
     if args.command == "ready":
         for task in ready_tasks(tasks):
-            print(task["number"], task["title"])
+            print(f"P{priority_rank(task)}", task["number"], task["title"])
     elif args.command == "cycles":
         cycle = find_cycle(tasks)
         if cycle:

@@ -12,3 +12,4 @@ data/traces/
 docs/reproductions/*/results/*.csv
 docs/reproductions/*/results/figures/
 
+__pycache__/

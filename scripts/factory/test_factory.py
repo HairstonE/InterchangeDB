@@ -57,6 +57,18 @@ class FactoryTest(unittest.TestCase):
         other, pairs = factory.claim_conflicts(tasks[1], tasks)[0]
         self.assertEqual((other["number"], pairs), (1, [("src/a.rs", "src/")]))
 
+    def test_ready_order_by_priority(self):
+        # Covers: the ready queue is the order of work, so a factory task (P1) comes before a spec
+        # (P2) and a bug (P3) whatever their numbers, and ties go to the older task.
+        tasks = [
+            task(1, labels=["priority/P3"]),
+            task(2, labels=["priority/P1"]),
+            task(3),
+            task(4, labels=["priority/P2"]),
+            task(5, labels=["priority/P1"]),
+        ]
+        self.assertEqual([t["number"] for t in factory.ready_tasks(tasks)], [2, 5, 4, 1, 3])
+
     def test_closed_task_holds_no_claims(self):
         # Covers: a closed task that still carries the in-progress label must not block others. This
         # happened on the live forge: task 2 closed with the label left on, and it hid two ready tasks.

@@ -1,0 +1,14 @@
+diff --git a/crates/idb-storage/src/engines/btree/tree.rs b/crates/idb-storage/src/engines/btree/tree.rs
+index 7593ff5..8d0d987 100644
+--- a/crates/idb-storage/src/engines/btree/tree.rs
++++ b/crates/idb-storage/src/engines/btree/tree.rs
+@@ -1544,8 +1544,8 @@ impl<'a> BTree<'a> {
+ 
+         // Latch coupling: acquire the root's read latch before releasing
+         // the header's.
+-        let root_guard = self.bpm.fetch_page_read(header.root_page_id)?;
+         drop(header_guard);
++        let root_guard = self.bpm.fetch_page_read(header.root_page_id)?;
+         Ok(Some(root_guard))
+     }
+ 

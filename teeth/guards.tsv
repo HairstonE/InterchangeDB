@@ -1,0 +1,7 @@
+Q-43	cargo test --test it q43 -j 2
+Q-40	cargo test --test stress q37_minimal_repro_2w1r_1sentinel -j 2
+Q-37	cargo test --test stress q37_probe_4t_4k_del -j 2
+Q-42	cargo test --test it txn_engine -j 2
+Q-30	cargo test --features shuttle --test it bpm_swap_shuttle -j 2	400
+Q-35	cargo test --features shuttle --test it shuttle_three_writer_storm_pct -j 2	400
+Q-36	cargo test --test it btree_byte_overflow -j 2	400

@@ -1,0 +1,13 @@
+diff --git a/crates/idb-sql/src/table/mod.rs b/crates/idb-sql/src/table/mod.rs
+index 72cf989..4e2bb87 100644
+--- a/crates/idb-sql/src/table/mod.rs
++++ b/crates/idb-sql/src/table/mod.rs
+@@ -128,8 +128,6 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
+             // row's PK lock whenever two writers would actually collide on
+             // it (see Q-43's probe/finding for why entry-key locking alone
+             // protects nothing here).
+-            self.engine
+-                .lock_for_write(&self.unique_prefix_lock_key(ix, &prefix))?;
+             let self_key = self.build_index_key(ix, new_row)?;
+             // `prefix_increment`, not `byte_increment`: entries carry an
+             // arbitrary PK suffix after the prefix, so the upper bound

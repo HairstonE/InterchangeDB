@@ -1,0 +1,16 @@
+diff --git a/crates/idb-storage/src/buffer/buffer_pool_manager.rs b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+index d60b1b9..f72c1a4 100644
+--- a/crates/idb-storage/src/buffer/buffer_pool_manager.rs
++++ b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+@@ -694,11 +694,6 @@ impl BufferPoolManager {
+                         frame.pin_count(),
+                         frame.is_dirty()
+                     );
+-                    if let Some(pid) = old_page_id {
+-                        let mut replacer = self.replacer.lock();
+-                        replacer.record_access(frame_id, pid);
+-                        replacer.set_evictable(frame_id, frame.pin_count() == 0);
+-                    }
+                     drop(pt);
+                     continue;
+                 }

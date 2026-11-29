@@ -1,0 +1,29 @@
+diff --git a/crates/idb-storage/src/engines/btree/tree.rs b/crates/idb-storage/src/engines/btree/tree.rs
+index 7593ff5..c82a5c7 100644
+--- a/crates/idb-storage/src/engines/btree/tree.rs
++++ b/crates/idb-storage/src/engines/btree/tree.rs
+@@ -827,7 +827,6 @@ impl<'a> BTree<'a> {
+         leaf_page_id: PageId,
+     ) -> Result<()> {
+         let mut left_guard = self.bpm.fetch_page_write(left_page_id)?;
+-        let mut leaf_guard = self.bpm.fetch_page_write(leaf_page_id)?;
+ 
+         let (stolen_key, stolen_value, was_tombstoned) = {
+             let mut left = decode_leaf_node(left_guard.as_slice());
+@@ -845,6 +844,8 @@ impl<'a> BTree<'a> {
+             encode_leaf_node(&left, left_guard.as_mut_slice());
+             (key, value, was_tomb)
+         };
++        drop(left_guard);
++        let mut leaf_guard = self.bpm.fetch_page_write(leaf_page_id)?;
+ 
+         let new_separator = {
+             let mut leaf = decode_leaf_node(leaf_guard.as_slice());
+@@ -878,7 +879,6 @@ impl<'a> BTree<'a> {
+         };
+ 
+         drop(leaf_guard);
+-        drop(left_guard);
+ 
+         // Update parent separator using held guard.
+         let mut parent = decode_internal_node(parent_guard.as_slice());

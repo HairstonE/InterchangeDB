@@ -1,0 +1,35 @@
+diff --git a/crates/idb-storage/src/buffer/buffer_pool_manager.rs b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+index d60b1b9..303feb3 100644
+--- a/crates/idb-storage/src/buffer/buffer_pool_manager.rs
++++ b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+@@ -654,10 +654,6 @@ impl BufferPoolManager {
+             // mapped, so a concurrent fetch of `old_page_id` cache-hits the
+             // correct in-pool frame rather than the stale disk slot.
+             // `flush_frame` is a no-op when the frame is clean.
+-            if let Some(pid) = old_page_id {
+-                self.flush_frame(frame_id, pid)?;
+-            }
+-
+             // Phase 3: commit. If a racing fetch pinned or re-dirtied the frame
+             // during the flush, abandon — that racer re-tracked it in the
+             // replacer, so nothing is lost — and retry. Otherwise unmap it and
+@@ -669,7 +665,7 @@ impl BufferPoolManager {
+                 // now reflect only other threads that touched the page during
+                 // the flush.
+                 frame.unpin();
+-                if frame.pin_count() > 0 || frame.is_dirty() {
++                if frame.pin_count() > 0 {
+                     // Still in use, or re-dirtied during the flush — abandon.
+                     //
+                     // Q-35: restore the replacer state OURSELVES. The racing
+@@ -719,6 +715,10 @@ impl BufferPoolManager {
+                     pt.remove(&pid);
+                 }
+                 frame.set_page_id(None);
++                drop(pt);
++                if let Some(pid) = old_page_id {
++                    self.flush_frame(frame_id, pid)?;
++                }
+             }
+ 
+             self.stats.evictions.fetch_add(1, Ordering::Relaxed);

@@ -1,0 +1,13 @@
+diff --git a/crates/idb-storage/src/engines/btree/node.rs b/crates/idb-storage/src/engines/btree/node.rs
+index 27d7ab0..cba89a1 100644
+--- a/crates/idb-storage/src/engines/btree/node.rs
++++ b/crates/idb-storage/src/engines/btree/node.rs
+@@ -540,7 +540,7 @@ impl LeafNode {
+     /// entry — the "insert first, then split" window covers one overflow
+     /// entry of either kind.
+     pub fn needs_split(&self) -> bool {
+-        self.physical_size() as u16 > self.header.max_size || self.encoded_size() > PAGE_SIZE
++        self.physical_size() as u16 > self.header.max_size
+     }
+ 
+     /// Choose a split index for this leaf's sorted entries.

@@ -1,0 +1,16 @@
+diff --git a/crates/idb-sql/src/table/mod.rs b/crates/idb-sql/src/table/mod.rs
+index 72cf989..606e9b0 100644
+--- a/crates/idb-sql/src/table/mod.rs
++++ b/crates/idb-sql/src/table/mod.rs
+@@ -439,10 +439,7 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
+     /// through, since `RowLayout` is the only impl today; revisit when
+     /// `ColumnLayout` (Phase 19) lands with a different physical key shape.
+     fn row_lock_key(&self, pk_encoded: &[u8]) -> Vec<u8> {
+-        let mut key = Vec::with_capacity(4 + pk_encoded.len());
+-        key.extend_from_slice(&self.schema.table_id.0.to_be_bytes());
+-        key.extend_from_slice(pk_encoded);
+-        key
++        pk_encoded.to_vec()
+     }
+ 
+     /// Lock token serializing a UNIQUE index's check-then-insert for one

@@ -8,7 +8,10 @@ User=forgejo
 Group=forgejo
 # The dump needs a scratch directory and an output directory the forgejo user can write.
 # --work-path is not passed: confirm /usr/bin/forgejo finds its work path from app.ini before installing.
-ExecStartPre=/usr/bin/install -d -m 700 -o forgejo -g forgejo /var/backups/forgejo
+# The `+` prefix runs this one command as root: the forgejo user cannot create /var/backups.
+# The working directory matches the forge service, so the dump finds the same work path.
+WorkingDirectory=/var/lib/forgejo
+ExecStartPre=+/usr/bin/install -d -m 700 -o forgejo -g forgejo /var/backups/forgejo
 ExecStart=/usr/bin/sh -c '/usr/bin/forgejo dump --config /etc/forgejo/app.ini --type tar.gz --quiet --file /var/backups/forgejo/forgejo-dump-$(date +%%Y%%m%%d-%%H%%M%%S).tar.gz'
 # Keep the newest 14 dumps; the timestamp in the name sorts by age.
 ExecStartPost=/usr/bin/sh -c 'ls -1 /var/backups/forgejo/forgejo-dump-*.tar.gz | head -n -14 | xargs -r rm --'

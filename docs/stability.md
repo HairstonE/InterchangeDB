@@ -2,7 +2,7 @@
 
 How InterchangeDB is verified, and why the suite is shaped the way it is.
 This file describes strategy and mechanisms. Discrete open items live in
-[`../ISSUES.md`](../ISSUES.md) (the quality tracker, `Q-NN` numbers), and
+the task tracker (`Q-NN` numbers), and
 the conformance-matrix mechanics live in
 [`../testkit/README.md`](../testkit/README.md).
 
@@ -90,7 +90,7 @@ write skew). A new level is one registry line.
 
 ## Open extensions
 
-Tracked in `ISSUES.md` when picked up:
+Tracked in the task tracker when picked up:
 
 - `shuttle` over the transaction/lock cone. The buffer pool is
   instrumented. The lock manager and transaction engine are not yet. The

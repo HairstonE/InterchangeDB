@@ -3,8 +3,8 @@
 //! Phase 14 introduces this trait so planners (P14.6 onward) can compare
 //! alternative plans by summing per-operator costs. The first impl
 //! `DefaultCostModel` uses textbook formulas with fixed IO/CPU weights;
-//! the calibration story (predicted vs actual IO) is a deferred item in
-//! `ISSUES.md` and lands in Phase 16's tuning loop.
+//! the calibration story (predicted vs actual IO) is a deferred item
+//! and lands in Phase 16's tuning loop.
 //!
 //! ## What's cost in?
 //!

@@ -352,7 +352,7 @@ fn gc_status_without_txn_manager_returns_error() {
 /// Needs `ReadCommitted`: under the default `SnapshotIsolation`,
 /// first-committer-wins would abort `first`'s commit on this exact
 /// inversion instead of letting both commit with the wrong keeper — that
-/// abort is how SI structurally masks Q-39 (see ISSUES.md Q-39).
+/// abort is how SI structurally masks Q-39 (see Q-39).
 #[test]
 fn gc_keeper_follows_commit_order_not_begin_order() {
     use std::sync::Arc;

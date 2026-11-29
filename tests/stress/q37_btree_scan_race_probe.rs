@@ -1,4 +1,4 @@
-//! WHY this file exists: opened for Q-37 but found Q-40 instead (ISSUES.md)
+//! WHY this file exists: opened for Q-37 but found Q-40 instead
 //! — raw `get`/`contains` strands on a stale root across a racing root
 //! change (`get_root_page_id`'s first hop is not latch-coupled, unlike every
 //! later hop) and can return `None` for a live key; `scan` self-heals via its
@@ -12,7 +12,7 @@
 //!
 //! Q-37 investigation probe — raw B+Tree, no txn/MVCC layer.
 //!
-//! ISSUES.md Q-37: under concurrent SI storms, two overlapping txns both
+//! Q-37: under concurrent SI storms, two overlapping txns both
 //! commit a write to the same key — first-committer-wins must not have SEEN
 //! the already-committed version, implying `engine.scan`/`get` can miss a
 //! durably-inserted entry during concurrent B-tree structural change (split,

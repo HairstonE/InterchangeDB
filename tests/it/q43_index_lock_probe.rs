@@ -3,7 +3,7 @@
 //! `Table::put_index_entries` / `delete_index_entries` write/delete index
 //! entries via `ix.engine.put`/`delete` with no `lock_for_write` at all —
 //! unlike PK writes, which (post-Q-42) lock the exact row storage key.
-//! ISSUES.md's Q-43 row flags three dangerous shapes to probe:
+//! The Q-43 task flags three dangerous shapes to probe:
 //!
 //! (a) two txns inserting DIFFERENT rows with the SAME non-unique index
 //!     value — do their entries collide, losing one?

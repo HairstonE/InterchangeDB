@@ -15,11 +15,10 @@ files. Then read a reference doc only when its topic is your task.
 | Doc | Read when… |
 |-----|------------|
 | [`plan-tpch.md`](plan-tpch.md) | You touch TPC-H: the harness (`bin/tpch`) reference, validated results, open levers. The build history is in this file's git history. |
-| [`stability.md`](stability.md) | You reason about the testing and verification strategy (deterministic concurrency, fault injection). Complements `../ISSUES.md`. |
+| [`stability.md`](stability.md) | You reason about the testing and verification strategy (deterministic concurrency, fault injection). Complements the task tracker. |
 | [`seams.md`](seams.md) | You touch a swappable boundary (engine, policy, disk) and decide between static and `dyn`. |
 | [`plan-versioned-indexes.md`](plan-versioned-indexes.md) | You pick up the (unscheduled) versioned-secondary-index design. |
 | [`tpch-timings.md`](tpch-timings.md) | You want query-shape timings (re-timed post-H6, 2026-09-20). Carries one open plan-shape observation. |
-| [`../ISSUES.md`](../ISSUES.md) | You check or add an open quality item. This is the live tracker. |
 
 ## Component docs (co-located with what they describe)
 

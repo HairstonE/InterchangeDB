@@ -74,7 +74,7 @@ fn seed_pages(bpm: &BufferPoolManager) -> Vec<(PageId, u8)> {
 // interleaving (`byte 0 of PageId(12) == 23`, page 22's marker in page 12's
 // slot). ~rare (15/15 local), both shuttle models still pass → the failing
 // schedule is unmodeled. Fix via a shuttle model that composes the dirty-writer
-// path + swap + same-page contention (not inspection). See ISSUES.md Q-35.
+// path + swap + same-page contention (not inspection). See Q-35.
 #[test]
 fn marquee_hot_swap_storm_all_six_policies_both_modes() {
     let bpm = build_bpm();

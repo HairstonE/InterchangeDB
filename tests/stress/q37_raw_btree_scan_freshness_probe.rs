@@ -1,4 +1,4 @@
-//! WHY this file exists: guards Q-37 (ISSUES.md) — a B-tree-specific SI
+//! WHY this file exists: guards Q-37 — a B-tree-specific SI
 //! conflict-check escape where `check_write`'s pre-insert version scan could
 //! miss or leak entries during concurrent split/merge/redistribute churn.
 //! This probe found and quantified it directly against raw `BTreeEngine`

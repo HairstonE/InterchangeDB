@@ -1,5 +1,5 @@
 //! Q-39 regression guard: committed-write shadowing via begin_ts-ordered
-//! version keys; see ISSUES.md Q-39.
+//! version keys; see Q-39.
 //!
 //! Ported from D3's original Q-37 investigation unit (this file predates the
 //! Q-39 root-cause and was written to chase a different symptom — committed

@@ -35,7 +35,7 @@
 //!
 //! The "no torn page passes checksum undetected" invariant needs torn-write
 //! fault injection in the *engine* data file (not WAL truncation) and is the
-//! next pillar-D milestone — out of scope here. See the Q-32 row in ISSUES.md.
+//! next pillar-D milestone — out of scope here. See Q-32.
 
 use std::collections::HashMap;
 use std::fs;

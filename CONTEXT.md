@@ -106,5 +106,5 @@ enforce the seams.
 - Names carry units and qualifiers last (`latency_ms_max`). Assertions guard
   the positive *and* the negative space. Loops and resources have explicit
   bounds.
-- `ISSUES.md` is the live quality tracker. `docs/stability.md` gives the
+- The task tracker holds the live quality items (`Q-NN`). `docs/stability.md` gives the
   testing strategy.

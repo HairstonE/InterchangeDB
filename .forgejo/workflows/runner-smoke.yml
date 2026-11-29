@@ -9,6 +9,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Clone the repository from the local forge
-        run: git -c http.extraHeader="Authorization: token ${{ github.token }}" clone --depth 1 "${{ github.server_url }}/${{ github.repository }}.git" repo
+        run: |
+          git -c http.extraHeader="Authorization: token ${{ github.token }}" clone --depth 1 "${{ github.server_url }}/${{ github.repository }}.git" repo
       - name: Check formatting
         run: cd repo && cargo --version && cargo fmt --all --check

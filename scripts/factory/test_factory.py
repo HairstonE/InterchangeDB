@@ -57,6 +57,33 @@ class FactoryTest(unittest.TestCase):
         other, pairs = factory.claim_conflicts(tasks[1], tasks)[0]
         self.assertEqual((other["number"], pairs), (1, [("src/a.rs", "src/")]))
 
+    def test_race_two_overlapping(self):
+        # Covers: the state after two starts race and both set the label. Both must see a conflict and
+        # back off, because the caller retries and this is the only rule that cannot let both keep.
+        tasks = [task(3, labels=["status/in-progress"], claims=["src/"]),
+                 task(5, labels=["status/in-progress"], claims=["src/a.rs"])]
+        self.assertEqual([factory.claim_conflicts(t, tasks)[0][0]["number"] for t in tasks], [5, 3])
+
+    def test_race_three_overlapping(self):
+        # Covers: with three racers all of them back off, since each sees at least one other.
+        tasks = [task(n, labels=["status/in-progress"], claims=["src/"]) for n in (7, 2, 4)]
+        self.assertTrue(all(len(factory.claim_conflicts(t, tasks)) == 2 for t in tasks))
+
+    def test_race_disjoint(self):
+        # Covers: in-progress tasks with disjoint claims do not interfere, so nobody backs off.
+        tasks = [task(1, labels=["status/in-progress"], claims=["a/"]),
+                 task(2, labels=["status/in-progress"], claims=["b/"])]
+        self.assertTrue(all(factory.claim_conflicts(t, tasks) == [] for t in tasks))
+
+    def test_race_late_lower_number(self):
+        # Covers: the counterexample to a lower-number-wins rule. Task 5 sets first and sees no
+        # conflict, so it keeps. Task 3 then sets, sees 5 and must back off even though 3 is lower;
+        # otherwise both would hold the claim.
+        five = task(5, labels=["status/in-progress"], claims=["src/"])
+        self.assertEqual(factory.claim_conflicts(five, [five]), [])
+        three = task(3, labels=["status/in-progress"], claims=["src/"])
+        self.assertEqual(factory.claim_conflicts(three, [three, five])[0][0]["number"], 5)
+
     def test_cycles(self):
         # Covers: a planted 1 -> 2 -> 3 -> 1 cycle is found; a diamond DAG (shared descendant) is not a false positive.
         cyclic = [task(1, blocked_by=[2]), task(2, blocked_by=[3]), task(3, blocked_by=[1])]

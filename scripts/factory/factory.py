@@ -11,6 +11,7 @@ from pathlib import Path
 API = "http://127.0.0.1:3000/api/v1/repos/erich/interchangedb"
 TOKEN_PATH = Path.home() / ".config/interchangedb-factory/token"
 IN_PROGRESS = "status/in-progress"
+READY = "status/ready"
 PAGE_SIZE = 50
 PAGES_MAX = 100  # Bounds the fetch loop; 5000 issues is far beyond this repo.
 
@@ -171,6 +172,18 @@ def main():
             sys.exit(f"task {task['number']} overlaps in-progress task {other['number']}: {pairs}")
         labels = {label["name"]: label["id"] for label in request("GET", f"{API}/labels")}
         request("POST", f"{API}/issues/{task['number']}/labels", {"labels": [labels[IN_PROGRESS]]})
+        # Fetch again and back off on ANY overlapping in-progress task, whatever its number. A
+        # lower-number-wins rule is unsafe: if 5 sets and checks before 3 sets, 5 keeps, and then 3
+        # sees 5 but wins the tie-break, so both keep. With back-off on any conflict, each racer
+        # checks after its own set, so both keeping would need each check to precede the other's
+        # set, a cycle in time. Exact-simultaneous starts may both back off; the caller retries.
+        tasks = fetch_tasks()
+        conflicts = claim_conflicts(get_task(tasks, task["number"]), tasks)
+        if conflicts:
+            other, pairs = conflicts[0]
+            # The status label group is exclusive on the server, so this replaces in-progress.
+            request("POST", f"{API}/issues/{task['number']}/labels", {"labels": [labels[READY]]})
+            sys.exit(f"task {task['number']} backed off: overlaps in-progress task {other['number']} over {pairs}")
     else:
         task = get_task(tasks, args.number)
         changed = subprocess.run(

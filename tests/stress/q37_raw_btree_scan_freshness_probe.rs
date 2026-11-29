@@ -95,10 +95,12 @@
 //! regression, not an expected finding.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use interchangedb::buffer::BufferPoolManager;
 use interchangedb::storage::MemoryDiskManager;
@@ -313,6 +315,9 @@ fn scan_versions(
 // One run
 // ---------------------------------------------------------------------------
 
+/// Wall-clock bound on one `run_probe` call (see the watchdog inside).
+const RUN_TIME_LIMIT: Duration = Duration::from_secs(600);
+
 /// Run one probe: `num_threads` writer/prober pairs hammering `num_keys`
 /// user keys with `ops_per_thread` inserts each. `mix_deletes` enables
 /// variant (c).
@@ -493,12 +498,29 @@ fn run_probe(
         }));
     }
 
+    // Watchdog: with a Q-40 fault planted, this run intermittently goes
+    // fully asleep (every worker parked on a futex, zero CPU) and `join`
+    // below never returns. A clean run finishes in ~80 s on 4 cores, so
+    // ten minutes without finishing is a hang: fail fast with a message
+    // instead of stalling the whole suite (teeth/README.md, F-10).
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        if done_rx.recv_timeout(RUN_TIME_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            // Raw stderr, not `eprintln!`: the harness captures the macro
+            // and abort would discard the captured text.
+            let message = format!("Q-37 probe HANG: run exceeded {RUN_TIME_LIMIT:?}; aborting\n");
+            let _ = std::io::stderr().write_all(message.as_bytes());
+            std::process::abort();
+        }
+    });
+
     for h in writer_handles {
         h.join().unwrap();
     }
     for h in prober_handles {
         h.join().unwrap();
     }
+    let _ = done_tx.send(());
 
     // Any recorded miss is now a genuine lost write (confounds excluded
     // above); `confound_count` is reported only as a health signal that the

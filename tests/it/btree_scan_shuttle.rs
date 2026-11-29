@@ -350,3 +350,65 @@ fn shuttle_scan_vs_merge_random() {
     let scheduler = RandomScheduler::new(100_000);
     Runner::new(scheduler, config_with_stack()).run(scan_vs_merge_scenario);
 }
+
+// =============================================================================
+// Variant 3: point reads vs. a concurrent ROOT transition (Q-40)
+// =============================================================================
+
+const ROOT_LEAF_MAX: u16 = 2;
+const ROOT_INTERNAL_MAX: u16 = 3;
+
+/// Q-40 model (verification path 6, shuttle model checking). Covers the
+/// first hop of `get`/`contains`: the root page id must be latched before
+/// the header latch is released. It matters because a root transition in
+/// that gap strands the reader on the orphaned ex-root, so a live key reads
+/// as absent.
+///
+/// How: the tree's only leaf (the root) holds ts 0 and ts 1, which are never
+/// deleted. Thread B inserts ts 2, which overflows the root leaf and splits
+/// it (`mid = 1`): ts 0 stays on the old root, ts 1 and ts 2 move to a new
+/// right page under a new root. Thread A reads ts 0 and ts 1. If A resolved
+/// the old root id and B's split then finishes, A's ts 1 read lands on the
+/// shrunken old root and returns `None`.
+fn get_vs_root_split_scenario() {
+    let bpm = Arc::new(BufferPoolManager::new(POOL_SIZE, MemoryDiskManager::new()));
+    let header_id = setup_tree(&bpm);
+
+    {
+        let tree = BTree::with_sizes(&bpm, header_id, ROOT_LEAF_MAX, ROOT_INTERNAL_MAX);
+        for ts in 0..=1u32 {
+            tree.insert(&mvcc_key(CLUSTER_A, ts), b"v").expect("seed");
+        }
+    }
+
+    let b_read = bpm.clone();
+    let reader = shuttle::thread::spawn(move || {
+        let tree = BTree::with_sizes(&b_read, header_id, ROOT_LEAF_MAX, ROOT_INTERNAL_MAX);
+        for ts in [1u32, 0] {
+            let got = tree.get(&mvcc_key(CLUSTER_A, ts)).expect("get");
+            assert_eq!(
+                got.as_deref(),
+                Some(&b"v"[..]),
+                "MISS: live key ts={} read as absent during a root split",
+                ts
+            );
+        }
+        assert!(tree.contains(&mvcc_key(CLUSTER_A, 1)).expect("contains"));
+    });
+
+    let b_write = bpm.clone();
+    let writer = shuttle::thread::spawn(move || {
+        let tree = BTree::with_sizes(&b_write, header_id, ROOT_LEAF_MAX, ROOT_INTERNAL_MAX);
+        tree.insert(&mvcc_key(CLUSTER_A, 2), b"v")
+            .expect("root-splitting insert");
+    });
+
+    reader.join().unwrap();
+    writer.join().unwrap();
+}
+
+#[test]
+fn shuttle_get_vs_root_split_pct() {
+    let scheduler = PctScheduler::new(5, 50_000);
+    Runner::new(scheduler, config_with_stack()).run(get_vs_root_split_scenario);
+}

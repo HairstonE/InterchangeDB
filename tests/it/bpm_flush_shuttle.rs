@@ -14,12 +14,12 @@
 //! marker (never another page's bytes), both from cache and after every frame
 //! has been evicted and reloaded from disk.
 //!
-//! Each reproducing test is `#[ignore]`d with its Q-number: it fails on the
-//! current code by design and is to be un-ignored with the fix.
+//! Each test failed on the code before its fix and now guards that fix.
 
 use interchangedb::buffer::BufferPoolManager;
 use interchangedb::storage::MemoryDiskManager;
 use interchangedb::PageId;
+use testkit::faults::FaultInjectionDiskManager;
 
 use shuttle::scheduler::{PctScheduler, RandomScheduler};
 use shuttle::sync::Arc;
@@ -168,16 +168,50 @@ fn flush_without_pin_scenario() {
     check_all(&bpm, &pages, &[2, 1, 1], &[1, 0, 2], "after reload");
 }
 
+/// Q-46 fix, error path: the loader maps the page before the disk read, so
+/// other threads can pin the frame while it loads. Here the first disk read
+/// fails. Two fetchers and a flusher race on the page: each either waits on
+/// the failed load (and must give its pin back) or arrives later and loads
+/// the page itself. Afterward no frame is leaked or left pinned, and every
+/// page still holds its own bytes.
+fn failed_load_with_waiters_scenario() {
+    let disk = FaultInjectionDiskManager::new(MemoryDiskManager::new()).with_read_errors(1);
+    let bpm = Arc::new(BufferPoolManager::new(POOL_SIZE, disk));
+    let pages = seed(&bpm);
+    let target = pages[0]; // on disk only, so the first fetch is a failed read
+
+    let fetchers: Vec<_> = (0..2)
+        .map(|_| {
+            let b = bpm.clone();
+            // The fetch that reads first fails; one that waits on it fails too.
+            shuttle::thread::spawn(move || drop(b.fetch_page_read(target)))
+        })
+        .collect();
+    let b = bpm.clone();
+    let flusher = shuttle::thread::spawn(move || b.flush_page(target).expect("flush"));
+    for fetcher in fetchers {
+        fetcher.join().unwrap();
+    }
+    flusher.join().unwrap();
+
+    assert_eq!(
+        bpm.free_frame_count() + bpm.page_count(),
+        POOL_SIZE,
+        "a failed load leaked a frame"
+    );
+    // Needs both frames unpinned, and reloads every page from disk.
+    evict_everything(&bpm);
+    check_all(&bpm, &pages, &[1, 1, 1], &[0, 1, 2], "after failed load");
+}
+
 // PCT finds each race in a few iterations. Uniform-random also finds Q-46 and
 // Q-47 but missed Q-48 in 100k iterations, so Q-48 has no random variant.
 #[test]
-#[ignore = "Q-46: reproduces an open bug; un-ignore with the fix"]
 fn shuttle_q46_stale_publish_pct() {
     Runner::new(PctScheduler::new(5, 50_000), config_with_stack()).run(stale_publish_scenario);
 }
 
 #[test]
-#[ignore = "Q-46: reproduces an open bug; un-ignore with the fix"]
 fn shuttle_q46_stale_publish_random() {
     Runner::new(RandomScheduler::new(100_000), config_with_stack()).run(stale_publish_scenario);
 }
@@ -195,4 +229,10 @@ fn shuttle_q47_dirty_cleared_random() {
 #[test]
 fn shuttle_q48_flush_without_pin_pct() {
     Runner::new(PctScheduler::new(5, 50_000), config_with_stack()).run(flush_without_pin_scenario);
+}
+
+#[test]
+fn shuttle_q46_failed_load_with_waiters_pct() {
+    Runner::new(PctScheduler::new(5, 50_000), config_with_stack())
+        .run(failed_load_with_waiters_scenario);
 }

@@ -109,6 +109,11 @@ impl BufferPoolManager {
     pub fn fetch_page_read(&self, page_id: PageId) -> Result<PageReadGuard<'_>> {
         let frame_id = self.fetch_page_internal(page_id)?;
         let lock = self.frames[frame_id.0].page();
+        if self.frames[frame_id.0].page_id() != Some(page_id) {
+            drop(lock);
+            self.release_load_waiter(frame_id);
+            return Err(Error::PageNotFound(page_id.0));
+        }
         Ok(PageReadGuard::new(self, frame_id, page_id, lock))
     }
 
@@ -123,6 +128,11 @@ impl BufferPoolManager {
     pub fn fetch_page_write(&self, page_id: PageId) -> Result<PageWriteGuard<'_>> {
         let frame_id = self.fetch_page_internal(page_id)?;
         let lock = self.frames[frame_id.0].page_mut();
+        if self.frames[frame_id.0].page_id() != Some(page_id) {
+            drop(lock);
+            self.release_load_waiter(frame_id);
+            return Err(Error::PageNotFound(page_id.0));
+        }
         Ok(PageWriteGuard::new(self, frame_id, page_id, lock))
     }
 
@@ -272,7 +282,16 @@ impl BufferPoolManager {
         // while holding the page table would invert the latch -> pt order.
         // The guard's drop releases the latch, then unpins through the normal
         // path, so the replacer state is restored under the Q-35 rule.
-        let guard = PageReadGuard::new(self, frame_id, page_id, self.frames[frame_id.0].page());
+        let frame = &self.frames[frame_id.0];
+        let page = frame.page();
+        if frame.page_id() != Some(page_id) {
+            // Q-46: the frame was still loading when we pinned it, and the
+            // load failed. The page is not resident, so nothing to flush.
+            drop(page);
+            self.release_load_waiter(frame_id);
+            return Ok(());
+        }
+        let guard = PageReadGuard::new(self, frame_id, page_id, page);
         self.write_back_if_dirty(frame_id, page_id, &guard)
     }
 
@@ -504,45 +523,37 @@ impl BufferPoolManager {
         }
     }
 
+    /// Cache miss: reserve the mapping first, then read the page (Q-46).
+    ///
+    /// The frame is write-latched and published in the page table BEFORE the
+    /// disk read, so the page is never "in flight" and unmapped. A second
+    /// loader of the same page finds the mapping and adopts it; no thread can
+    /// load, change and evict the page behind our back, because our pin keeps
+    /// the frame resident until the bytes are in. A hit on the frame pins it
+    /// and then waits on the latch, so it never sees half-loaded bytes.
+    ///
+    /// Lock order: frame latch (taken while the frame is private, so it never
+    /// blocks for long) -> page_table -> replacer. The disk lock is taken under
+    /// the latch with no other BPM lock held, as the flush path already does.
     fn handle_cache_miss(&self, page_id: PageId) -> Result<FrameId> {
         self.stats.cache_misses.fetch_add(1, Ordering::Relaxed);
 
         let frame_id = self.get_free_frame(page_id)?;
-
-        let page_data = {
-            let mut dm = self.disk_manager.lock();
-            dm.read_page(page_id)?
-        };
-
-        self.stats.pages_read.fetch_add(1, Ordering::Relaxed);
-
         let frame = &self.frames[frame_id.0];
 
-        {
-            let mut page = frame.page_mut();
-            page.as_mut_slice().copy_from_slice(page_data.as_slice());
-        }
-
+        // The frame is private (not free, not mapped, not tracked), so no
+        // thread holds its latch and this does not block.
+        let mut page = frame.page_mut();
         frame.set_page_id(Some(page_id));
         frame.pin();
 
         // Publish under pt.write, re-checking for a concurrent loader of the
-        // same page. Two threads can pass the fast-path miss check (the read
-        // lock is released before we get here) and both reach this point for
-        // the same page. Without this re-check both would insert, the loser
-        // becomes a "ghost" frame (holds the page, mapped nowhere but still
-        // evictable), and evicting that ghost later corrupts the page table —
-        // surfacing as cross-page data corruption under the swap storm.
-        //
-        // Disk I/O stays above this lock (off the hot path); we only
-        // re-validate at publish time. Lock order matches evict_page /
-        // swap_policy / delete_page: page_table outer, replacer inner.
+        // same page (Q-30 ghost-frame fix). Two threads can pass the fast-path
+        // miss check; the second one adopts the winner here.
         let mut pt = self.page_table.write();
         if let Some(&winner) = pt.get(&page_id) {
-            // Lost the load race. Adopt the winner as a cache hit — pin it
-            // under pt.write so a racing evictor's pin check abandons it, just
-            // like handle_cache_hit — then return our unused frame to the free
-            // list.
+            // Lost the load race. Adopt the winner as a cache hit, pinned
+            // under pt.write so a racing evictor's pin check abandons it.
             crate::sync_trace!(
                 "miss p{}: LOST race, adopt f{}, free f{}",
                 page_id.0,
@@ -561,6 +572,7 @@ impl BufferPoolManager {
             frame.unpin();
             frame.set_page_id(None);
             frame.clear_dirty();
+            drop(page);
             self.free_list.lock().push(frame_id);
 
             return Ok(winner);
@@ -574,7 +586,65 @@ impl BufferPoolManager {
         }
         drop(pt);
 
-        Ok(frame_id)
+        // Read with only the write latch held; the mapping and our pin already
+        // protect the frame.
+        let read_result = {
+            let mut dm = self.disk_manager.lock();
+            dm.read_page(page_id)
+        };
+        match read_result {
+            Ok(page_data) => {
+                self.stats.pages_read.fetch_add(1, Ordering::Relaxed);
+                page.as_mut_slice().copy_from_slice(page_data.as_slice());
+                Ok(frame_id)
+            }
+            Err(error) => {
+                // Unmap and clear the id under the latch, so every waiter that
+                // already hit this frame sees `page_id() == None` when it gets
+                // the latch (see `release_load_waiter`).
+                let mut pt = self.page_table.write();
+                pt.remove(&page_id);
+                frame.set_page_id(None);
+                let free_now = self.release_failed_frame(frame_id);
+                drop(pt);
+                drop(page);
+                if free_now {
+                    self.free_list.lock().push(frame_id);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Drops one pin on a frame whose load failed (caller holds pt.write and
+    /// the page is unmapped). The thread that drops the last pin untracks the
+    /// frame and must push it to the free list: returns true for that thread.
+    /// pt.write serializes these decrements, so exactly one thread sees zero.
+    fn release_failed_frame(&self, frame_id: FrameId) -> bool {
+        let frame = &self.frames[frame_id.0];
+        assert!(
+            frame.page_id().is_none(),
+            "failed frame still has a page id"
+        );
+        if frame.unpin() != 0 {
+            return false;
+        }
+        self.replacer.lock().remove(frame_id);
+        frame.clear_dirty();
+        true
+    }
+
+    /// Called by a thread that pinned a mapped frame, waited on its latch,
+    /// and found that the frame holds no page: the load it waited for failed.
+    /// The caller has already dropped its latch. Drops the caller's pin and
+    /// frees the frame if that was the last pin.
+    fn release_load_waiter(&self, frame_id: FrameId) {
+        let pt = self.page_table.write();
+        let free_now = self.release_failed_frame(frame_id);
+        drop(pt);
+        if free_now {
+            self.free_list.lock().push(frame_id);
+        }
     }
 
     // ========================================================================

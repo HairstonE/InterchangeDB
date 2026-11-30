@@ -152,3 +152,38 @@ fn after_injection_exhausted_normal_operations_resume() {
         .new_page()
         .expect("post-failure allocation should succeed");
 }
+
+#[test]
+fn failed_read_returns_the_error_and_leaks_no_frame() {
+    // Q-46 error path: the loader maps the page before it reads it, so a
+    // failed read must unmap, untrack and free the frame again. A leak would
+    // shrink the pool by one frame per failure.
+    let dm = FaultInjectionDiskManager::new(MemoryDiskManager::new()).with_read_errors(1);
+    let bpm = BufferPoolManager::new(2, dm);
+
+    // Three pages in a two-frame pool: page 0 ends up on disk only.
+    let pid0 = bpm.new_page().unwrap().page_id();
+    let _pid1 = bpm.new_page().unwrap().page_id();
+    let _pid2 = bpm.new_page().unwrap().page_id();
+    assert!(!bpm.contains_page(pid0));
+
+    match bpm.fetch_page_read(pid0) {
+        Err(Error::Io(io)) => assert!(io.to_string().contains("read_page"), "got: {}", io),
+        Err(other) => panic!("expected Error::Io, got: {:?}", other),
+        Ok(_) => panic!("read failure was swallowed"),
+    }
+    assert!(!bpm.contains_page(pid0), "failed load left a mapping");
+    assert_eq!(
+        bpm.free_frame_count() + bpm.page_count(),
+        2,
+        "failed load leaked a frame"
+    );
+
+    // Both frames are still usable: pin two new pages at once.
+    let g_a = bpm.new_page().expect("first frame usable after failure");
+    let g_b = bpm.new_page().expect("second frame usable after failure");
+    drop((g_a, g_b));
+
+    // The injected failure is spent, so the same page now loads.
+    bpm.fetch_page_read(pid0).expect("re-fetch after failure");
+}

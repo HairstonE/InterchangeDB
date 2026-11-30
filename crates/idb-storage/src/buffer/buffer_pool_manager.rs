@@ -15,6 +15,7 @@ use crate::buffer::replacer::{EvictionPolicy, FifoReplacer};
 use crate::buffer::swap::{SwapMode, SwapResult};
 use crate::buffer::{BufferPoolStats, Frame, PageReadGuard, PageWriteGuard};
 use crate::common::{Error, FrameId, PageId, Result};
+use crate::storage::page::Page;
 use crate::storage::DiskManager;
 
 /// Manages a pool of buffer frames for caching disk pages.
@@ -252,32 +253,43 @@ impl BufferPoolManager {
 
     /// Flush a specific page to disk if it's dirty.
     pub fn flush_page(&self, page_id: PageId) -> Result<()> {
+        // Q-48: pin the frame while `pt.read` still proves the mapping, exactly
+        // as a cache hit does. The pin keeps eviction from reusing the frame
+        // for another page between the lookup and the write, so the bytes go
+        // to the right disk slot. A page that is not resident has nothing to
+        // flush (eviction already wrote it), and is not loaded.
         let frame_id = {
             let pt = self.page_table.read();
             match pt.get(&page_id) {
-                Some(&fid) => fid,
+                Some(&fid) => {
+                    self.pin_resident(fid, page_id);
+                    fid
+                }
                 None => return Ok(()),
             }
         };
-        self.flush_frame(frame_id, page_id)
+        // The latch is taken after `pt.read` is released: blocking on a latch
+        // while holding the page table would invert the latch -> pt order.
+        // The guard's drop releases the latch, then unpins through the normal
+        // path, so the replacer state is restored under the Q-35 rule.
+        let guard = PageReadGuard::new(self, frame_id, page_id, self.frames[frame_id.0].page());
+        self.write_back_if_dirty(frame_id, page_id, &guard)
     }
 
     /// Flush all dirty pages to disk.
     pub fn flush_all_pages(&self) -> Result<()> {
-        let pages: Vec<(PageId, FrameId)> = {
+        let page_ids: Vec<PageId> = {
             let pt = self.page_table.read();
-            pt.iter().map(|(&pid, &fid)| (pid, fid)).collect()
+            pt.keys().copied().collect()
         };
 
-        for (page_id, frame_id) in pages {
-            self.flush_frame(frame_id, page_id)?;
+        // Q-48: re-resolve each page under its own pin. A page evicted since
+        // the snapshot is skipped; eviction flushed it.
+        for page_id in page_ids {
+            self.flush_page(page_id)?;
         }
         Ok(())
     }
-
-    // ========================================================================
-    // Public API: Stats and info
-    // ========================================================================
 
     /// Get buffer pool statistics.
     pub fn stats(&self) -> &BufferPoolStats {
@@ -470,6 +482,13 @@ impl BufferPoolManager {
     }
 
     fn handle_cache_hit(&self, frame_id: FrameId, page_id: PageId) {
+        self.pin_resident(frame_id, page_id);
+        self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Pin a frame whose mapping the caller holds `pt.read` over. Shared by
+    /// cache hits and flushes; only hits count toward `cache_hits`.
+    fn pin_resident(&self, frame_id: FrameId, page_id: PageId) {
         let frame = &self.frames[frame_id.0];
         frame.pin();
 
@@ -483,8 +502,6 @@ impl BufferPoolManager {
             replacer.record_access(frame_id, page_id);
             replacer.set_evictable(frame_id, false);
         }
-
-        self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
     }
 
     fn handle_cache_miss(&self, page_id: PageId) -> Result<FrameId> {
@@ -653,10 +670,17 @@ impl BufferPoolManager {
             // Phase 2: flush the (possibly dirty) victim while it is still
             // mapped, so a concurrent fetch of `old_page_id` cache-hits the
             // correct in-pool frame rather than the stale disk slot.
-            // `flush_frame` is a no-op when the frame is clean.
-            if let Some(pid) = old_page_id {
-                self.flush_frame(frame_id, pid)?;
-            }
+            // The flush is a no-op when the frame is clean.
+            //
+            // Q-51: the flush must never BLOCK on the victim's latch. A racing
+            // cache-hit may hold that latch (write) while waiting on a latch
+            // our caller holds (B+Tree split holding ancestors) — a cycle. If
+            // the latch is busy the frame is in use, so abandon it in phase 3
+            // exactly like a re-pinned victim.
+            let flushed = match old_page_id {
+                Some(pid) => self.try_flush_frame(frame_id, pid)?,
+                None => true,
+            };
 
             // Phase 3: commit. If a racing fetch pinned or re-dirtied the frame
             // during the flush, abandon — that racer re-tracked it in the
@@ -669,8 +693,9 @@ impl BufferPoolManager {
                 // now reflect only other threads that touched the page during
                 // the flush.
                 frame.unpin();
-                if frame.pin_count() > 0 || frame.is_dirty() {
-                    // Still in use, or re-dirtied during the flush — abandon.
+                if !flushed || frame.pin_count() > 0 || frame.is_dirty() {
+                    // Latch busy (Q-51), still in use, or re-dirtied during the
+                    // flush — abandon.
                     //
                     // Q-35: restore the replacer state OURSELVES. The racing
                     // fetch that pinned/re-dirtied the frame did re-track it
@@ -727,19 +752,47 @@ impl BufferPoolManager {
         Err(Error::NoFreeFrames)
     }
 
-    fn flush_frame(&self, frame_id: FrameId, page_id: PageId) -> Result<()> {
+    /// Non-blocking flush for eviction. Returns `false` if the latch is busy.
+    fn try_flush_frame(&self, frame_id: FrameId, page_id: PageId) -> Result<bool> {
         let frame = &self.frames[frame_id.0];
+        if !frame.is_dirty() {
+            return Ok(true);
+        }
+        match frame.try_page() {
+            Some(page) => self
+                .write_back_if_dirty(frame_id, page_id, &page)
+                .map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Write `page` to `page_id`'s disk slot if the frame is dirty, then clear
+    /// the dirty flag. The caller holds a latch on the frame and a pin that
+    /// keeps the frame mapped to `page_id`, and passes the page the latch
+    /// covers.
+    ///
+    /// Q-47: the flag is cleared while that latch is still held. A writer's
+    /// guard releases the latch and only then marks the frame dirty, so any
+    /// write that could be missed by this flush has not marked yet and will
+    /// mark after our clear. Clearing after the latch is dropped would erase
+    /// that mark and lose the write.
+    fn write_back_if_dirty(&self, frame_id: FrameId, page_id: PageId, page: &Page) -> Result<()> {
+        let frame = &self.frames[frame_id.0];
+        assert_eq!(
+            frame.page_id(),
+            Some(page_id),
+            "flush of a frame that does not hold the page"
+        );
+        assert!(frame.pin_count() > 0, "flush of an unpinned frame");
 
         if frame.is_dirty() {
             // Checksum is computed at encode time (encode_leaf_node, encode_internal_node,
             // BTreeHeaderPage::encode) when the page data is finalized. This avoids
             // corrupting raw pages that don't have a PageHeader prefix.
-            let page = frame.page();
             {
                 let mut dm = self.disk_manager.lock();
-                dm.write_page(page_id, &page)?;
+                dm.write_page(page_id, page)?;
             }
-            drop(page);
 
             frame.clear_dirty();
             self.stats.pages_written.fetch_add(1, Ordering::Relaxed);

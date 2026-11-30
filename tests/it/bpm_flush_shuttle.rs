@@ -183,19 +183,16 @@ fn shuttle_q46_stale_publish_random() {
 }
 
 #[test]
-#[ignore = "Q-47: reproduces an open bug; un-ignore with the fix"]
 fn shuttle_q47_dirty_cleared_pct() {
     Runner::new(PctScheduler::new(5, 50_000), config_with_stack()).run(dirty_cleared_scenario);
 }
 
 #[test]
-#[ignore = "Q-47: reproduces an open bug; un-ignore with the fix"]
 fn shuttle_q47_dirty_cleared_random() {
     Runner::new(RandomScheduler::new(100_000), config_with_stack()).run(dirty_cleared_scenario);
 }
 
 #[test]
-#[ignore = "Q-48: reproduces an open bug; un-ignore with the fix"]
 fn shuttle_q48_flush_without_pin_pct() {
     Runner::new(PctScheduler::new(5, 50_000), config_with_stack()).run(flush_without_pin_scenario);
 }

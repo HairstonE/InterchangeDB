@@ -58,6 +58,13 @@ impl Frame {
         self.page.read()
     }
 
+    /// Try to acquire the read lock without blocking. `None` if a writer
+    /// holds it. Eviction uses this so it never blocks on a page latch (Q-51).
+    #[inline]
+    pub fn try_page(&self) -> Option<RwLockReadGuard<'_, Page>> {
+        self.page.try_read()
+    }
+
     /// Acquire write lock on the page.
     #[inline]
     pub fn page_mut(&self) -> RwLockWriteGuard<'_, Page> {

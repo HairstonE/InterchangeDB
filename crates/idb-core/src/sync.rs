@@ -97,5 +97,10 @@ mod model {
         pub fn write(&self) -> RwLockWriteGuard<'_, T> {
             self.0.write().unwrap()
         }
+
+        /// Non-blocking read, `parking_lot`-style: `None` if a writer holds it.
+        pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
+            self.0.try_read().ok()
+        }
     }
 }

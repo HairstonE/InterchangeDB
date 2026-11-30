@@ -17,6 +17,7 @@
 //! Each test failed on the code before its fix and now guards that fix.
 
 use interchangedb::buffer::BufferPoolManager;
+use interchangedb::common::Error;
 use interchangedb::storage::MemoryDiskManager;
 use interchangedb::PageId;
 use testkit::faults::FaultInjectionDiskManager;
@@ -184,7 +185,12 @@ fn failed_load_with_waiters_scenario() {
         .map(|_| {
             let b = bpm.clone();
             // The fetch that reads first fails; one that waits on it fails too.
-            shuttle::thread::spawn(move || drop(b.fetch_page_read(target)))
+            // Both report an I/O error, never a missing page.
+            shuttle::thread::spawn(move || {
+                if let Err(error) = b.fetch_page_read(target) {
+                    assert!(matches!(error, Error::Io(_)), "got: {error:?}");
+                }
+            })
         })
         .collect();
     let b = bpm.clone();

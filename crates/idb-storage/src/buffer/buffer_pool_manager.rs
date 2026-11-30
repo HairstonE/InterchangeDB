@@ -112,7 +112,7 @@ impl BufferPoolManager {
         if self.frames[frame_id.0].page_id() != Some(page_id) {
             drop(lock);
             self.release_load_waiter(frame_id);
-            return Err(Error::PageNotFound(page_id.0));
+            return Err(Self::load_failed_error(page_id));
         }
         Ok(PageReadGuard::new(self, frame_id, page_id, lock))
     }
@@ -131,7 +131,7 @@ impl BufferPoolManager {
         if self.frames[frame_id.0].page_id() != Some(page_id) {
             drop(lock);
             self.release_load_waiter(frame_id);
-            return Err(Error::PageNotFound(page_id.0));
+            return Err(Self::load_failed_error(page_id));
         }
         Ok(PageWriteGuard::new(self, frame_id, page_id, lock))
     }
@@ -869,6 +869,16 @@ impl BufferPoolManager {
         }
 
         Ok(())
+    }
+
+    /// The error for a fetch that waited on another thread's load of the same
+    /// page, when that load failed. The loader itself returns the disk error;
+    /// this names the page and says where the failure happened.
+    fn load_failed_error(page_id: PageId) -> Error {
+        Error::Io(std::io::Error::other(format!(
+            "buffer pool: fetch of page {} waited on a concurrent load whose disk read failed",
+            page_id.0
+        )))
     }
 }
 

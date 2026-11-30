@@ -422,7 +422,7 @@ released and state read under it is used afterwards.
 5. `R(pt.r)` `bpm:497` (block end; `bpm:495` returns first)
 6. **W1**: `frame_id` is used at `bpm:111` / `130` with no lock. Only the pin protects it.
 7. `A(latch)` read `bpm:111` or write `bpm:130`. Can block while another guard holds the latch, or while a loader holds it during a disk read (`LOADING`). The thread is pinned while it waits.
-8. Check `frame.page_id() == Some(page_id)` at `bpm:112` or `131`. If not, the load failed: `R(latch)`, then `release_load_waiter` (below), then return `PageNotFound` (`bpm:113-115`, `132-134`). Otherwise create the guard (`bpm:117`, `136`).
+8. Check `frame.page_id() == Some(page_id)` at `bpm:112` or `131`. If not, the load failed: `R(latch)`, then `release_load_waiter` (below), then return an I/O error that names the page (`load_failed_error`; `bpm:113-115`, `132-134`). Otherwise create the guard (`bpm:117`, `136`).
 
 **Cache miss** (`bpm:497-500`, `538-648`)
 
@@ -559,7 +559,7 @@ hit, a flush or a loader, but may see decreases.
 | H4 | `record_access` + `set_evictable(false)` `bpm:520-523` | `replacer` hold | policy calls run as one step |
 | H5 | `R(pt.r)` `bpm:497` | one lock operation | |
 | H6 | latch acquire `bpm:111` / `130` | the latch itself | may block; pin is held while waiting (W1). Waits for a loader if the frame is `LOADING`. |
-| H7 | check `page_id() == Some(page_id)` `bpm:112` / `131` | one `page_id` mutex read, under the latch | On mismatch the load failed. Drop the latch (`bpm:113`, `132`), run WR steps (section 5.2), return `PageNotFound`. |
+| H7 | check `page_id() == Some(page_id)` `bpm:112` / `131` | one `page_id` mutex read, under the latch | On mismatch the load failed. Drop the latch (`bpm:113`, `132`), run WR steps (section 5.2), return an I/O error that names the page. |
 
 H1 to H5 all sit inside one `pt.r` hold. The public flush runs the same steps as H3 to H4 (`pin_resident`). Relative to anything that takes
 `pt.w` (evict phase 1 and 3, miss publish, swap, delete, new page) they act

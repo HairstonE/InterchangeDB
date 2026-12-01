@@ -67,8 +67,9 @@ resolved.
 Nothing from the first draft is still open in this list. Section 7 describes
 the old code and is history. Its step ids and line numbers for old code are
 not updated. The line numbers in all other sections were moved to `ac36af2`
-on 2026-12-01. UNSURE: I moved them by a fixed offset per code region and
-checked the changed regions by hand. A spot check of the others is welcome.
+on 2026-12-01. On 2026-12-01 every `bpm:`, `frame:` and `sync:` citation
+outside sections 7.1 to 7.4 was checked against commit `1a237cc` (the pool
+source is identical at `ac36af2` and `1a237cc`).
 
 
 ## How to read this document
@@ -568,7 +569,7 @@ means all the lines inside one acquire-to-release span.
 Reading pins and `pt`: `pt` is changed only under `pt.w` (sites listed in
 section 2). So a `pt.r` hold sees a fixed `pt`. The pin value is read only
 while holding `pt` (read or write) or `replacer` or both (`bpm:237`, `341`,
-`416`, `474`, `714`, `766`, `785-791` trace, `795`). The one exception is the
+`413`, `471`, `711`, `768`, `787-793` trace, `797`). The one exception is the
 assert at `bpm:861`, which checks only that `pin > 0`. The caller's own pin
 guarantees that. So a step that holds `pt.w` sees no pin *increase* from a
 hit, a flush or a loader, but may see decreases.
@@ -652,7 +653,7 @@ would be unfaithful, because both run under the same `pt.w` hold.
 | V4 | pin (reservation) `bpm:727` | one atomic instruction under `pt.w` |
 | V5 | read `page_id` `bpm:728` | `page_id` mutex (and `pt.w`) |
 | V6 | `R(pt.w)` `bpm:735` | one lock operation |
-| V7 | `try_flush_frame`: steps F1 to F5 | see 5.4. The result is `flush_result` (`bpm:752`): `Ok(true)`, `Ok(false)` (latch busy) or `Err`. An `Err` no longer returns here (Q-49, fixed). V10 treats it like a busy latch, and V11c returns it. |
+| V7 | `try_flush_frame`: steps F1 to F5 | see 5.4. The result is `flush_result` (`bpm:752`): `Ok(true)`, `Ok(false)` (latch busy) or `Err`. An `Err` no longer returns here (Q-49, fixed). V10 treats it like a busy latch, and V11b returns it. |
 | V8 | `A(pt.w)` `bpm:762` | one lock operation |
 | V9 | unpin (drop reservation) `bpm:767` | one atomic instruction |
 | V10 | test `flush_result` is not `Ok(true)` `\|\| pin > 0 \|\| dirty` `bpm:768` | a local boolean, then two atomic loads (`pin` first, then `dirty`) under `pt.w`. Treat as one step because `pin` cannot increase under `pt.w`, and every dirtying (`bpm:450`) comes before its unpin (`bpm:453`). Weak-memory caveat in Q8-8. |
@@ -751,7 +752,7 @@ later, not from this list.
 
 ### 6.1 Runtime assertions in the component (complete list)
 
-I searched `bpm:1-878` and `frame:1-177` for `assert`, `expect`, `panic`
+I searched `bpm:1-888` and `frame:1-177` for `assert`, `expect`, `panic`
 (outside the `#[cfg(test)]` module).
 
 - `bpm:81`: `assert!(pool_size > 0, "pool_size must be > 0");`
@@ -1109,9 +1110,11 @@ dirty, so no write is lost.
 
 Fix: D does every step of the delete under one `pt.w` hold. E needs `pt.w` at
 V1, so it sees either the whole delete or none of it. The shuttle test is
-`bpm_delete_shuttle` (`tests/it/bpm_delete_shuttle.rs`). UNSURE: I took the
-order of steps from the commit message and the code comment. I did not replay
-it.
+`bpm_delete_shuttle` (`tests/it/bpm_delete_shuttle.rs`). The order of steps
+matches the old code (`a71ea53^`): `pt.remove`, release of `pt.w`,
+`set_page_id(None)`, `clear_dirty`, `replacer.remove`, free-list push. The
+table leaves out `set_page_id(None)` and `clear_dirty` because they do not
+change the race. I did not replay the schedule.
 
 ---
 
@@ -1207,9 +1210,10 @@ the result in `flush_result` (`bpm:752`). Phase 3 unpins, restores the
 replacer state, drops `pt`, and then returns the error (`bpm:802`). The
 victim stays mapped and dirty. The retry loop does not try another victim
 after an error. Should the model include disk failures? If yes, the model can
-check that no pin is ever leaked. UNSURE: I did not read the tracker entry
-for Q-49, so I take the scope of the "other half" from the commit message
-and the code comment.
+check that no pin is ever leaked. Q-49 has two halves. The first is the
+frame leak after a failed disk read on a cache miss, part (a), fixed with Q-46
+in `f5205a2`. The second is the reservation pin left by a failed flush in
+eviction phase 2, part (b), fixed in `0ed291d`.
 
 **Q8-8. Memory ordering.**
 Pin and dirty use `Relaxed` (`frame:97`, `106`, `114`, `130`, `136`, `142`). The
@@ -1241,7 +1245,7 @@ full cache silently drops an entry, but the code does not remove it from
 `evictable`. That would break `evictable ⊆ tracked` if capacity is less than
 the number of tracked frames. Production does not construct `LruReplacer`
 outside tests (my grep over `crates/` finds only test constructors,
-`bpm:1103-1318`), so I could not check what capacity the caller uses.
+`bpm:1108-1328`), so I could not check what capacity the caller uses.
 
 **Q8-12. The shuttle models cover little of the model's scope.**
 Pool size 2, 3 pages (`shuttle:37-38`). `flush_shuttle` has the same sizes
@@ -1259,7 +1263,7 @@ never reach.
 unused by the BPM.** Grep of `bpm` shows no call to them (the only `reset`
 at `bpm:201` is `Page::reset`). I left them out. Please confirm they are dead.
 
-**Q8-14. `old_page_id == None` on abandon (`bpm:794`) and in phase 2 (`bpm:755`).**
+**Q8-14. `old_page_id == None` on abandon (`bpm:794`) and in phase 2 (`bpm:754`).**
 If it were `None`, the abandon path would skip the replacer restore. I could
 not make a tracked frame have `page_id None` outside `FAILED`, and a `FAILED`
 frame is not tracked as an eviction victim (it is never evictable), so the

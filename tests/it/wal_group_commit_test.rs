@@ -10,7 +10,6 @@
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-
 use interchangedb::buffer::BufferPoolManager;
 use interchangedb::database::Database;
 use interchangedb::engines::btree::BTreeEngine;

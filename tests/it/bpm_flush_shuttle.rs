@@ -250,7 +250,13 @@ fn evict_vs_latch_holder_scenario() {
         "an abandoned eviction leaked a frame"
     );
     evict_everything(&bpm);
-    check_all(&bpm, &pages, &[1, 1, 1], &[0, 1, 2], "after abandoned eviction");
+    check_all(
+        &bpm,
+        &pages,
+        &[1, 1, 1],
+        &[0, 1, 2],
+        "after abandoned eviction",
+    );
 }
 
 // PCT finds each race in a few iterations. Uniform-random also finds Q-46 and

@@ -235,7 +235,7 @@ impl BufferPoolManager {
         let frame = &self.frames[frame_id.0];
 
         if frame.is_pinned() {
-            return Err(Error::PageNotPinned(page_id.0));
+            return Err(Error::PagePinned(page_id.0));
         }
 
         // Q-50: finish the whole delete under pt.write. An evictor selects its

@@ -68,12 +68,12 @@ fn try_write_version(bpm: &BufferPoolManager, pid: PageId, version: u8) -> bool 
 }
 
 /// Delete `pid`; true if deleted. An evictor that reserved the frame (phase 1
-/// pins it) makes the delete legitimately fail with `PageNotPinned`, so the
+/// pins it) makes the delete legitimately fail with `PagePinned`, so the
 /// page then stays and is checked like any other.
 fn try_delete(bpm: &BufferPoolManager, pid: PageId) -> bool {
     match bpm.delete_page(pid) {
         Ok(()) => true,
-        Err(Error::PageNotPinned(_)) => false,
+        Err(Error::PagePinned(_)) => false,
         Err(other) => panic!("delete: {other:?}"),
     }
 }

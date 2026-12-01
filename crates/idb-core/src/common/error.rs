@@ -34,10 +34,11 @@ pub enum Error {
     /// Buffer pool is at maximum capacity.
     BufferPoolFull,
 
-    /// Attempted to unpin a page that wasn't pinned.
+    /// Attempted to delete a page that is still pinned.
     ///
-    /// This indicates a bug - unpinning should match pinning.
-    PageNotPinned(u32),
+    /// The pin can be a caller's guard or an evictor's short reservation, so
+    /// the caller can retry.
+    PagePinned(u32),
 
     // =========================================================================
     // Storage Engine Errors
@@ -225,7 +226,7 @@ impl fmt::Display for Error {
             Error::NoFreeFrames => write!(f, "No free frames available in buffer pool"),
             Error::InvalidPageId(pid) => write!(f, "Invalid page ID: {}", pid),
             Error::BufferPoolFull => write!(f, "Buffer pool is full"),
-            Error::PageNotPinned(pid) => write!(f, "Page {} is not pinned", pid),
+            Error::PagePinned(pid) => write!(f, "Page {} is pinned and cannot be deleted", pid),
             Error::KeyNotFound(key) => write!(f, "Key not found: {:?}", key),
             Error::StorageCorrupted(msg) => write!(f, "Storage corrupted: {}", msg),
             Error::KeyTooLarge(size) => write!(f, "Key too large: {} bytes", size),

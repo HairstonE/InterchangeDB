@@ -10,7 +10,6 @@
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use tempfile::tempdir;
 
 use interchangedb::buffer::BufferPoolManager;
 use interchangedb::database::Database;
@@ -18,7 +17,9 @@ use interchangedb::engines::btree::BTreeEngine;
 use interchangedb::storage::FileDiskManager;
 
 fn setup() -> (Arc<Database<BTreeEngine>>, tempfile::TempDir) {
-    let dir = tempdir().unwrap();
+    // Q-52: the directory must be on a real disk. Where /tmp is tmpfs, fsync
+    // returns at once, no commit waits behind another, and nothing batches.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dm = FileDiskManager::create(dir.path().join("test.db")).unwrap();
     let bpm = BufferPoolManager::new(1024, dm);
     let engine = BTreeEngine::new(bpm).unwrap();

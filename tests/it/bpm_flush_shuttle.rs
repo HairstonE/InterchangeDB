@@ -1,4 +1,4 @@
-//! Q-46 / Q-47 / Q-48: shuttle models for three suspected races on the buffer
+//! Q-46 / Q-47 / Q-48 / Q-51: shuttle models for races on the buffer
 //! pool's disk-I/O paths (`handle_cache_miss` publish, `flush_frame` dirty
 //! clear, `flush_page`/`flush_all_pages` with no pin). Verification path 6
 //! (shuttle model checking). See `specs/buffer_pool/mapping.md` sections 4, 5, 8.
@@ -210,6 +210,49 @@ fn failed_load_with_waiters_scenario() {
     check_all(&bpm, &pages, &[1, 1, 1], &[0, 1, 2], "after failed load");
 }
 
+/// Q-51: eviction phase 2 must never block on a victim's latch. With a
+/// blocking read, a latch cycle forms with no page-table lock involved.
+/// Schedule (pool of 2, pages 1 and 2 resident and dirty, page 0 on disk):
+/// B write-latches page 1, then misses on page 0. Its only victim is page 2's
+/// frame, which phase 1 reserves with a pin. C then hits page 2, write-latches
+/// it, and asks for page 1, which B holds. B's phase 2 flush needs page 2's
+/// latch, which C holds: a cycle B -> C -> B. The fix uses `try_page`, so B
+/// abandons the victim and fails with `NoFreeFrames` instead. Shuttle reports
+/// the broken code as a deadlock (all threads blocked). Afterward no frame
+/// may be leaked or pinned. Verification path 6 (shuttle model checking).
+fn evict_vs_latch_holder_scenario() {
+    let bpm = Arc::new(BufferPoolManager::new(POOL_SIZE, MemoryDiskManager::new()));
+    let pages = seed(&bpm);
+    let (cold, held, victim) = (pages[0], pages[1], pages[2]);
+
+    let b = bpm.clone();
+    let evictor = shuttle::thread::spawn(move || {
+        let latch = b.fetch_page_write(held).expect("B latches its own page");
+        // Needs a frame: the only candidate is `victim`'s. NoFreeFrames is the
+        // fixed code's answer when C has pinned both frames; skip it.
+        drop(b.fetch_page_read(cold));
+        drop(latch);
+    });
+    let b = bpm.clone();
+    let holder = shuttle::thread::spawn(move || {
+        // C may find `victim` already evicted and the pool full; skip then.
+        if let Ok(first) = b.fetch_page_write(victim) {
+            drop(b.fetch_page_write(held));
+            drop(first);
+        }
+    });
+    evictor.join().unwrap();
+    holder.join().unwrap();
+
+    assert_eq!(
+        bpm.free_frame_count() + bpm.page_count(),
+        POOL_SIZE,
+        "an abandoned eviction leaked a frame"
+    );
+    evict_everything(&bpm);
+    check_all(&bpm, &pages, &[1, 1, 1], &[0, 1, 2], "after abandoned eviction");
+}
+
 // PCT finds each race in a few iterations. Uniform-random also finds Q-46 and
 // Q-47 but missed Q-48 in 100k iterations, so Q-48 has no random variant.
 #[test]
@@ -241,4 +284,10 @@ fn shuttle_q48_flush_without_pin_pct() {
 fn shuttle_q46_failed_load_with_waiters_pct() {
     Runner::new(PctScheduler::new(5, 50_000), config_with_stack())
         .run(failed_load_with_waiters_scenario);
+}
+
+#[test]
+fn shuttle_q51_evict_vs_latch_holder_pct() {
+    Runner::new(PctScheduler::new(5, 50_000), config_with_stack())
+        .run(evict_vs_latch_holder_scenario);
 }

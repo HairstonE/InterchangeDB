@@ -8,6 +8,8 @@
 mod common;
 
 #[cfg(feature = "shuttle")]
+mod bpm_delete_shuttle;
+#[cfg(feature = "shuttle")]
 mod bpm_flush_shuttle;
 #[cfg(feature = "shuttle")]
 mod bpm_swap_shuttle;

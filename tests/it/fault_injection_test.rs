@@ -187,3 +187,68 @@ fn failed_read_returns_the_error_and_leaks_no_frame() {
     // The injected failure is spent, so the same page now loads.
     bpm.fetch_page_read(pid0).expect("re-fetch after failure");
 }
+
+/// Q-49 reproducer (verification path 5, fault sweep). Goal: a failed write in
+/// an eviction must leave the pool exactly as healthy as before the attempt.
+/// Method: a 2-frame pool holds two dirty pages; the third `new_page` evicts
+/// one and the injected write error makes it return `Error::Io`. With no guard
+/// alive we then check what a healthy pool guarantees: (a) no resident page is
+/// pinned, (b) two pages can be held at once, (c) the victim's bytes are intact
+/// now and after a later eviction and reload. On the current code `evict_page`
+/// returns through `?` after phase 1 pinned the victim and before phase 3
+/// unpinned it, so (a) fails.
+#[test]
+#[ignore = "Q-49: reproduces an open bug; un-ignore with the fix"]
+fn failed_flush_in_eviction_leaves_no_pin_and_loses_no_write() {
+    let bpm = make_bpm_with_writes_failing(2, 1);
+
+    let mut pages = Vec::new();
+    for marker in [0xAAu8, 0xBB] {
+        let mut guard = bpm.new_page().unwrap();
+        guard.as_mut_slice()[0] = marker;
+        pages.push((guard.page_id(), marker));
+    }
+
+    // The eviction's write is the injected failure; no guard is returned.
+    match bpm.new_page() {
+        Err(Error::Io(_)) => {}
+        Err(other) => panic!("expected Error::Io, got: {other:?}"),
+        Ok(_) => panic!("eviction write failure was swallowed"),
+    }
+
+    // (a) No page may keep a pin once every guard is gone.
+    for (pid, _) in &pages {
+        if let Some(pins) = bpm.get_pin_count(*pid) {
+            assert_eq!(
+                pins, 0,
+                "{pid:?} stuck pinned after a failed eviction flush"
+            );
+        }
+    }
+
+    // (b) Both frames must be usable together.
+    {
+        let first = bpm.new_page().expect("first new_page after the failure");
+        let second = bpm.new_page().expect("second new_page after the failure");
+        drop((first, second));
+    }
+
+    // (c) No write was lost, from cache and after eviction and reload.
+    for (pid, marker) in &pages {
+        let guard = bpm.fetch_page_read(*pid).expect("fetch after failure");
+        assert_eq!(guard.as_slice()[0], *marker, "{pid:?} lost its write");
+    }
+    {
+        let first = bpm.new_page().expect("evict first");
+        let second = bpm.new_page().expect("evict second");
+        drop((first, second));
+    }
+    for (pid, marker) in &pages {
+        let guard = bpm.fetch_page_read(*pid).expect("reload");
+        assert_eq!(
+            guard.as_slice()[0],
+            *marker,
+            "{pid:?} lost its write on reload"
+        );
+    }
+}

@@ -238,21 +238,18 @@ impl BufferPoolManager {
             return Err(Error::PageNotPinned(page_id.0));
         }
 
+        // Q-50: finish the whole delete under pt.write. An evictor selects its
+        // victim under pt.write (phase 1), so it can never see the frame
+        // between "unmapped" and "off the replacer"; releasing pt earlier let
+        // it reserve the frame and then have us push it to the free list too.
+        // Lock order stays pt -> replacer; the free-list mutex is a leaf (no
+        // site holds it while taking another lock), so nesting it is safe.
         pt.remove(&page_id);
-        drop(pt);
-
         frame.set_page_id(None);
         frame.clear_dirty();
-
-        {
-            let mut replacer = self.replacer.lock();
-            replacer.remove(frame_id);
-        }
-
-        {
-            let mut fl = self.free_list.lock();
-            fl.push(frame_id);
-        }
+        self.replacer.lock().remove(frame_id);
+        self.free_list.lock().push(frame_id);
+        drop(pt);
 
         Ok(())
     }

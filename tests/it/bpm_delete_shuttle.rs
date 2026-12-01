@@ -2,16 +2,16 @@
 //! (shuttle model checking).
 //!
 //! ```sh
-//! cargo test --features shuttle --test it bpm_delete_shuttle -j 2 -- --ignored
+//! cargo test --features shuttle --test it bpm_delete_shuttle -j 2
 //! ```
 //!
-//! `delete_page` removes the mapping under `pt.write`, RELEASES it, and only
-//! then clears the frame's page id and dirty flag, removes it from the replacer
-//! and pushes it to the free list. In that gap the frame is unmapped but still
-//! evictable: an evictor can reserve it in `evict_page` phase 1 and commit it
-//! as its own, and then `delete_page` also pushes it to the free list. Two
-//! pages end up in one frame. The evictor may also read the old page id before
-//! `delete_page` clears it and trip the `write_back_if_dirty` assertion.
+//! Before the fix, `delete_page` removed the mapping under `pt.write`, released
+//! it, and only then cleared the frame's page id and dirty flag, removed it from
+//! the replacer and pushed it to the free list. In that gap the frame was
+//! unmapped but still evictable: an evictor could reserve it in `evict_page`
+//! phase 1 and commit it as its own, and then `delete_page` also pushed it to
+//! the free list. Two pages ended up in one frame. These tests are the
+//! regression guard for the fix.
 //!
 //! Same style as `bpm_flush_shuttle.rs`: every page carries a marker byte
 //! (page index + 1) and a VERSION byte. After the joins every page that was not
@@ -204,21 +204,18 @@ fn delete_vs_two_fetchers_scenario() {
 }
 
 #[test]
-#[ignore = "Q-50: reproduces an open bug; un-ignore with the fix"]
 fn shuttle_q50_delete_vs_evict_pct() {
     Runner::new(PctScheduler::new(5, 50_000), config_with_stack())
         .run(delete_vs_fetch_and_new_scenario);
 }
 
 #[test]
-#[ignore = "Q-50: reproduces an open bug; un-ignore with the fix"]
 fn shuttle_q50_delete_vs_two_fetchers_pct() {
     Runner::new(PctScheduler::new(5, 50_000), config_with_stack())
         .run(delete_vs_two_fetchers_scenario);
 }
 
 #[test]
-#[ignore = "Q-50: reproduces an open bug; un-ignore with the fix"]
 fn shuttle_q50_delete_vs_evict_random() {
     Runner::new(RandomScheduler::new(100_000), config_with_stack())
         .run(delete_vs_fetch_and_new_scenario);

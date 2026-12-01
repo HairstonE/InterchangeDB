@@ -1,0 +1,13 @@
+diff --git a/crates/idb-storage/src/buffer/buffer_pool_manager.rs b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+index 895a8f7..24991cd 100644
+--- a/crates/idb-storage/src/buffer/buffer_pool_manager.rs
++++ b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+@@ -828,7 +828,7 @@ impl BufferPoolManager {
+         if !frame.is_dirty() {
+             return Ok(true);
+         }
+-        match frame.try_page() {
++        match Some(frame.page()) {
+             Some(page) => self
+                 .write_back_if_dirty(frame_id, page_id, &page)
+                 .map(|()| true),

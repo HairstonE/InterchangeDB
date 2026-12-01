@@ -5,3 +5,7 @@ Q-42	cargo test --test it txn_engine -j 2
 Q-30	cargo test --features shuttle --test it bpm_swap_shuttle -j 2	400
 Q-35	cargo test --features shuttle --test it shuttle_three_writer_storm_pct -j 2	400
 Q-36	cargo test --test it btree_byte_overflow -j 2	400
+Q-46	cargo test --features shuttle --test it shuttle_q46_stale_publish_pct -j 2	400
+Q-47	cargo test --features shuttle --test it shuttle_q47_dirty_cleared_pct -j 2	400
+Q-48	cargo test --features shuttle --test it shuttle_q48_flush_without_pin_pct -j 2	400
+Q-51	cargo test --test stress q37_probe_8t_4k_longrun -j 2	240

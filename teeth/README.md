@@ -35,6 +35,10 @@ Times exclude the patched rebuild, which can take several minutes.
 | Q-30 | same patch | `cargo test --features shuttle --test it shuttle_same_page_miss -j 2` | NOT caught | 44 |
 | Q-35 | the replacer restore in the phase 3 abandon branch of `evict_page` | `cargo test --features shuttle --test it shuttle_three_writer_storm_pct -j 2` | caught | 10 |
 | Q-36 | the byte bound in `LeafNode::needs_split` | `cargo test --test it btree_byte_overflow -j 2` | caught (3 tests) | 1 |
+| Q-46 | `handle_cache_miss` reads the disk first with no latch and no mapping, then publishes (old order) | `cargo test --features shuttle --test it shuttle_q46_stale_publish_pct -j 2` | caught (`stale publish: write lost`) | 1 |
+| Q-47 | the public flush (`flush_page`) clears the dirty flag after the latch is dropped | `cargo test --features shuttle --test it shuttle_q47_dirty_cleared_pct -j 2` | caught (`PageId(1) lost an update`) | 0 |
+| Q-48 | `flush_page` uses the frame with no pin and no page-id check | `cargo test --features shuttle --test it shuttle_q48_flush_without_pin_pct -j 2` | caught (`PageId(1) holds another page's bytes`, wrong bytes, not an assert) | 1 |
+| Q-51 | eviction phase 2 blocks on the victim's read latch (`frame.page()` for `frame.try_page()`) | `cargo test --test stress q37_probe_8t_4k_longrun -j 2` (240 s limit) | intermittent HANG: 1 of 6 runs hung (exit 3 under `run.sh`), 5 of 6 passed in 70-101 s | 244 on the hang |
 
 ## Findings
 
@@ -45,3 +49,4 @@ Times exclude the patched rebuild, which can take several minutes.
 - The Q-37 patch is one of several ways to break the fix. The full Q-37 fix has other parts (steal-from-right, internal redistributes, stale-chain validation). Only the left-steal handoff is planted here.
 - The Q-40 patch matches the original bug (root id read, latch dropped, root locked later). With the other fixes in place it shows up as missed reads in the minimal repro. The wide `q37` filter hangs instead.
 - Q-36 is planted only in the leaf `needs_split`. Internal-node and merge byte checks are not planted.
+- Q-51 is a probabilistic guard. The only known reproducer is the stress probe, and it does not always hang. Over 6 runs with the patch, 1 hung (run 2 hit the 240 s limit) and 5 passed. Run 1 went through `run.sh` (exit 1, passed in 71 s); runs 2 to 6 were run by hand with the patch applied. Clean code passes in 70 to 92 s (the machine was loaded). A hang counts as caught, so one `run.sh Q-51` run catches the bug about 1 time in 6. No new mechanism was added; the hang uses the existing `run.sh` timeout and exit code 3.

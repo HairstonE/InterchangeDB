@@ -1,0 +1,75 @@
+diff --git a/crates/idb-storage/src/buffer/buffer_pool_manager.rs b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+index 895a8f7..5488cdf 100644
+--- a/crates/idb-storage/src/buffer/buffer_pool_manager.rs
++++ b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+@@ -539,17 +539,19 @@ impl BufferPoolManager {
+         self.stats.cache_misses.fetch_add(1, Ordering::Relaxed);
+ 
+         let frame_id = self.get_free_frame(page_id)?;
++        let page_data = {
++            let mut dm = self.disk_manager.lock();
++            dm.read_page(page_id)?
++        };
++        self.stats.pages_read.fetch_add(1, Ordering::Relaxed);
+         let frame = &self.frames[frame_id.0];
+-
+-        // The frame is private (not free, not mapped, not tracked), so no
+-        // thread holds its latch and this does not block.
+-        let mut page = frame.page_mut();
++        {
++            let mut page = frame.page_mut();
++            page.as_mut_slice().copy_from_slice(page_data.as_slice());
++        }
+         frame.set_page_id(Some(page_id));
+         frame.pin();
+ 
+-        // Publish under pt.write, re-checking for a concurrent loader of the
+-        // same page (Q-30 ghost-frame fix). Two threads can pass the fast-path
+-        // miss check; the second one adopts the winner here.
+         let mut pt = self.page_table.write();
+         if let Some(&winner) = pt.get(&page_id) {
+             // Lost the load race. Adopt the winner as a cache hit, pinned
+@@ -572,7 +574,6 @@ impl BufferPoolManager {
+             frame.unpin();
+             frame.set_page_id(None);
+             frame.clear_dirty();
+-            drop(page);
+             self.free_list.lock().push(frame_id);
+ 
+             return Ok(winner);
+@@ -586,34 +587,7 @@ impl BufferPoolManager {
+         }
+         drop(pt);
+ 
+-        // Read with only the write latch held; the mapping and our pin already
+-        // protect the frame.
+-        let read_result = {
+-            let mut dm = self.disk_manager.lock();
+-            dm.read_page(page_id)
+-        };
+-        match read_result {
+-            Ok(page_data) => {
+-                self.stats.pages_read.fetch_add(1, Ordering::Relaxed);
+-                page.as_mut_slice().copy_from_slice(page_data.as_slice());
+-                Ok(frame_id)
+-            }
+-            Err(error) => {
+-                // Unmap and clear the id under the latch, so every waiter that
+-                // already hit this frame sees `page_id() == None` when it gets
+-                // the latch (see `release_load_waiter`).
+-                let mut pt = self.page_table.write();
+-                pt.remove(&page_id);
+-                frame.set_page_id(None);
+-                let free_now = self.release_failed_frame(frame_id);
+-                drop(pt);
+-                drop(page);
+-                if free_now {
+-                    self.free_list.lock().push(frame_id);
+-                }
+-                Err(error)
+-            }
+-        }
++        Ok(frame_id)
+     }
+ 
+     /// Drops one pin on a frame whose load failed (caller holds pt.write and

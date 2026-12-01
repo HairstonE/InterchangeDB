@@ -1,0 +1,38 @@
+diff --git a/crates/idb-storage/src/buffer/buffer_pool_manager.rs b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+index 895a8f7..b80ef8c 100644
+--- a/crates/idb-storage/src/buffer/buffer_pool_manager.rs
++++ b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+@@ -271,28 +271,17 @@ impl BufferPoolManager {
+         let frame_id = {
+             let pt = self.page_table.read();
+             match pt.get(&page_id) {
+-                Some(&fid) => {
+-                    self.pin_resident(fid, page_id);
+-                    fid
+-                }
++                Some(&fid) => fid,
+                 None => return Ok(()),
+             }
+         };
+-        // The latch is taken after `pt.read` is released: blocking on a latch
+-        // while holding the page table would invert the latch -> pt order.
+-        // The guard's drop releases the latch, then unpins through the normal
+-        // path, so the replacer state is restored under the Q-35 rule.
+         let frame = &self.frames[frame_id.0];
+         let page = frame.page();
+-        if frame.page_id() != Some(page_id) {
+-            // Q-46: the frame was still loading when we pinned it, and the
+-            // load failed. The page is not resident, so nothing to flush.
+-            drop(page);
+-            self.release_load_waiter(frame_id);
+-            return Ok(());
++        if frame.is_dirty() {
++            self.disk_manager.lock().write_page(page_id, &page)?;
++            frame.clear_dirty();
+         }
+-        let guard = PageReadGuard::new(self, frame_id, page_id, page);
+-        self.write_back_if_dirty(frame_id, page_id, &guard)
++        Ok(())
+     }
+ 
+     /// Flush all dirty pages to disk.

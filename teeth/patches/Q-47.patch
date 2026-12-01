@@ -1,0 +1,23 @@
+diff --git a/crates/idb-storage/src/buffer/buffer_pool_manager.rs b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+index 895a8f7..1a57800 100644
+--- a/crates/idb-storage/src/buffer/buffer_pool_manager.rs
++++ b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
+@@ -291,8 +291,16 @@ impl BufferPoolManager {
+             self.release_load_waiter(frame_id);
+             return Ok(());
+         }
+-        let guard = PageReadGuard::new(self, frame_id, page_id, page);
+-        self.write_back_if_dirty(frame_id, page_id, &guard)
++        let dirty = frame.is_dirty();
++        if dirty {
++            self.disk_manager.lock().write_page(page_id, &page)?;
++        }
++        drop(page);
++        if dirty {
++            frame.clear_dirty();
++        }
++        self.unpin_page_internal(frame_id, false);
++        Ok(())
+     }
+ 
+     /// Flush all dirty pages to disk.

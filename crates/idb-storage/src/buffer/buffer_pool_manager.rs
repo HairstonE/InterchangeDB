@@ -747,9 +747,14 @@ impl BufferPoolManager {
             // our caller holds (B+Tree split holding ancestors) — a cycle. If
             // the latch is busy the frame is in use, so abandon it in phase 3
             // exactly like a re-pinned victim.
-            let flushed = match old_page_id {
-                Some(pid) => self.try_flush_frame(frame_id, pid)?,
-                None => true,
+            //
+            // Q-49: a failed flush is kept as a value, not returned with `?`.
+            // Returning here would leave the reservation pin held and the
+            // frame out of the replacer forever. Phase 3 abandons the frame
+            // first, then returns the error.
+            let flush_result = match old_page_id {
+                Some(pid) => self.try_flush_frame(frame_id, pid),
+                None => Ok(true),
             };
 
             // Phase 3: commit. If a racing fetch pinned or re-dirtied the frame
@@ -763,7 +768,7 @@ impl BufferPoolManager {
                 // now reflect only other threads that touched the page during
                 // the flush.
                 frame.unpin();
-                if !flushed || frame.pin_count() > 0 || frame.is_dirty() {
+                if !matches!(flush_result, Ok(true)) || frame.pin_count() > 0 || frame.is_dirty() {
                     // Latch busy (Q-51), still in use, or re-dirtied during the
                     // flush — abandon.
                     //
@@ -795,6 +800,9 @@ impl BufferPoolManager {
                         replacer.set_evictable(frame_id, frame.pin_count() == 0);
                     }
                     drop(pt);
+                    // Q-49: the victim is restored and still dirty; hand the
+                    // caller the disk error instead of trying another victim.
+                    flush_result?;
                     continue;
                 }
                 crate::sync_trace!(

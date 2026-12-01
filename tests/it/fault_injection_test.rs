@@ -198,7 +198,6 @@ fn failed_read_returns_the_error_and_leaks_no_frame() {
 /// returns through `?` after phase 1 pinned the victim and before phase 3
 /// unpinned it, so (a) fails.
 #[test]
-#[ignore = "Q-49: reproduces an open bug; un-ignore with the fix"]
 fn failed_flush_in_eviction_leaves_no_pin_and_loses_no_write() {
     let bpm = make_bpm_with_writes_failing(2, 1);
 

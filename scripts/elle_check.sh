@@ -193,7 +193,7 @@ assert_verdict() {
 }
 
 #
-# Check the verdict matrix: 4 histories × 3 models, with asserted outcomes.
+# Check the verdict matrix: 6 histories × 3 models, with asserted outcomes.
 #
 check_verdict_matrix() {
   echo ""
@@ -205,26 +205,36 @@ check_verdict_matrix() {
   echo "---"
 
   #
-  # si-storm.json: Many random txns under SI. Conflicts are rare; anomalies unlikely.
-  # Expected: true for RC and SI (no expected anomalies), SI and Serializable differ only
-  # if write skew appears (random storms rarely produce it deterministically).
+  # si-storm.json and its two Q-37 discriminators: many random txns under SI. Conflicts are rare;
+  # anomalies unlikely. Same workload and policy in all three, differing only in engine/pool:
+  #   si-storm.json                     B-tree, pool=64 (baseline)
+  #   si-storm-btree-no-eviction-0.json B-tree, pool=100000 (eviction cannot occur)
+  #   si-storm-lsm-0.json               LSM (no buffer pool at all)
+  # Asserted: true for RC and SI. Each discriminator must hold the same verdicts as the baseline,
+  # so a regression of the Q-37 escape shows as a FAIL in the row that pins it to eviction (B-tree
+  # only) or to a layer above the engine (all three). The "-0" is the default ELLE_RUN_ID the
+  # generators use when this script runs them.
+  # Serializable: print-only (write skew is probabilistic in random storms).
   #
-  local file="${HISTORIES_DIR}/si-storm.json"
-  if [[ -f "$file" ]]; then
-    local v
-    v=$(run_elle_check "$file" "read-committed")
-    assert_verdict "$file" "read-committed" "true" "$v"
+  local file
+  for file in "${HISTORIES_DIR}/si-storm.json" \
+    "${HISTORIES_DIR}/si-storm-btree-no-eviction-0.json" \
+    "${HISTORIES_DIR}/si-storm-lsm-0.json"; do
+    if [[ -f "$file" ]]; then
+      local v
+      v=$(run_elle_check "$file" "read-committed")
+      assert_verdict "$file" "read-committed" "true" "$v"
 
-    v=$(run_elle_check "$file" "snapshot-isolation")
-    assert_verdict "$file" "snapshot-isolation" "true" "$v"
+      v=$(run_elle_check "$file" "snapshot-isolation")
+      assert_verdict "$file" "snapshot-isolation" "true" "$v"
 
-    # Serializable: print-only (write skew is probabilistic in random storms).
-    v=$(run_elle_check "$file" "serializable")
-    printf "  %-35s %-25s %s (print-only: random storms may/may not show write skew)\n" \
-      "$(basename "$file")" "serializable" "$v"
-  else
-    echo "  WARNING: $file not found (may not have been generated yet)"
-  fi
+      v=$(run_elle_check "$file" "serializable")
+      printf "  %-35s %-25s %s (print-only: random storms may/may not show write skew)\n" \
+        "$(basename "$file")" "serializable" "$v"
+    else
+      echo "  WARNING: $file not found (may not have been generated yet)"
+    fi
+  done
 
   #
   # rc-storm.json: Random txns under RC. Lost updates possible; write skew not observable.

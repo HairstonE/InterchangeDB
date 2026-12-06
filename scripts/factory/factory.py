@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import sys
+import datetime
 import urllib.request
 from pathlib import Path
 
@@ -125,6 +126,75 @@ def request(method, url, payload=None):
     req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=15) as response:
         return json.load(response)
+
+
+NIGHTLY_PREFIX = "[nightly] "
+NIGHTLY_SOURCE_LABEL = "source/nightly"
+NIGHTLY_TRIAGE_LABEL = "status/triage"
+GREEN_STREAK_DEFAULT = 3
+
+
+def fetch_nightly_tasks():
+    """Open tasks whose title starts with `[nightly] `, as {number, title, state, labels}."""
+    tasks = []
+    for page in range(1, PAGES_MAX + 1):
+        batch = request("GET", f"{API}/issues?state=open&type=issues&limit={PAGE_SIZE}&page={page}")
+        tasks += [
+            {"number": i["number"], "title": i["title"], "state": i["state"],
+             "labels": [label["name"] for label in i["labels"]]}
+            for i in batch
+            if i["title"].startswith(NIGHTLY_PREFIX)
+        ]
+        if len(batch) < PAGE_SIZE:
+            break
+    return tasks
+
+
+def find_open_nightly_task(key, tasks):
+    """Match on the exact title only, so a task without the prefix is never touched."""
+    title = NIGHTLY_PREFIX + key
+    matches = [t for t in tasks if t["title"] == title and t["state"] == "open"]
+    assert len(matches) <= 1, f"duplicate open nightly tasks for {key}"
+    return matches[0] if matches else None
+
+
+def label_ids(names):
+    """Map label names to ids; create `source/nightly` when missing. Never creates status labels."""
+    labels = {label["name"]: label["id"] for label in request("GET", f"{API}/labels")}
+    if NIGHTLY_SOURCE_LABEL not in labels:
+        created = request("POST", f"{API}/labels", {"name": NIGHTLY_SOURCE_LABEL, "color": "#6a737d"})
+        labels[NIGHTLY_SOURCE_LABEL] = created["id"]
+    return [labels[name] for name in names]
+
+
+def open_or_update_issue(key, evidence, tasks, date=None):
+    """Open `[nightly] <key>` (source/nightly, status/triage), or comment on the open one."""
+    assert key and evidence is not None
+    date = date or datetime.date.today().isoformat()
+    body = f"Nightly {date}\n\n```\n{evidence}\n```"
+    existing = find_open_nightly_task(key, tasks)
+    if existing:
+        request("POST", f"{API}/issues/{existing['number']}/comments", {"body": body})
+        return "commented"
+    ids = label_ids([NIGHTLY_SOURCE_LABEL, NIGHTLY_TRIAGE_LABEL])
+    created = request("POST", f"{API}/issues", {"title": NIGHTLY_PREFIX + key, "body": body, "labels": ids})
+    tasks.append({"number": created["number"], "title": NIGHTLY_PREFIX + key, "state": "open",
+                  "labels": [NIGHTLY_SOURCE_LABEL, NIGHTLY_TRIAGE_LABEL]})
+    return "opened"
+
+
+def close_if_green(key, history, tasks, streak=GREEN_STREAK_DEFAULT):
+    """Close the open task after `streak` consecutive green nights; `history` is newest first."""
+    assert streak >= 1
+    existing = find_open_nightly_task(key, tasks)
+    if not existing or len(history) < streak or any(h != "green" for h in history[:streak]):
+        return "kept"
+    request("POST", f"{API}/issues/{existing['number']}/comments", {"body": (
+        f"Closing after {streak} consecutive green nights. One green run proves little: "
+        "a real bug, Q-51, failed only about 1 run in 6.")})
+    request("PATCH", f"{API}/issues/{existing['number']}", {"state": "closed"})
+    existing["state"] = "closed"
+    return "closed"
 
 
 def fetch_tasks():

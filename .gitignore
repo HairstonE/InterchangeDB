@@ -13,4 +13,5 @@ docs/reproductions/*/results/*.csv
 docs/reproductions/*/results/figures/
 
 __pycache__/
+results/nightly/
 .claude/worktrees/

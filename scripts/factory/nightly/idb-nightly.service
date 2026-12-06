@@ -1,0 +1,11 @@
+[Unit]
+Description=InterchangeDB nightly job (slow suites, results, tracker sync)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/h/Projects/interchangedb
+Nice=10
+# Elle repeats, soaks, shuttle and teeth take hours. No model is used. The suites run in the
+# job's own checkout (~/.cache/idb-nightly/checkout), never in the working checkout.
+TimeoutStartSec=12h
+ExecStart=/usr/bin/python3 /home/h/Projects/interchangedb/scripts/factory/nightly.py

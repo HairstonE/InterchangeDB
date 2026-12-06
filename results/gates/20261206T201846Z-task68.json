@@ -1,0 +1,133 @@
+{
+  "task": 68,
+  "message": "M-3: nightly job in its own checkout, tracker sync, and Elle verdicts on all six histories",
+  "parent": "5d34d0811f7a9519782e8640c8a43aeec810c956",
+  "tier": "code",
+  "changed_paths": [
+    ".gitignore",
+    "scripts/elle_check.sh",
+    "scripts/factory/factory.py",
+    "scripts/factory/nightly.py",
+    "scripts/factory/nightly/README.md",
+    "scripts/factory/nightly/idb-nightly.service",
+    "scripts/factory/nightly/idb-nightly.timer",
+    "scripts/factory/test_nightly.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 8.2,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 0.7,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 238.6,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 100.0,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "review",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 349.0,
+  "started_at": "2026-12-06T20:18:46Z",
+  "finished_at": "2026-12-06T20:24:38Z",
+  "diff_stat": {
+    "files": 8,
+    "insertions": 792,
+    "deletions": 18
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-06T20:16:00+00:00",
+      "to": "2026-12-06T20:24:38+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 24,
+          "output": 8811,
+          "cache_write_5m": 0,
+          "cache_write_1h": 22836,
+          "cache_read": 1308667,
+          "responses": 9,
+          "usd": 0.9797414
+        },
+        "claude-sonnet-5-5": {
+          "input": 98,
+          "output": 57593,
+          "cache_write_5m": 182134,
+          "cache_write_1h": 0,
+          "cache_read": 3934065,
+          "responses": 48,
+          "usd": 1.4248675
+        }
+      },
+      "usd": 2.4046089
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 2.4046089,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null
+}

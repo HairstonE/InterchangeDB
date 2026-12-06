@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly InterchangeDB job at 01:30
+
+[Timer]
+OnCalendar=*-*-* 01:30:00
+# Run a missed job at the next login or boot, because the laptop is not always on at 01:30.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

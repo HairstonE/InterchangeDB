@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""The gate script: the only way to commit to main (standard library only).
+
+It runs the gates on the staged change. If all pass, it writes a record, stages it, and commits.
+"""
+import argparse
+import datetime
+import fnmatch
+import importlib.util
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+PASS, FAIL, SKIPPED, NOT_BUILT = "pass", "fail", "skipped", "not_built"
+TAIL_LINES = 40
+TIMEOUT_FAST_S = 600  # fmt and clippy.
+TIMEOUT_TEST_S = 3600
+TEETH_BUILD_S = 1800  # Added to the per-row limit: the patched rebuild runs outside run.sh's timeout.
+TEETH_LIMIT_DEFAULT_S = 300  # Same default as teeth/run.sh.
+SHUTTLE_PREFIXES = (
+    "crates/idb-storage/src/buffer/",
+    "crates/idb-storage/src/engines/btree/",
+    "crates/idb-core/src/sync.rs",
+)
+DOC_PATTERNS = ("*.md", "docs/*", "specs/*")  # fnmatch `*` crosses `/`, so these are recursive.
+SCRIPT_PATTERNS = ("scripts/*", ".claude/*")
+
+
+@dataclass
+class RunResult:
+    code: int
+    output: str
+    timed_out: bool = False
+
+
+@dataclass
+class GateResult:
+    status: str
+    seconds: float
+    command: str
+    output_tail: str
+
+
+def default_runner(argv, timeout=None, cwd=None, env=None):
+    """The one place that executes commands. Tests replace it."""
+    merged = {**os.environ, **(env or {})}
+    proc = subprocess.Popen(
+        argv, cwd=cwd, env=merged, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", start_new_session=True,
+    )
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+        return RunResult(proc.returncode, output)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        output, _ = proc.communicate()
+        return RunResult(-1, output or "", timed_out=True)
+
+
+# ---------------------------------------------------------------- tiers
+
+
+def matches_any(path, patterns):
+    return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
+
+
+def is_docs_path(path):
+    return matches_any(path, DOC_PATTERNS)
+
+
+def is_script_path(path):
+    return is_docs_path(path) or matches_any(path, SCRIPT_PATTERNS)
+
+
+def tier_of(changed):
+    assert changed, "a change has at least one path"
+    if all(is_docs_path(p) for p in changed):
+        return "docs"
+    if all(is_script_path(p) for p in changed):
+        return "scripts"
+    return "code"
+
+
+def touches_shuttle(changed):
+    return any(
+        p.startswith(SHUTTLE_PREFIXES) or fnmatch.fnmatch(p, "tests/it/*shuttle*") for p in changed
+    )
+
+
+def area_of(path):
+    """`crates/<name>/` for crate paths, else the top-level directory (or file)."""
+    parts = path.split("/")
+    if parts[0] == "crates" and len(parts) > 2:
+        return "/".join(parts[:2]) + "/"
+    return parts[0] + ("/" if len(parts) > 1 else "")
+
+
+def patch_files(patch_text):
+    return set(re.findall(r"^\+\+\+ b/(\S+)", patch_text, re.M)) | set(
+        re.findall(r"^--- a/(\S+)", patch_text, re.M)
+    )
+
+
+def teeth_rows(root, changed):
+    """Rows of guards.tsv whose patch touches the same area as a changed path: [(id, limit_s)]."""
+    areas = {area_of(p) for p in changed}
+    rows = []
+    for line in (Path(root) / "teeth/guards.tsv").read_text().splitlines():
+        cols = line.split("\t")
+        if len(cols) < 2 or not cols[0].strip():
+            continue
+        patch = Path(root) / "teeth/patches" / f"{cols[0]}.patch"
+        if not patch.is_file():
+            continue
+        if {area_of(f) for f in patch_files(patch.read_text())} & areas:
+            limit = int(cols[2]) if len(cols) > 2 and cols[2].strip() else TEETH_LIMIT_DEFAULT_S
+            rows.append((cols[0], limit))
+    return rows
+
+
+# ---------------------------------------------------------------- gates
+
+
+class Context:
+    def __init__(self, root, runner, changed, tier, clock=time.monotonic):
+        self.root, self.runner, self.changed, self.tier, self.clock = root, runner, changed, tier, clock
+
+
+def tail_of(text):
+    return "\n".join(text.splitlines()[-TAIL_LINES:])
+
+
+def run_commands(ctx, commands, timeout_s, cwd=None, env=None):
+    """Run commands in order; stop at the first failure. A timeout is a failure."""
+    assert commands and timeout_s > 0
+    start = ctx.clock()
+    shown = " && ".join(" ".join(c) for c in commands)
+    for command in commands:
+        result = ctx.runner(command, timeout=timeout_s, cwd=cwd or ctx.root, env=env)
+        if result.timed_out or result.code != 0:
+            note = f"\nTIMEOUT: killed after {timeout_s} s" if result.timed_out else ""
+            return GateResult(FAIL, ctx.clock() - start, shown, tail_of(result.output + note))
+    return GateResult(PASS, ctx.clock() - start, shown, "")
+
+
+class Gate:
+    """A gate is data: a name, when it applies, and how it runs. A later unit replaces a slot."""
+
+    def __init__(self, name, applies, run):
+        self.name, self.applies, self.run = name, applies, run
+
+
+def command_gate(name, commands, timeout_s, applies=None):
+    return Gate(
+        name,
+        applies or (lambda changed, tier: tier == "code"),
+        lambda ctx: run_commands(ctx, commands, timeout_s),
+    )
+
+
+def run_shuttle(ctx):
+    return run_commands(
+        ctx, [["cargo", "test", "--release", "--features", "shuttle", "--test", "it", "shuttle", "-j", "2"]],
+        TIMEOUT_TEST_S,
+    )
+
+
+def run_teeth(ctx):
+    # NOTE: the per-change gate runs only the rows in the same area as the change; the nightly
+    # job runs every row. teeth/run.sh refuses a tree with staged changes, so the rows run in a
+    # throwaway worktree of the staged tree (committed as a detached object) and share the
+    # main target directory.
+    rows = teeth_rows(ctx.root, ctx.changed)
+    if not rows:
+        return GateResult(SKIPPED, 0.0, "", "no teeth row shares an area with the change")
+    start = ctx.clock()
+
+    def git(*args):
+        return ctx.runner(["git", *args], timeout=120, cwd=ctx.root)
+
+    tree = git("write-tree").output.strip()
+    commit = git("commit-tree", tree, "-p", "HEAD", "-m", "gate teeth snapshot").output.strip()
+    tmp = tempfile.mkdtemp(prefix="idb-teeth-")
+    work = str(Path(tmp) / "tree")
+    added = git("worktree", "add", "--detach", work, commit)
+    if added.code != 0:
+        return GateResult(FAIL, ctx.clock() - start, "git worktree add", tail_of(added.output))
+    env = {"CARGO_TARGET_DIR": os.environ.get("CARGO_TARGET_DIR") or str(Path(ctx.root) / "target")}
+    shown = "; ".join(f"teeth/run.sh {row}" for row, _ in rows)
+    try:
+        for row, limit in rows:
+            result = ctx.runner(
+                ["teeth/run.sh", row], timeout=limit + TEETH_BUILD_S, cwd=work, env=env
+            )
+            if result.timed_out or result.code != 0:
+                note = f"\nTIMEOUT: {row} killed" if result.timed_out else f"\n{row}: exit {result.code}"
+                return GateResult(FAIL, ctx.clock() - start, shown, tail_of(result.output + note))
+        return GateResult(PASS, ctx.clock() - start, shown, "")
+    finally:
+        git("worktree", "remove", "--force", work)
+        try:
+            os.rmdir(tmp)
+        except OSError:
+            pass
+
+
+def plugin_slot(name):
+    """A gate that is not built yet. Replace this entry in GATES to fill the slot."""
+    return Gate(name, lambda changed, tier: tier == "code",
+                lambda ctx: GateResult(NOT_BUILT, 0.0, "", ""))
+
+
+GATES = [
+    command_gate(
+        "pyunit",
+        [["python3", "-m", "unittest", "discover", "-s", "scripts/factory", "-p", "test_*.py"]],
+        TIMEOUT_FAST_S,
+        applies=lambda changed, tier: tier == "scripts"
+        or (tier == "code" and any(p.startswith("scripts/") for p in changed)),
+    ),
+    command_gate("fmt", [["cargo", "fmt", "--all", "--check"]], TIMEOUT_FAST_S),
+    command_gate(
+        "clippy",
+        [
+            ["cargo", "clippy", "--workspace", "--all-targets", "-j", "2", "--", "-D", "warnings"],
+            ["cargo", "clippy", "--features", "shuttle", "--all-targets", "-j", "2", "--", "-D", "warnings"],
+        ],
+        TIMEOUT_FAST_S,
+    ),
+    command_gate("test-debug", [["cargo", "test", "--workspace", "--no-fail-fast", "-j", "2"]], TIMEOUT_TEST_S),
+    command_gate(
+        "test-release",
+        [["cargo", "test", "--workspace", "--release", "--no-fail-fast", "-j", "2"]],
+        TIMEOUT_TEST_S,
+    ),
+    Gate("shuttle", lambda changed, tier: tier == "code" and touches_shuttle(changed), run_shuttle),
+    Gate("teeth", lambda changed, tier: tier == "code", run_teeth),
+    plugin_slot("answers"),
+    plugin_slot("mutants"),
+    plugin_slot("perf"),
+    plugin_slot("review"),
+]
+
+
+# ---------------------------------------------------------------- driver
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def git_out(runner, root, *args):
+    result = runner(["git", *args], timeout=120, cwd=root)
+    return result.code, result.output
+
+
+def diff_stat(runner, root):
+    _, text = git_out(runner, root, "diff", "--cached", "--numstat")
+    files = insertions = deletions = 0
+    for line in text.splitlines():
+        added, removed, _ = line.split("\t", 2)
+        files += 1
+        insertions += int(added) if added.isdigit() else 0  # Binary files show "-".
+        deletions += int(removed) if removed.isdigit() else 0
+    return {"files": files, "insertions": insertions, "deletions": deletions}
+
+
+def parent_time(runner, root):
+    """Committer time of HEAD as an ISO 8601 UTC string."""
+    seconds = int(git_out(runner, root, "log", "-1", "--format=%ct", "HEAD")[1].strip())
+    return iso(datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc))
+
+
+def cost_block(root, started_at, finished_at):
+    """Call cost.cost_block if scripts/factory/cost.py exists. Any error is stored, never raised."""
+    path = Path(root) / "scripts/factory/cost.py"
+    if not path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("factory_cost", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.cost_block(started_at, finished_at)
+    except Exception as error:  # noqa: BLE001 - the cost block must never fail the gate.
+        return {"error": f"{type(error).__name__}: {error}"}
+
+
+def default_tracker(task, body):
+    import factory
+
+    return factory.request("POST", f"{factory.API}/issues/{task}/comments", {"body": body})
+
+
+def print_summary(results, tier):
+    print(f"tier: {tier}")
+    for name, result in results:
+        print(f"  {name:<13}{result.status:<10}{result.seconds:8.1f}s")
+    not_built = [name for name, r in results if r.status == NOT_BUILT]
+    if not_built:
+        print("not built (do not block): " + ", ".join(not_built))
+
+
+def run_gates(ctx, gates, results):
+    """Run gates in order, stopping at the first failure. Returns the failing (name, result) or None."""
+    for gate in gates:
+        if not gate.applies(ctx.changed, ctx.tier):
+            if ctx.tier == "code":
+                results.append((gate.name, GateResult(SKIPPED, 0.0, "", "")))
+            continue
+        result = gate.run(ctx)
+        results.append((gate.name, result))
+        if result.status == FAIL:
+            return gate.name, result
+    return None
+
+
+def commit_command(args, root, runner, gates=None, tracker=default_tracker, clock=time.monotonic):
+    gates = GATES if gates is None else gates
+    only = set(args.only.split(",")) if args.only else None
+    if only is not None:
+        unknown = only - {g.name for g in gates}
+        if unknown or not args.dry_run:
+            print(f"--only needs --dry-run and known gate names (unknown: {sorted(unknown)})", file=sys.stderr)
+            return 2
+        gates = [g for g in gates if g.name in only]
+    code, staged = git_out(runner, root, "diff", "--cached", "--name-only")
+    changed = staged.split()
+    if code != 0 or not changed:
+        print("nothing is staged", file=sys.stderr)
+        return 2
+    if git_out(runner, root, "diff", "--name-only")[1].split():
+        print("tracked files have unstaged changes; stage or discard them (the gates test what is committed)",
+              file=sys.stderr)
+        return 2
+    # An untracked file is in the tree that the gates test but not in the commit, so a change
+    # that forgets `git add` on a new file would pass here and break after it lands.
+    untracked = git_out(runner, root, "ls-files", "--others", "--exclude-standard")[1].split()
+    if untracked:
+        print(f"untracked files; add or ignore them: {untracked[:5]}", file=sys.stderr)
+        return 2
+    tier = tier_of(changed)
+    started = utc_now()
+    began = clock()
+    ctx = Context(root, runner, changed, tier, clock)
+    results = []
+    failed = run_gates(ctx, gates, results)
+    print_summary(results, tier)
+    if failed:
+        print(f"GATE FAILED: {failed[0]}")
+        print(failed[1].output_tail)
+        return 1
+    if args.dry_run:
+        return 0
+    return record_and_commit(args, root, runner, tracker, tier, changed, results, started, clock() - began)
+
+
+def record_and_commit(args, root, runner, tracker, tier, changed, results, started, seconds_total):
+    stat = diff_stat(runner, root)  # Before the record is staged.
+    parent = git_out(runner, root, "rev-parse", "HEAD")[1].strip()
+    finished = utc_now()
+    record = {
+        "task": args.task,
+        "message": args.message,
+        "parent": parent,
+        "tier": tier,
+        "changed_paths": changed,
+        "gates": [
+            {"name": n, "status": r.status, "seconds": round(r.seconds, 1), "command": r.command}
+            for n, r in results
+        ],
+        "seconds_total": round(seconds_total, 1),
+        "started_at": iso(started),
+        "finished_at": iso(finished),
+        "diff_stat": stat,
+        # NOTE: the cost window runs from the parent commit to now, not over the gate run alone,
+        # because the agent work for a task happens before the gate starts. Every dollar lands
+        # in exactly one record; work that ran in parallel for another task is counted here too.
+        "cost": cost_block(root, parent_time(runner, root), iso(finished)),
+        "review": None,
+    }
+    relative = f"results/gates/{started.strftime('%Y%m%dT%H%M%SZ')}-task{args.task}.json"
+    path = Path(root) / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=2) + "\n")
+    runner(["git", "add", relative], timeout=120, cwd=root)
+    done = runner(["git", "commit", "-m", args.message], timeout=300, cwd=root, env={"IDB_GATE_COMMIT": "1"})
+    if done.code != 0:
+        runner(["git", "rm", "--cached", "-q", "-f", relative], timeout=120, cwd=root)
+        path.unlink()
+        print("git commit failed:\n" + tail_of(done.output), file=sys.stderr)
+        return 2
+    sha = git_out(runner, root, "rev-parse", "HEAD")[1].strip()
+    print(f"committed {sha} ({relative})")
+    lines = [f"Commit {sha}", f"Tier: {tier}"]
+    lines += [f"- {n}: {r.status} ({r.seconds:.1f} s)" for n, r in results]
+    lines.append(f"Total: {seconds_total:.1f} s")
+    try:
+        tracker(args.task, "\n".join(lines))
+    except Exception as error:  # noqa: BLE001 - a tracker failure must not undo the commit.
+        print(f"warning: tracker comment on task {args.task} failed: {error}", file=sys.stderr)
+    return 0
+
+
+def main(argv=None, runner=default_runner, root=None, gates=None, tracker=default_tracker):
+    parser = argparse.ArgumentParser(prog="gate.py")
+    sub = parser.add_subparsers(dest="command", required=True)
+    commit = sub.add_parser("commit")
+    commit.add_argument("--task", type=int, required=True)
+    commit.add_argument("-m", "--message", required=True)
+    commit.add_argument("--dry-run", action="store_true")
+    commit.add_argument("--only")
+    sub.add_parser("install-hook")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exit_:
+        return 2 if exit_.code else 0
+    if root is None:
+        code, out = git_out(runner, os.getcwd(), "rev-parse", "--show-toplevel")
+        if code != 0:
+            print("not inside a git repository", file=sys.stderr)
+            return 2
+        root = out.strip()
+    if args.command == "install-hook":
+        done = runner(["git", "config", "core.hooksPath", "scripts/factory/hooks"], timeout=60, cwd=root)
+        return 0 if done.code == 0 else 2
+    if "\n" in args.message:
+        print("the message must be one line", file=sys.stderr)
+        return 2
+    return commit_command(args, root, runner, gates, tracker)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,386 @@
+# Tests for gate.py. All gate commands go through a fake runner; git is real, in temporary repos.
+#
+# test_tier_*             tier selection for docs, scripts, code, and mixed changes.
+# test_shuttle_trigger    which changed paths switch the shuttle gate on.
+# test_teeth_rows         guards.tsv rows are chosen by shared area (crate dir or top-level dir).
+# test_stops_at_first_fail  the driver stops at the first failing gate, names it, exits 1, no commit, no record.
+# test_not_built_*        a not_built gate does not block and is listed in the record.
+# test_timeout            a timeout is a failure.
+# test_record_*           the record has every pinned field and is inside the commit.
+# test_refuse_*           nothing staged, and unstaged tracked changes, exit 2.
+# test_hook_*             the pre-commit hook on main, with the variable, and on another branch.
+# test_tracker_failure    a tracker error does not fail or undo the commit.
+# test_dry_run            a dry run writes no record and makes no commit.
+# test_docs_runs_no_cargo a docs change runs no commands besides git.
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import gate  # noqa: E402
+
+HOOK = Path(__file__).parent / "hooks" / "pre-commit"
+GUARDS = "Q-1\tcargo test a\nQ-2\tcargo test b\t400\nQ-3\tcargo test c\n"
+PATCH = "diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-x\n+y\n"
+
+
+def sh(cwd, *argv, env=None):
+    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=True,
+                          env={**os.environ, **(env or {})}).stdout.strip()
+
+
+class FakeRunner:
+    """Git runs for real. Other commands are recorded and answered from `script` by prefix."""
+
+    def __init__(self, script=None):
+        self.script = script or {}
+        self.calls = []
+
+    def __call__(self, argv, timeout=None, cwd=None, env=None):
+        if argv[0] == "git":
+            return gate.default_runner(argv, timeout=timeout, cwd=cwd, env=env)
+        self.calls.append((list(argv), timeout, cwd))
+        for prefix, result in self.script.items():
+            if " ".join(argv).startswith(prefix):
+                return result
+        return gate.RunResult(0, "ok")
+
+
+def make_repo(branch="main"):
+    tmp = tempfile.TemporaryDirectory()
+    root = tmp.name
+    sh(root, "git", "init", "-q", "-b", branch)
+    sh(root, "git", "config", "user.email", "t@example.com")
+    sh(root, "git", "config", "user.name", "t")
+    sh(root, "git", "config", "commit.gpgsign", "false")
+    Path(root, "base.txt").write_text("base\n")
+    sh(root, "git", "add", "-A")
+    sh(root, "git", "commit", "-qm", "init")
+    return tmp, root
+
+
+def stage(root, path, text="line\n"):
+    Path(root, path).parent.mkdir(parents=True, exist_ok=True)
+    Path(root, path).write_text(text)
+    sh(root, "git", "add", path)
+
+
+def run_main(argv, root, runner, gates=None, tracker=None):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = gate.main(argv, runner=runner, root=root, gates=gates,
+                         tracker=tracker or (lambda task, body: None))
+    return code, out.getvalue(), err.getvalue()
+
+
+def result(status, command="cmd"):
+    return gate.GateResult(status, 1.5, command, "tail line")
+
+
+def data_gate(name, status, applies=True, calls=None):
+    def run(ctx):
+        if calls is not None:
+            calls.append(name)
+        return result(status)
+    return gate.Gate(name, lambda changed, tier: applies, run)
+
+
+class TierTest(unittest.TestCase):
+    def test_tier_docs(self):
+        self.assertEqual(gate.tier_of(["README.md", "docs/a/b.txt", "specs/x.md"]), "docs")
+
+    def test_tier_scripts(self):
+        self.assertEqual(gate.tier_of(["scripts/factory/gate.py", "docs/a.md"]), "scripts")
+        self.assertEqual(gate.tier_of([".claude/skills/x/SKILL.md", "scripts/a.sh"]), "scripts")
+
+    def test_tier_code(self):
+        for path in ("crates/idb-core/src/lib.rs", "teeth/run.sh", "Cargo.lock", "tests/it/a.rs"):
+            self.assertEqual(gate.tier_of([path]), "code", path)
+
+    def test_tier_mixed(self):
+        self.assertEqual(gate.tier_of(["docs/a.md", "scripts/x.py", "src/lib.rs"]), "code")
+
+    def test_shuttle_trigger(self):
+        yes = ["crates/idb-storage/src/buffer/pool.rs", "crates/idb-storage/src/engines/btree/tree.rs",
+               "crates/idb-core/src/sync.rs", "tests/it/bpm_delete_shuttle.rs"]
+        no = ["crates/idb-storage/src/engines/lsm/a.rs", "tests/it/other.rs", "crates/idb-core/src/lib.rs"]
+        for path in yes:
+            self.assertTrue(gate.touches_shuttle([path]), path)
+        for path in no:
+            self.assertFalse(gate.touches_shuttle([path]), path)
+
+    def test_teeth_rows(self):
+        tmp, root = make_repo()
+        self.addCleanup(tmp.cleanup)
+        Path(root, "teeth/patches").mkdir(parents=True)
+        Path(root, "teeth/guards.tsv").write_text(GUARDS)
+        Path(root, "teeth/patches/Q-1.patch").write_text(PATCH.format(p="crates/idb-storage/src/a.rs"))
+        Path(root, "teeth/patches/Q-2.patch").write_text(PATCH.format(p="crates/idb-txn/src/b.rs"))
+        # Q-3 has no patch file, so its row is ignored.
+        rows = gate.teeth_rows(root, ["crates/idb-storage/src/other.rs"])
+        self.assertEqual(rows, [("Q-1", 300)])
+        rows = gate.teeth_rows(root, ["crates/idb-txn/x.rs", "docs/a.md"])
+        self.assertEqual(rows, [("Q-2", 400)])
+        self.assertEqual(gate.teeth_rows(root, ["crates/idb-sql/src/a.rs"]), [])
+        self.assertEqual(gate.teeth_rows(root, ["Cargo.toml"]), [])
+        # Outside crates/, the top-level directory is the area.
+        Path(root, "teeth/patches/Q-3.patch").write_text(PATCH.format(p="src/engines/a.rs"))
+        self.assertEqual(gate.teeth_rows(root, ["src/lib.rs"]), [("Q-3", 300)])
+
+
+class DriverTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp, self.root = make_repo()
+        self.addCleanup(self.tmp.cleanup)
+        self.argv = ["commit", "--task", "7", "-m", "do it"]
+
+    def head(self):
+        return sh(self.root, "git", "rev-parse", "HEAD")
+
+    def test_stops_at_first_fail(self):
+        stage(self.root, "src/a.rs")
+        before, calls = self.head(), []
+        gates = [data_gate("one", gate.PASS, calls=calls), data_gate("two", gate.FAIL, calls=calls),
+                 data_gate("three", gate.PASS, calls=calls)]
+        code, out, _ = run_main(self.argv, self.root, FakeRunner(), gates)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, ["one", "two"])
+        self.assertIn("GATE FAILED: two", out)
+        self.assertIn("tail line", out)
+        self.assertEqual(self.head(), before)
+        self.assertFalse(Path(self.root, "results").exists())
+
+    def test_not_built_does_not_block(self):
+        stage(self.root, "src/a.rs")
+        gates = [data_gate("one", gate.PASS), data_gate("slot", gate.NOT_BUILT)]
+        code, out, _ = run_main(self.argv, self.root, FakeRunner(), gates)
+        self.assertEqual(code, 0)
+        self.assertIn("not built (do not block): slot", out)
+        record = self.read_record()
+        self.assertEqual([g["status"] for g in record["gates"]], ["pass", "not_built"])
+
+    def test_timeout(self):
+        stage(self.root, "src/a.rs")
+        timed_out = gate.RunResult(-1, "partial output", timed_out=True)
+        runner = FakeRunner({"cargo fmt": timed_out})
+        code, out, _ = run_main(self.argv, self.root, runner)
+        self.assertEqual(code, 1)
+        self.assertIn("GATE FAILED: fmt", out)
+        self.assertIn("TIMEOUT", out)
+        self.assertEqual(runner.calls[0][1], gate.TIMEOUT_FAST_S)
+
+    def test_real_runner_timeout(self):
+        # Covers the default runner itself: a sleeping child is killed and reported as timed out.
+        outcome = gate.default_runner(["sleep", "30"], timeout=0.3)
+        self.assertTrue(outcome.timed_out)
+
+    def test_command_failure_uses_exit_code(self):
+        stage(self.root, "src/a.rs")
+        runner = FakeRunner({"cargo test --workspace --no-fail-fast": gate.RunResult(101, "boom")})
+        code, out, _ = run_main(self.argv, self.root, runner)
+        self.assertEqual(code, 1)
+        self.assertIn("GATE FAILED: test-debug", out)
+        names = [" ".join(c[0][:2]) for c in runner.calls]
+        self.assertNotIn("cargo test --release", " ".join(" ".join(c[0]) for c in runner.calls))
+        self.assertEqual(names[:3], ["cargo fmt", "cargo clippy", "cargo clippy"])
+
+    def read_record(self):
+        files = sorted(Path(self.root, "results/gates").glob("*-task7.json"))
+        self.assertEqual(len(files), 1)
+        return json.loads(files[0].read_text())
+
+    def test_record_fields_and_in_commit(self):
+        stage(self.root, "docs/a.md", "a\nb\n")
+        parent = self.head()
+        code, out, _ = run_main(self.argv, self.root, FakeRunner())
+        self.assertEqual(code, 0, out)
+        record = self.read_record()
+        self.assertEqual(set(record), {"task", "message", "parent", "tier", "changed_paths", "gates",
+                                       "seconds_total", "started_at", "finished_at", "diff_stat",
+                                       "cost", "review"})
+        self.assertEqual((record["task"], record["message"], record["parent"], record["tier"]),
+                         (7, "do it", parent, "docs"))
+        self.assertEqual(record["changed_paths"], ["docs/a.md"])
+        self.assertEqual(record["diff_stat"], {"files": 1, "insertions": 2, "deletions": 0})
+        self.assertIsNone(record["cost"])
+        self.assertIsNone(record["review"])
+        self.assertEqual(record["gates"], [])  # A docs change runs no gates.
+        committed = sh(self.root, "git", "show", "--name-only", "--format=", "HEAD").splitlines()
+        self.assertIn(f"results/gates/{Path(self.read_record_path()).name}", committed)
+        self.assertIn("docs/a.md", committed)
+        self.assertEqual(sh(self.root, "git", "log", "-1", "--format=%B"), "do it")
+        self.assertEqual(sh(self.root, "git", "status", "--porcelain"), "")
+
+    def read_record_path(self):
+        return str(next(Path(self.root, "results/gates").glob("*-task7.json")))
+
+    def test_docs_runs_no_cargo(self):
+        stage(self.root, "docs/a.md")
+        runner = FakeRunner()
+        code, _, _ = run_main(self.argv + ["--dry-run"], self.root, runner)
+        self.assertEqual((code, runner.calls), (0, []))
+
+    def test_scripts_runs_only_pyunit(self):
+        stage(self.root, "scripts/x.py")
+        runner = FakeRunner()
+        code, _, _ = run_main(self.argv + ["--dry-run"], self.root, runner)
+        self.assertEqual(code, 0)
+        self.assertEqual([c[0][:3] for c in runner.calls], [["python3", "-m", "unittest"]])
+
+    def test_code_gate_order_and_slots(self):
+        Path(self.root, "teeth").mkdir()
+        Path(self.root, "teeth/guards.tsv").write_text("")
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "teeth")
+        stage(self.root, "crates/idb-core/src/sync.rs")
+        runner = FakeRunner()
+        code, out, _ = run_main(self.argv, self.root, runner)
+        self.assertEqual(code, 0, out)
+        names = [g["name"] for g in self.read_record()["gates"]]
+        self.assertEqual(names, ["pyunit", "fmt", "clippy", "test-debug", "test-release", "shuttle",
+                                 "teeth", "answers", "mutants", "perf", "review"])
+        by_name = {g["name"]: g["status"] for g in self.read_record()["gates"]}
+        self.assertEqual(by_name["pyunit"], "skipped")
+        self.assertEqual(by_name["shuttle"], "pass")
+        self.assertEqual(by_name["teeth"], "skipped")  # No guards.tsv rows match: none exist here.
+        self.assertEqual(by_name["review"], "not_built")
+        self.assertIn(["cargo", "test", "--release", "--features", "shuttle", "--test", "it", "shuttle", "-j", "2"],
+                      [c[0] for c in runner.calls])
+
+    def test_refuse_nothing_staged(self):
+        code, _, err = run_main(self.argv, self.root, FakeRunner())
+        self.assertEqual(code, 2)
+        self.assertIn("nothing is staged", err)
+
+    def test_refuse_unstaged_changes(self):
+        stage(self.root, "src/a.rs")
+        Path(self.root, "base.txt").write_text("changed\n")
+        runner = FakeRunner()
+        code, _, err = run_main(self.argv, self.root, runner)
+        self.assertEqual((code, runner.calls), (2, []))
+        self.assertIn("unstaged", err)
+
+    def test_refuse_untracked_files(self):
+        # A forgotten `git add` on a new file must not pass the gates and then break main.
+        stage(self.root, "src/a.rs")
+        Path(self.root, "scratch.txt").write_text("x")
+        runner = FakeRunner()
+        code, _, err = run_main(self.argv + ["--dry-run"], self.root, runner)
+        self.assertEqual((code, runner.calls), (2, []))
+        self.assertIn("untracked", err)
+
+    def test_tracker_failure(self):
+        stage(self.root, "docs/a.md")
+        before = self.head()
+
+        def broken(task, body):
+            raise OSError("forge down")
+
+        code, _, err = run_main(self.argv, self.root, FakeRunner(), tracker=broken)
+        self.assertEqual(code, 0)
+        self.assertIn("warning", err)
+        self.assertNotEqual(self.head(), before)
+
+    def test_tracker_comment_content(self):
+        stage(self.root, "docs/a.md")
+        seen = []
+        run_main(self.argv, self.root, FakeRunner(), tracker=lambda t, b: seen.append((t, b)))
+        self.assertEqual(seen[0][0], 7)
+        self.assertIn(self.head(), seen[0][1])
+        self.assertIn("Tier: docs", seen[0][1])
+        self.assertIn("Total:", seen[0][1])
+
+    def test_dry_run(self):
+        stage(self.root, "docs/a.md")
+        before = self.head()
+        code, out, _ = run_main(self.argv + ["--dry-run"], self.root, FakeRunner())
+        self.assertEqual(code, 0)
+        self.assertEqual(self.head(), before)
+        self.assertFalse(Path(self.root, "results").exists())
+        self.assertIn("tier: docs", out)
+
+    def test_cost_error_does_not_fail(self):
+        stage(self.root, "docs/a.md")
+        cost = Path(self.root, "scripts/factory/cost.py")
+        cost.parent.mkdir(parents=True)
+        cost.write_text("def cost_block(a, b):\n    raise RuntimeError('no data')\n")
+        sh(self.root, "git", "add", "scripts/factory/cost.py")
+        code, _, _ = run_main(self.argv, self.root, FakeRunner(), gates=[])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.read_record()["cost"], {"error": "RuntimeError: no data"})
+
+    def test_teeth_gate_runs_rows_in_clean_worktree(self):
+        # Covers: matching rows run teeth/run.sh in a detached worktree holding the staged tree; exit
+        # code 0 passes, non-zero fails and names the row.
+        Path(self.root, "teeth/patches").mkdir(parents=True)
+        Path(self.root, "teeth/guards.tsv").write_text("Q-1\tcargo test a\n")
+        Path(self.root, "teeth/patches/Q-1.patch").write_text(PATCH.format(p="crates/idb-storage/src/a.rs"))
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "teeth")
+        stage(self.root, "crates/idb-storage/src/b.rs")
+        runner = FakeRunner()
+        ctx = gate.Context(self.root, runner, ["crates/idb-storage/src/b.rs"], "code")
+        outcome = gate.run_teeth(ctx)
+        self.assertEqual(outcome.status, gate.PASS)
+        argv, timeout, cwd = runner.calls[0]
+        self.assertEqual((argv, timeout), (["teeth/run.sh", "Q-1"], 300 + gate.TEETH_BUILD_S))
+        self.assertNotEqual(cwd, self.root)
+        self.assertFalse(Path(cwd).exists())  # The worktree is removed afterwards.
+        runner = FakeRunner({"teeth/run.sh": gate.RunResult(1, "NOT caught")})
+        outcome = gate.run_teeth(gate.Context(self.root, runner, ["crates/idb-storage/src/b.rs"], "code"))
+        self.assertEqual(outcome.status, gate.FAIL)
+        self.assertIn("Q-1: exit 1", outcome.output_tail)
+
+
+class HookTest(unittest.TestCase):
+    def setup_repo(self, branch):
+        tmp, root = make_repo(branch)
+        self.addCleanup(tmp.cleanup)
+        hooks = Path(root, "hooks")
+        hooks.mkdir()
+        (hooks / "pre-commit").write_text(HOOK.read_text())
+        (hooks / "pre-commit").chmod(0o755)
+        sh(root, "git", "config", "core.hooksPath", "hooks")
+        Path(root, "f.txt").write_text("f\n")
+        sh(root, "git", "add", "f.txt")
+        return root
+
+    def commit(self, root, env=None):
+        merged = {k: v for k, v in os.environ.items() if k != "IDB_GATE_COMMIT"}
+        merged.update(env or {})
+        return subprocess.run(["git", "commit", "-m", "x"], cwd=root, capture_output=True, text=True,
+                              env=merged)
+
+    def test_hook_blocks_main(self):
+        root = self.setup_repo("main")
+        done = self.commit(root)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("Direct commits to main are blocked", done.stderr)
+
+    def test_hook_allows_with_variable(self):
+        root = self.setup_repo("main")
+        self.assertEqual(self.commit(root, {"IDB_GATE_COMMIT": "1"}).returncode, 0)
+
+    def test_hook_ignores_other_branches(self):
+        root = self.setup_repo("work")
+        self.assertEqual(self.commit(root).returncode, 0)
+
+    def test_install_hook(self):
+        tmp, root = make_repo()
+        self.addCleanup(tmp.cleanup)
+        code, _, _ = run_main(["install-hook"], root, FakeRunner())
+        self.assertEqual(code, 0)
+        self.assertEqual(sh(root, "git", "config", "core.hooksPath"), "scripts/factory/hooks")
+
+    def test_hook_file_is_executable(self):
+        self.assertTrue(os.access(HOOK, os.X_OK))
+
+
+if __name__ == "__main__":
+    unittest.main()

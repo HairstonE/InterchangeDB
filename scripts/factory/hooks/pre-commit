@@ -1,0 +1,8 @@
+#!/bin/sh
+# Blocks direct commits on main. The gate script sets IDB_GATE_COMMIT=1 for its own commit.
+branch=$(git symbolic-ref --short -q HEAD)
+if [ "$branch" = "main" ] && [ "$IDB_GATE_COMMIT" != "1" ]; then
+  echo 'Direct commits to main are blocked. Use: python3 scripts/factory/gate.py commit --task N -m "..."'
+  exit 1
+fi
+exit 0

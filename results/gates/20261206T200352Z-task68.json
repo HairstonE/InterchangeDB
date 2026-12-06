@@ -1,0 +1,142 @@
+{
+  "task": 68,
+  "message": "M-3: gate script, commit hook, and API-equivalent cost record",
+  "parent": "4bb8b33d9e9c8a9d5bf2eca15aadcf7a3b68532c",
+  "tier": "code",
+  "changed_paths": [
+    ".gitignore",
+    "results/gates/README.md",
+    "scripts/factory/cost.py",
+    "scripts/factory/gate.py",
+    "scripts/factory/hooks/pre-commit",
+    "scripts/factory/prices.json",
+    "scripts/factory/test_cost.py",
+    "scripts/factory/test_gate.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 4.5,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 3.8,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 84.7,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 265.3,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 362.2,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "review",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 720.5,
+  "started_at": "2026-12-06T20:03:52Z",
+  "finished_at": "2026-12-06T20:15:59Z",
+  "diff_stat": {
+    "files": 8,
+    "insertions": 1271,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-06T19:41:20+00:00",
+      "to": "2026-12-06T20:15:59+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 98,
+          "output": 42523,
+          "cache_write_5m": 0,
+          "cache_write_1h": 167819,
+          "cache_read": 10433015,
+          "responses": 38,
+          "usd": 6.473411
+        },
+        "claude-sonnet-5-5": {
+          "input": 142,
+          "output": 94156,
+          "cache_write_5m": 415335,
+          "cache_write_1h": 0,
+          "cache_read": 5548252,
+          "responses": 70,
+          "usd": 2.5350067000000003
+        },
+        "claude-haiku-5-5": {
+          "input": 10,
+          "output": 18426,
+          "cache_write_5m": 103218,
+          "cache_write_1h": 0,
+          "cache_read": 66621,
+          "responses": 5,
+          "usd": 0.022782459999999997
+        }
+      },
+      "usd": 9.03120016
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 9.03120016,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null
+}

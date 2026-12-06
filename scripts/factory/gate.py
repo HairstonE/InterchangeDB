@@ -4,12 +4,14 @@
 It runs the gates on the staged change. If all pass, it writes a record, stages it, and commits.
 """
 import argparse
+import contextlib
 import datetime
 import fnmatch
 import importlib.util
 import json
 import os
 import re
+import review
 import signal
 import subprocess
 import sys
@@ -48,6 +50,7 @@ class GateResult:
     seconds: float
     command: str
     output_tail: str
+    detail: object = None  # Data for the record, such as the review result.
 
 
 def default_runner(argv, timeout=None, cwd=None, env=None):
@@ -131,8 +134,9 @@ def teeth_rows(root, changed):
 
 
 class Context:
-    def __init__(self, root, runner, changed, tier, clock=time.monotonic):
+    def __init__(self, root, runner, changed, tier, clock=time.monotonic, task=None):
         self.root, self.runner, self.changed, self.tier, self.clock = root, runner, changed, tier, clock
+        self.task = task
 
 
 def tail_of(text):
@@ -174,43 +178,72 @@ def run_shuttle(ctx):
     )
 
 
-def run_teeth(ctx):
-    # NOTE: the per-change gate runs only the rows in the same area as the change; the nightly
-    # job runs every row. teeth/run.sh refuses a tree with staged changes, so the rows run in a
-    # throwaway worktree of the staged tree (committed as a detached object) and share the
-    # main target directory.
-    rows = teeth_rows(ctx.root, ctx.changed)
-    if not rows:
-        return GateResult(SKIPPED, 0.0, "", "no teeth row shares an area with the change")
-    start = ctx.clock()
+class SnapshotError(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def staged_snapshot(ctx):
+    """A throwaway detached worktree of the staged tree (committed as a detached object).
+
+    Tools that refuse a tree with staged changes, and readers that must see exactly what will be
+    committed, run there. Raises SnapshotError with the git output when the worktree cannot be made.
+    """
 
     def git(*args):
         return ctx.runner(["git", *args], timeout=120, cwd=ctx.root)
 
     tree = git("write-tree").output.strip()
-    commit = git("commit-tree", tree, "-p", "HEAD", "-m", "gate teeth snapshot").output.strip()
-    tmp = tempfile.mkdtemp(prefix="idb-teeth-")
+    commit = git("commit-tree", tree, "-p", "HEAD", "-m", "gate snapshot").output.strip()
+    tmp = tempfile.mkdtemp(prefix="idb-gate-")
     work = str(Path(tmp) / "tree")
     added = git("worktree", "add", "--detach", work, commit)
-    if added.code != 0:
-        return GateResult(FAIL, ctx.clock() - start, "git worktree add", tail_of(added.output))
-    env = {"CARGO_TARGET_DIR": os.environ.get("CARGO_TARGET_DIR") or str(Path(ctx.root) / "target")}
-    shown = "; ".join(f"teeth/run.sh {row}" for row, _ in rows)
     try:
-        for row, limit in rows:
-            result = ctx.runner(
-                ["teeth/run.sh", row], timeout=limit + TEETH_BUILD_S, cwd=work, env=env
-            )
-            if result.timed_out or result.code != 0:
-                note = f"\nTIMEOUT: {row} killed" if result.timed_out else f"\n{row}: exit {result.code}"
-                return GateResult(FAIL, ctx.clock() - start, shown, tail_of(result.output + note))
-        return GateResult(PASS, ctx.clock() - start, shown, "")
+        if added.code != 0:
+            raise SnapshotError(tail_of(added.output))
+        yield work
     finally:
-        git("worktree", "remove", "--force", work)
+        if added.code == 0:
+            git("worktree", "remove", "--force", work)
         try:
             os.rmdir(tmp)
         except OSError:
             pass
+
+
+def run_teeth(ctx):
+    # NOTE: the per-change gate runs only the rows in the same area as the change; the nightly
+    # job runs every row. teeth/run.sh refuses a tree with staged changes, so the rows run in a
+    # snapshot worktree and share the main target directory.
+    rows = teeth_rows(ctx.root, ctx.changed)
+    if not rows:
+        return GateResult(SKIPPED, 0.0, "", "no teeth row shares an area with the change")
+    start = ctx.clock()
+    env = {"CARGO_TARGET_DIR": os.environ.get("CARGO_TARGET_DIR") or str(Path(ctx.root) / "target")}
+    shown = "; ".join(f"teeth/run.sh {row}" for row, _ in rows)
+    try:
+        with staged_snapshot(ctx) as work:
+            for row, limit in rows:
+                result = ctx.runner(
+                    ["teeth/run.sh", row], timeout=limit + TEETH_BUILD_S, cwd=work, env=env
+                )
+                if result.timed_out or result.code != 0:
+                    note = f"\nTIMEOUT: {row} killed" if result.timed_out else f"\n{row}: exit {result.code}"
+                    return GateResult(FAIL, ctx.clock() - start, shown, tail_of(result.output + note))
+            return GateResult(PASS, ctx.clock() - start, shown, "")
+    except SnapshotError as error:
+        return GateResult(FAIL, ctx.clock() - start, "git worktree add", str(error))
+
+
+def run_review(ctx):
+    start = ctx.clock()
+    try:
+        with staged_snapshot(ctx) as work:
+            outcome = review.review_change(ctx.runner, ctx.root, ctx.task, work)
+    except SnapshotError as error:
+        return GateResult(FAIL, ctx.clock() - start, "git worktree add", str(error))
+    return GateResult(outcome["status"], ctx.clock() - start, "droid exec (blind review)",
+                      outcome["output_tail"], outcome["detail"])
 
 
 def plugin_slot(name):
@@ -247,7 +280,7 @@ GATES = [
     plugin_slot("answers"),
     plugin_slot("mutants"),
     plugin_slot("perf"),
-    plugin_slot("review"),
+    Gate("review", lambda changed, tier: tier == "code", run_review),  # Last: it costs credits.
 ]
 
 
@@ -347,14 +380,17 @@ def commit_command(args, root, runner, gates=None, tracker=default_tracker, cloc
         return 2
     # An untracked file is in the tree that the gates test but not in the commit, so a change
     # that forgets `git add` on a new file would pass here and break after it lands.
-    untracked = git_out(runner, root, "ls-files", "--others", "--exclude-standard")[1].split()
+    # A saved Droid result (results/droid/) is exempt: a failed review leaves one on disk for cost
+    # accounting, and it is staged only by a passing gate.
+    untracked = [p for p in git_out(runner, root, "ls-files", "--others", "--exclude-standard")[1].split()
+                 if not p.startswith("results/droid/")]
     if untracked:
         print(f"untracked files; add or ignore them: {untracked[:5]}", file=sys.stderr)
         return 2
     tier = tier_of(changed)
     started = utc_now()
     began = clock()
-    ctx = Context(root, runner, changed, tier, clock)
+    ctx = Context(root, runner, changed, tier, clock, args.task)
     results = []
     failed = run_gates(ctx, gates, results)
     print_summary(results, tier)
@@ -389,16 +425,17 @@ def record_and_commit(args, root, runner, tracker, tier, changed, results, start
         # because the agent work for a task happens before the gate starts. Every dollar lands
         # in exactly one record; work that ran in parallel for another task is counted here too.
         "cost": cost_block(root, parent_time(runner, root), iso(finished)),
-        "review": None,
+        "review": next((r.detail for n, r in results if n == "review" and r.detail), None),
     }
     relative = f"results/gates/{started.strftime('%Y%m%dT%H%M%SZ')}-task{args.task}.json"
     path = Path(root) / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(record, indent=2) + "\n")
-    runner(["git", "add", relative], timeout=120, cwd=root)
+    droid_files = [r.detail["droid_file"] for n, r in results if n == "review" and r.detail]
+    runner(["git", "add", relative, *droid_files], timeout=120, cwd=root)
     done = runner(["git", "commit", "-m", args.message], timeout=300, cwd=root, env={"IDB_GATE_COMMIT": "1"})
     if done.code != 0:
-        runner(["git", "rm", "--cached", "-q", "-f", relative], timeout=120, cwd=root)
+        runner(["git", "rm", "--cached", "-q", "-f", relative, *droid_files], timeout=120, cwd=root)
         path.unlink()
         print("git commit failed:\n" + tail_of(done.output), file=sys.stderr)
         return 2

@@ -1,0 +1,70 @@
+{
+  "task": 68,
+  "message": "M-3: blind review gate through Droid with a different vendor's model",
+  "parent": "dbf9087dfcd4ca444cc87039cadcb96e0f7e24ba",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/gate.py",
+    "scripts/factory/review.py",
+    "scripts/factory/review_prompt.md",
+    "scripts/factory/test_gate.py",
+    "scripts/factory/test_review.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 3.8,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 3.8,
+  "started_at": "2026-12-06T20:24:51Z",
+  "finished_at": "2026-12-06T20:24:55Z",
+  "diff_stat": {
+    "files": 5,
+    "insertions": 566,
+    "deletions": 34
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-06T20:24:39+00:00",
+      "to": "2026-12-06T20:24:55+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 6,
+          "output": 613,
+          "cache_write_5m": 0,
+          "cache_write_1h": 1460,
+          "cache_read": 320099,
+          "responses": 2,
+          "usd": 0.1119478
+        },
+        "claude-sonnet-5-5": {
+          "input": 2,
+          "output": 221,
+          "cache_write_5m": 482,
+          "cache_write_1h": 0,
+          "cache_read": 77175,
+          "responses": 1,
+          "usd": 0.0111365
+        }
+      },
+      "usd": 0.12308430000000001
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.12308430000000001,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null
+}

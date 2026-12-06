@@ -12,6 +12,7 @@
 # test_tracker_failure    a tracker error does not fail or undo the commit.
 # test_dry_run            a dry run writes no record and makes no commit.
 # test_docs_runs_no_cargo a docs change runs no commands besides git.
+import contextlib
 import io
 import json
 import os
@@ -21,6 +22,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import gate  # noqa: E402
@@ -77,6 +79,21 @@ def run_main(argv, root, runner, gates=None, tracker=None):
         code = gate.main(argv, runner=runner, root=root, gates=gates,
                          tracker=tracker or (lambda task, body: None))
     return code, out.getvalue(), err.getvalue()
+
+
+DROID_PASS = json.dumps({"type": "result", "is_error": False, "result": '{"verdict": "pass", "findings": []}',
+                         "usage": {"factory_credits": 42}})
+DROID_BLOCK = json.dumps({"type": "result", "is_error": False, "usage": {"factory_credits": 7}, "result": json.dumps(
+    {"verdict": "block", "findings": [{"severity": "blocker", "file": "src/a.rs", "line": 1,
+                                       "summary": "drops data", "failure_scenario": "crash after ack"}]})})
+
+
+def patched_review():
+    """No tracker and no model override: the review gate sees the same inputs in every test."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(gate.review, "default_get", lambda task: {"title": "T", "body": "B"}))
+    stack.enter_context(mock.patch.dict(os.environ, {"IDB_REVIEW_MODEL": ""}))
+    return stack
 
 
 def result(status, command="cmd"):
@@ -239,8 +256,9 @@ class DriverTest(unittest.TestCase):
         sh(self.root, "git", "add", "-A")
         sh(self.root, "git", "commit", "-qm", "teeth")
         stage(self.root, "crates/idb-core/src/sync.rs")
-        runner = FakeRunner()
-        code, out, _ = run_main(self.argv, self.root, runner)
+        runner = FakeRunner({"droid": gate.RunResult(0, DROID_PASS)})
+        with patched_review():
+            code, out, _ = run_main(self.argv, self.root, runner)
         self.assertEqual(code, 0, out)
         names = [g["name"] for g in self.read_record()["gates"]]
         self.assertEqual(names, ["pyunit", "fmt", "clippy", "test-debug", "test-release", "shuttle",
@@ -249,7 +267,7 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(by_name["pyunit"], "skipped")
         self.assertEqual(by_name["shuttle"], "pass")
         self.assertEqual(by_name["teeth"], "skipped")  # No guards.tsv rows match: none exist here.
-        self.assertEqual(by_name["review"], "not_built")
+        self.assertEqual(by_name["review"], "pass")
         self.assertIn(["cargo", "test", "--release", "--features", "shuttle", "--test", "it", "shuttle", "-j", "2"],
                       [c[0] for c in runner.calls])
 
@@ -336,6 +354,96 @@ class DriverTest(unittest.TestCase):
         outcome = gate.run_teeth(gate.Context(self.root, runner, ["crates/idb-storage/src/b.rs"], "code"))
         self.assertEqual(outcome.status, gate.FAIL)
         self.assertIn("Q-1: exit 1", outcome.output_tail)
+
+
+class ReviewGateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp, self.root = make_repo()
+        self.addCleanup(self.tmp.cleanup)
+        self.argv = ["commit", "--task", "7", "-m", "do it"]
+        self.gates = [g for g in gate.GATES if g.name == "review"]
+
+    def droid_calls(self, runner):
+        return [c for c in runner.calls if c[0][0] == "droid"]
+
+    def test_review_runs_last_and_in_snapshot(self):
+        stage(self.root, "src/a.rs")
+        order = []
+        first = gate.Gate("fmt", lambda changed, tier: True,
+                          lambda ctx: order.append("fmt") or result(gate.PASS))
+
+        class Spy(FakeRunner):
+            def __call__(self, argv, timeout=None, cwd=None, env=None):
+                if argv[0] == "droid":
+                    order.append("review")
+                return super().__call__(argv, timeout, cwd, env)
+
+        runner = Spy({"droid": gate.RunResult(0, DROID_PASS)})
+        with patched_review():
+            code, _, _ = run_main(self.argv + ["--dry-run"], self.root, runner, [first] + self.gates)
+        self.assertEqual((code, order), (0, ["fmt", "review"]))
+        work = self.droid_calls(runner)[0][2]
+        self.assertNotEqual(work, self.root)  # Ran in the snapshot worktree.
+        self.assertFalse(Path(work).exists())  # And it is removed again.
+        self.assertEqual(gate.GATES[-1].name, "review")
+
+    def test_review_skipped_outside_code_tier(self):
+        stage(self.root, "scripts/x.py")
+        runner = FakeRunner()
+        code, _, _ = run_main(self.argv + ["--dry-run"], self.root, runner)
+        self.assertEqual((code, self.droid_calls(runner)), (0, []))
+
+    def test_record_review_field_and_staged_droid_file(self):
+        stage(self.root, "src/a.rs")
+        runner = FakeRunner({"droid": gate.RunResult(0, DROID_PASS)})
+        with patched_review():
+            code, out, _ = run_main(self.argv, self.root, runner, self.gates)
+        self.assertEqual(code, 0, out)
+        record = json.loads(next(Path(self.root, "results/gates").glob("*-task7.json")).read_text())
+        field = record["review"]
+        self.assertEqual(set(field), {"model", "verdict", "findings", "droid_file", "factory_credits"})
+        self.assertEqual((field["model"], field["verdict"], field["factory_credits"]), ("gpt-6.2-sol", "pass", 42))
+        committed = sh(self.root, "git", "show", "--name-only", "--format=", "HEAD").splitlines()
+        self.assertIn(field["droid_file"], committed)
+        self.assertEqual(json.loads(Path(self.root, field["droid_file"]).read_text())["kind"], "review")
+        self.assertEqual(sh(self.root, "git", "status", "--porcelain"), "")
+
+    def test_model_override_by_environment(self):
+        stage(self.root, "src/a.rs")
+        runner = FakeRunner({"droid": gate.RunResult(0, DROID_PASS)})
+        with patched_review():
+            os.environ["IDB_REVIEW_MODEL"] = "other-model"
+            run_main(self.argv + ["--dry-run"], self.root, runner, self.gates)
+        argv = self.droid_calls(runner)[0][0]
+        self.assertEqual(argv[argv.index("-m") + 1], "other-model")
+
+    def test_failed_review_prints_findings_and_keeps_file_unstaged(self):
+        stage(self.root, "src/a.rs")
+        before = sh(self.root, "git", "rev-parse", "HEAD")
+        runner = FakeRunner({"droid": gate.RunResult(0, DROID_BLOCK)})
+        with patched_review():
+            code, out, _ = run_main(self.argv, self.root, runner, self.gates)
+            self.assertEqual(code, 1)
+            self.assertIn("GATE FAILED: review", out)
+            self.assertIn("drops data", out)
+            self.assertIn("crash after ack", out)
+            self.assertEqual(sh(self.root, "git", "rev-parse", "HEAD"), before)
+            files = list(Path(self.root, "results/droid").glob("*-task7-review.json"))
+            self.assertEqual(len(files), 1)  # Kept for cost accounting.
+            self.assertEqual(sh(self.root, "git", "diff", "--cached", "--name-only"), "src/a.rs")
+            # The leftover file must not make the next gate run refuse with "untracked files".
+            again = FakeRunner({"droid": gate.RunResult(0, DROID_PASS)})
+            code, _, err = run_main(self.argv + ["--dry-run"], self.root, again, self.gates)
+            self.assertEqual((code, err), (0, ""))
+
+    def test_review_unavailable_fails(self):
+        stage(self.root, "src/a.rs")
+        runner = FakeRunner({"droid": gate.RunResult(-1, "", timed_out=True)})
+        with patched_review():
+            code, out, _ = run_main(self.argv, self.root, runner, self.gates)
+        self.assertEqual(code, 1)
+        self.assertIn("review unavailable", out)
+        self.assertEqual(len(self.droid_calls(runner)), 2)
 
 
 class HookTest(unittest.TestCase):

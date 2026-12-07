@@ -137,7 +137,11 @@ fn soak_30_seconds() {
                             }
                         }
                     }
-                    Err(Error::Deadlock(_)) | Err(Error::LockTimeout) => {
+                    // WriteConflict is snapshot isolation's first-committer-wins
+                    // refusal: the two writers share keys, so it is an expected abort.
+                    Err(Error::Deadlock(_))
+                    | Err(Error::LockTimeout)
+                    | Err(Error::WriteConflict { .. }) => {
                         let _ = db.txn_abort(txn);
                         aborted_ops.fetch_add(1, Ordering::Relaxed);
                     }

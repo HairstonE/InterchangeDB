@@ -1,0 +1,57 @@
+{
+  "task": 68,
+  "message": "M-3: nightly timer skips a missed run",
+  "parent": "27e0bd53e17f8ebe4363e6a1544d1a59edda7f60",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/nightly/idb-nightly.timer"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 3.6,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 3.6,
+  "started_at": "2026-12-08T15:11:22Z",
+  "finished_at": "2026-12-08T15:11:25Z",
+  "diff_stat": {
+    "files": 1,
+    "insertions": 2,
+    "deletions": 2
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-07T17:09:19+00:00",
+      "to": "2026-12-08T15:11:25+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 18,
+          "output": 4293,
+          "cache_write_5m": 0,
+          "cache_write_1h": 128870,
+          "cache_read": 932866,
+          "responses": 8,
+          "usd": 2.4203572
+        }
+      },
+      "usd": 2.4203572
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 2.4203572,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null
+}

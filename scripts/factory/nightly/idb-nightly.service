@@ -8,4 +8,7 @@ Nice=10
 # Elle repeats, soaks, shuttle and teeth take hours. No model is used. The suites run in the
 # job's own checkout (~/.cache/idb-nightly/checkout), never in the working checkout.
 TimeoutStartSec=12h
+# The timer also fires when the laptop wakes after it slept through 01:30. Skip the run unless
+# the local hour is 01 to 04, so the job never starts during the day.
+ExecCondition=/usr/bin/python3 -c "import sys, time; sys.exit(0 if 1 <= time.localtime().tm_hour < 5 else 1)"
 ExecStart=/usr/bin/python3 /home/h/Projects/interchangedb/scripts/factory/nightly.py

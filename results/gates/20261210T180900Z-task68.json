@@ -1,0 +1,57 @@
+{
+  "task": 68,
+  "message": "M-3: nightly job starts only between 01:00 and 05:00",
+  "parent": "b7a82968c45173f98d5c9b37c0e9955df0384e18",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/nightly/idb-nightly.service"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 3.5,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 3.5,
+  "started_at": "2026-12-10T18:09:00Z",
+  "finished_at": "2026-12-10T18:09:03Z",
+  "diff_stat": {
+    "files": 1,
+    "insertions": 3,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-08T15:11:26+00:00",
+      "to": "2026-12-10T18:09:03+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 10,
+          "output": 2313,
+          "cache_write_5m": 0,
+          "cache_write_1h": 125007,
+          "cache_read": 595613,
+          "responses": 5,
+          "usd": 2.2118346
+        }
+      },
+      "usd": 2.2118346
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 2.2118346,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null
+}

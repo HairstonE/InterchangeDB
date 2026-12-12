@@ -1,0 +1,81 @@
+{
+  "task": 68,
+  "message": "M-3: prereview.py runs the blind review on a branch before the full gate",
+  "parent": "f8c901a133a2944e67e0723384f0ee207fdaff22",
+  "tier": "scripts",
+  "changed_paths": [
+    "results/gates/README.md",
+    "scripts/factory/prereview.py",
+    "scripts/factory/test_prereview.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 5.7,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 5.7,
+  "started_at": "2026-12-12T22:30:44Z",
+  "finished_at": "2026-12-12T22:30:50Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 323,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-12T20:38:37+00:00",
+      "to": "2026-12-12T22:30:50+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 282,
+          "output": 101408,
+          "cache_write_5m": 0,
+          "cache_write_1h": 275027,
+          "cache_read": 27787548,
+          "responses": 102,
+          "usd": 14.016517600000002
+        },
+        "claude-sonnet-5-5": {
+          "input": 580,
+          "output": 243430,
+          "cache_write_5m": 1686051,
+          "cache_write_1h": 0,
+          "cache_read": 27071399,
+          "responses": 274,
+          "usd": 9.3577274
+        }
+      },
+      "usd": 23.374245000000002
+    },
+    "droid": {
+      "runs": 10,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 1740,
+          "output": 57768,
+          "cache_write_5m": 631847,
+          "cache_write_1h": 0,
+          "cache_read": 3441379,
+          "runs": 10,
+          "factory_credits": 1002005,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1002005
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 23.374245000000002,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null
+}

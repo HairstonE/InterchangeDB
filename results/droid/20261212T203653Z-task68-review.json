@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-12T20:36:53Z",
+  "finished_at": "2026-12-12T20:38:36Z",
+  "model": "gpt-6.2-sol",
+  "task": 68,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 97920,
+    "num_turns": 67,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"note\",\n      \"file\": \"scripts/factory/gate.py\",\n      \"line\": 292,\n      \"summary\": \"The answer, mutation, and performance gates are non-blocking placeholders.\",\n      \"failure_scenario\": \"A change that passes the implemented gates but slows the fixed benchmark beyond measured noise can still be committed because the performance gate runs no benchmark and returns not_built.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"scripts/factory/gate.py\",\n      \"line\": 451,\n      \"summary\": \"The gate can commit without its record because it ignores the result of staging the record.\",\n      \"failure_scenario\": \"If a local Git exclude rule ignores new files under results/gates/, git add rejects the generated record, but the script still commits the already-staged change and reports success.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"scripts/elle_check.sh\",\n      \"line\": 127,\n      \"summary\": \"The Elle script can report success without checking any histories.\",\n      \"failure_scenario\": \"On a fresh nightly checkout, if the history generators fail before writing any files, the script warns about the failure and skips all missing histories, then exits zero and the nightly runner records a green result.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"teeth/run.sh\",\n      \"line\": 36,\n      \"summary\": \"The corpus runner counts guard execution failures as proof that the planted bug was caught.\",\n      \"failure_scenario\": \"If the patched test builds but the guard process is killed by the operating system for running out of memory, the runner reports caught and exits zero even though no test demonstrated detection of the planted bug.\"\n    }\n  ]\n}",
+    "session_id": "2f1faaf7-5328-4d84-9cef-4d6a12d04b01",
+    "usage": {
+      "input_tokens": 240,
+      "output_tokens": 5942,
+      "cache_read_input_tokens": 432100,
+      "cache_creation_input_tokens": 67801,
+      "factory_credits": 109050,
+      "thinking_tokens": 3083,
+      "ttft_ms": 6667.916666666667
+    }
+  }
+}

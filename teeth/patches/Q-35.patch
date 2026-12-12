@@ -1,8 +1,8 @@
 diff --git a/crates/idb-storage/src/buffer/buffer_pool_manager.rs b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
-index d60b1b9..f72c1a4 100644
+index 7c44846..9870326 100644
 --- a/crates/idb-storage/src/buffer/buffer_pool_manager.rs
 +++ b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
-@@ -694,11 +694,6 @@ impl BufferPoolManager {
+@@ -791,11 +791,6 @@ impl BufferPoolManager {
                          frame.pin_count(),
                          frame.is_dirty()
                      );
@@ -12,5 +12,5 @@ index d60b1b9..f72c1a4 100644
 -                        replacer.set_evictable(frame_id, frame.pin_count() == 0);
 -                    }
                      drop(pt);
-                     continue;
-                 }
+                     // Q-49: the victim is restored and still dirty; hand the
+                     // caller the disk error instead of trying another victim.

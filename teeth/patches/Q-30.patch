@@ -1,35 +1,51 @@
 diff --git a/crates/idb-storage/src/buffer/buffer_pool_manager.rs b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
-index d60b1b9..303feb3 100644
+index 7c44846..39db93a 100644
 --- a/crates/idb-storage/src/buffer/buffer_pool_manager.rs
 +++ b/crates/idb-storage/src/buffer/buffer_pool_manager.rs
-@@ -654,10 +654,6 @@ impl BufferPoolManager {
-             // mapped, so a concurrent fetch of `old_page_id` cache-hits the
-             // correct in-pool frame rather than the stale disk slot.
-             // `flush_frame` is a no-op when the frame is clean.
--            if let Some(pid) = old_page_id {
--                self.flush_frame(frame_id, pid)?;
--            }
--
+@@ -749,23 +749,20 @@ impl BufferPoolManager {
+             // Returning here would leave the reservation pin held and the
+             // frame out of the replacer forever. Phase 3 abandons the frame
+             // first, then returns the error.
+-            let flush_result = match old_page_id {
+-                Some(pid) => self.try_flush_frame(frame_id, pid),
+-                None => Ok(true),
+-            };
++            let flush_result: Result<bool> = Ok(true);
+ 
              // Phase 3: commit. If a racing fetch pinned or re-dirtied the frame
              // during the flush, abandon — that racer re-tracked it in the
              // replacer, so nothing is lost — and retry. Otherwise unmap it and
-@@ -669,7 +665,7 @@ impl BufferPoolManager {
+             // hand off a clean frame.
+-            {
++            let unflushed = {
+                 let mut pt = self.page_table.write();
+                 let frame = &self.frames[frame_id.0];
+                 // Drop our reservation; the remaining pin count and dirty flag
                  // now reflect only other threads that touched the page during
                  // the flush.
                  frame.unpin();
--                if frame.pin_count() > 0 || frame.is_dirty() {
-+                if frame.pin_count() > 0 {
-                     // Still in use, or re-dirtied during the flush — abandon.
+-                if !matches!(flush_result, Ok(true)) || frame.pin_count() > 0 || frame.is_dirty() {
++                if !matches!(flush_result, Ok(true)) || frame.pin_count() > 0 {
+                     // Latch busy (Q-51), still in use, or re-dirtied during the
+                     // flush — abandon.
                      //
-                     // Q-35: restore the replacer state OURSELVES. The racing
-@@ -719,6 +715,10 @@ impl BufferPoolManager {
+@@ -819,6 +816,19 @@ impl BufferPoolManager {
                      pt.remove(&pid);
                  }
                  frame.set_page_id(None);
-+                drop(pt);
-+                if let Some(pid) = old_page_id {
-+                    self.flush_frame(frame_id, pid)?;
-+                }
++                // Q-30 planted: copy the bytes, unmap, write them after.
++                frame
++                    .is_dirty()
++                    .then(|| {
++                        let mut copy = Page::new();
++                        copy.as_mut_slice().copy_from_slice(frame.page().as_slice());
++                        copy
++                    })
++                    .zip(old_page_id)
++            };
++            if let Some((bytes, pid)) = unflushed {
++                self.disk_manager.lock().write_page(pid, &bytes)?;
++                self.frames[frame_id.0].clear_dirty();
              }
  
              self.stats.evictions.fetch_add(1, Ordering::Relaxed);

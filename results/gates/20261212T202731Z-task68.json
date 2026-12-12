@@ -1,0 +1,175 @@
+{
+  "task": 68,
+  "message": "M-3: planted-bug patches Q-30 and Q-35 refreshed for the current buffer pool code",
+  "parent": "44be506cc72ca7820ba1325de72c878253aff4b7",
+  "tier": "code",
+  "changed_paths": [
+    "teeth/patches/Q-30.patch",
+    "teeth/patches/Q-35.patch"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 4.1,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 0.9,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 224.8,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 89.3,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 235.2,
+      "command": "teeth/run.sh Q-30; teeth/run.sh Q-35"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 103.0,
+      "command": "droid exec (blind review)"
+    }
+  ],
+  "seconds_total": 657.3,
+  "started_at": "2026-12-12T20:27:31Z",
+  "finished_at": "2026-12-12T20:38:36Z",
+  "diff_stat": {
+    "files": 2,
+    "insertions": 39,
+    "deletions": 23
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-12T20:12:20+00:00",
+      "to": "2026-12-12T20:38:36+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 26,
+          "output": 3082,
+          "cache_write_5m": 0,
+          "cache_write_1h": 8750,
+          "cache_read": 1655276,
+          "responses": 9,
+          "usd": 0.5945431999999999
+        },
+        "claude-sonnet-5-5": {
+          "input": 110,
+          "output": 16425,
+          "cache_write_5m": 40896,
+          "cache_write_1h": 0,
+          "cache_read": 3433715,
+          "responses": 52,
+          "usd": 0.6100815
+        }
+      },
+      "usd": 1.2046247
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 240,
+          "output": 5942,
+          "cache_write_5m": 67801,
+          "cache_write_1h": 0,
+          "cache_read": 432100,
+          "runs": 1,
+          "factory_credits": 109050,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 109050
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 1.2046247,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "scripts/factory/gate.py",
+        "line": 292,
+        "summary": "The answer, mutation, and performance gates are non-blocking placeholders.",
+        "failure_scenario": "A change that passes the implemented gates but slows the fixed benchmark beyond measured noise can still be committed because the performance gate runs no benchmark and returns not_built."
+      },
+      {
+        "severity": "note",
+        "file": "scripts/factory/gate.py",
+        "line": 451,
+        "summary": "The gate can commit without its record because it ignores the result of staging the record.",
+        "failure_scenario": "If a local Git exclude rule ignores new files under results/gates/, git add rejects the generated record, but the script still commits the already-staged change and reports success."
+      },
+      {
+        "severity": "note",
+        "file": "scripts/elle_check.sh",
+        "line": 127,
+        "summary": "The Elle script can report success without checking any histories.",
+        "failure_scenario": "On a fresh nightly checkout, if the history generators fail before writing any files, the script warns about the failure and skips all missing histories, then exits zero and the nightly runner records a green result."
+      },
+      {
+        "severity": "note",
+        "file": "teeth/run.sh",
+        "line": 36,
+        "summary": "The corpus runner counts guard execution failures as proof that the planted bug was caught.",
+        "failure_scenario": "If the patched test builds but the guard process is killed by the operating system for running out of memory, the runner reports caught and exits zero even though no test demonstrated detection of the planted bug."
+      }
+    ],
+    "droid_file": "results/droid/20261212T203653Z-task68-review.json",
+    "factory_credits": 109050
+  }
+}

@@ -299,6 +299,30 @@ class TrackerTest(unittest.TestCase):
                 write_night(tmp, "2026-12-05", "elle", [res("elle#1", "green")])
                 self.assertEqual(factory.close_if_green("elle#1", nightly.key_history(tmp, "elle#1"), tasks), "closed")
 
+    def test_rerun_cannot_turn_red_night_green(self):
+        # Covers: red night 1 opens the task, nights 2 and 3 are green, night 4 is red, then night 4 is rerun and is
+        # green. The task must stay open: the stored night 4 stays red, so the last three nights are not all green.
+        # Per-test keys (absent when passed) and plain keys are both checked, through write_results and sync_tracker.
+        red = nightly.result("elle#1", "red", 1, ["x"], "bad")
+        green = nightly.result("elle#1", "green", 1, ["x"])
+        red_test = nightly.result("soak-it::t", "red", 1, ["x"], "bad")
+        green_suite = nightly.result("soak-it", "green", 1, ["x"])
+        tasks = [nightly_task(7, "elle#1"), nightly_task(8, "soak-it::t")]
+        fake = FakeTracker()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(factory, "request", fake):
+            root = Path(tmp)
+            nights = (("2026-12-01", [red], [red_test]), ("2026-12-02", [green], [green_suite]),
+                      ("2026-12-03", [green], [green_suite]), ("2026-12-04", [red], [red_test]),
+                      ("2026-12-04", [green], [green_suite]))  # The last row is the rerun.
+            for date, elle, soak in nights:
+                by_suite = {"elle": elle, "soak-it": soak}
+                nightly.write_results(root / date, date, by_suite, "a" * 40)
+                actions = nightly.sync_tracker(by_suite, root, tasks, 3, date)
+            self.assertEqual(nightly.key_history(root, "elle#1"), ["red", "green", "green", "red"])
+            self.assertEqual(nightly.key_history(root, "soak-it::t"), ["red", "green", "green", "red"])
+            self.assertEqual(actions, [("elle#1", "kept"), ("soak-it::t", "kept")])
+            self.assertEqual([t["state"] for t in tasks], ["open", "open"])
+
     def test_per_test_key_absent_counts_green(self):
         # Covers: a per-test key is absent on a night it passed, so it is green when the suite did not fail as a
         # whole; a suite-level red (compile error) makes the night red-or-unknown. A plain key absent is unknown.

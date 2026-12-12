@@ -1,0 +1,72 @@
+{
+  "task": 68,
+  "message": "M-3: gate runs changed planted bugs, review blocks only on the change, a green rerun cannot erase a red night",
+  "parent": "984ca1b693193f3c10851aeeaca435de2bb4ed03",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/gate.py",
+    "scripts/factory/nightly.py",
+    "scripts/factory/review.py",
+    "scripts/factory/review_prompt.md",
+    "scripts/factory/test_gate.py",
+    "scripts/factory/test_nightly.py",
+    "scripts/factory/test_review.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 12.7,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 12.7,
+  "started_at": "2026-12-12T20:12:02Z",
+  "finished_at": "2026-12-12T20:12:15Z",
+  "diff_stat": {
+    "files": 7,
+    "insertions": 160,
+    "deletions": 10
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-10T18:09:04+00:00",
+      "to": "2026-12-12T20:12:15+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 34,
+          "output": 22228,
+          "cache_write_5m": 0,
+          "cache_write_1h": 157325,
+          "cache_read": 2260182,
+          "responses": 15,
+          "usd": 3.8586283999999997
+        },
+        "claude-sonnet-5-5": {
+          "input": 60,
+          "output": 18448,
+          "cache_write_5m": 195868,
+          "cache_write_1h": 0,
+          "cache_read": 1534252,
+          "responses": 30,
+          "usd": 0.8276952
+        }
+      },
+      "usd": 4.6863236
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 4.6863236,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null
+}

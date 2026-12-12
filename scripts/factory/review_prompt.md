@@ -15,11 +15,14 @@ Severity:
 - blocker: the change is wrong or unsafe. A blocker MUST include a `failure_scenario`: the concrete input, state, or interleaving that produces the wrong result, and what goes wrong.
 - major: a real weakness that probably needs a fix before the change lands.
 - minor: a small risk that does not block the change.
+- note: a defect in code the diff did not touch. It never blocks.
 
-Set `verdict` to "block" if you report any blocker. Otherwise set it to "pass".
+Scope. A finding blocks only if the defect is in lines the diff adds or changes, or if the diff directly causes it. You may find a defect in other code. Report it with severity `note` and the same fields. A note never justifies the verdict "block".
+
+Set `verdict` to "block" if you report any blocker. Otherwise set it to "pass". A "block" verdict needs at least one blocker or major finding.
 
 Your final answer MUST be one JSON object and nothing else (no prose before or after it, no code fence):
 
-{"verdict": "pass" | "block", "findings": [{"severity": "blocker" | "major" | "minor", "file": "path", "line": 0, "summary": "one sentence", "failure_scenario": "concrete scenario"}]}
+{"verdict": "pass" | "block", "findings": [{"severity": "blocker" | "major" | "minor" | "note", "file": "path", "line": 0, "summary": "one sentence", "failure_scenario": "concrete scenario"}]}
 
 If you find nothing, answer {"verdict": "pass", "findings": []}.

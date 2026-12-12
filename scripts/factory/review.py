@@ -22,7 +22,7 @@ DIFF_BYTES_MAX = 400_000  # Past this the diff is cut and the reviewer is told t
 # Read and search tools only. The `droid exec` default autonomy is read-only as well.
 TOOLS = "Read,Grep,Glob,LS"
 PROMPT_PATH = Path(__file__).with_name("review_prompt.md")
-SEVERITIES = ("blocker", "major", "minor")
+SEVERITIES = ("blocker", "major", "minor", "note")  # A note is a defect outside the change.
 TASK_UNAVAILABLE = "task text unavailable"
 
 
@@ -75,16 +75,33 @@ def parse_answer(text):
     for finding in answer["findings"]:
         if not isinstance(finding, dict) or finding.get("severity") not in SEVERITIES:
             raise ValueError("finding has no valid severity")
+    # A note never justifies a block, so a block needs a finding that is in the change.
+    if answer["verdict"] == "block" and not any(
+        f["severity"] in ("blocker", "major") for f in answer["findings"]
+    ):
+        raise ValueError("block verdict without a blocker or major finding")
     return answer
+
+
+def format_finding(f):
+    lines = [f"- [{f['severity']}] {f.get('file')}:{f.get('line')} {f.get('summary')}"]
+    if f.get("failure_scenario"):
+        lines.append(f"    scenario: {f['failure_scenario']}")
+    return lines
 
 
 def format_findings(answer):
     lines = [f"review verdict: {answer['verdict']}"]
     for f in answer["findings"]:
-        lines.append(f"- [{f['severity']}] {f.get('file')}:{f.get('line')} {f.get('summary')}")
-        if f.get("failure_scenario"):
-            lines.append(f"    scenario: {f['failure_scenario']}")
+        if f["severity"] != "note":
+            lines += format_finding(f)
     return "\n".join(lines)
+
+
+def format_notes(findings):
+    """The notes under their own heading, or "" when there are none."""
+    notes = [line for f in findings if f["severity"] == "note" for line in format_finding(f)]
+    return "\n".join(["notes (outside the change, not blocking):"] + notes) if notes else ""
 
 
 def blocks(answer):

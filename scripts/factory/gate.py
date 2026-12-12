@@ -114,8 +114,15 @@ def patch_files(patch_text):
 
 
 def teeth_rows(root, changed):
-    """Rows of guards.tsv whose patch touches the same area as a changed path: [(id, limit_s)]."""
+    """Rows of guards.tsv to run: [(id, limit_s)].
+
+    A row is chosen when its patch shares an area with a changed path, when its own patch file
+    changed, or when its guards.tsv line is new or differs from the line in HEAD.
+    """
     areas = {area_of(p) for p in changed}
+    # A missing guards.tsv in HEAD gives an empty set, so every row counts as new.
+    shown = subprocess.run(["git", "show", "HEAD:teeth/guards.tsv"], cwd=root, capture_output=True, text=True)
+    old_lines = set(shown.stdout.splitlines()) if shown.returncode == 0 else set()
     rows = []
     for line in (Path(root) / "teeth/guards.tsv").read_text().splitlines():
         cols = line.split("\t")
@@ -124,7 +131,12 @@ def teeth_rows(root, changed):
         patch = Path(root) / "teeth/patches" / f"{cols[0]}.patch"
         if not patch.is_file():
             continue
-        if {area_of(f) for f in patch_files(patch.read_text())} & areas:
+        own_patch_changed = f"teeth/patches/{cols[0]}.patch" in changed
+        if (
+            own_patch_changed
+            or line not in old_lines
+            or {area_of(f) for f in patch_files(patch.read_text())} & areas
+        ):
             limit = int(cols[2]) if len(cols) > 2 and cols[2].strip() else TEETH_LIMIT_DEFAULT_S
             rows.append((cols[0], limit))
     return rows
@@ -344,6 +356,10 @@ def print_summary(results, tier):
     not_built = [name for name, r in results if r.status == NOT_BUILT]
     if not_built:
         print("not built (do not block): " + ", ".join(not_built))
+    for name, result in results:
+        notes = review.format_notes(result.detail["findings"]) if name == "review" and result.detail else ""
+        if notes:
+            print(notes)
 
 
 def run_gates(ctx, gates, results):

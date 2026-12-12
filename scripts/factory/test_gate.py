@@ -2,7 +2,7 @@
 #
 # test_tier_*             tier selection for docs, scripts, code, and mixed changes.
 # test_shuttle_trigger    which changed paths switch the shuttle gate on.
-# test_teeth_rows         guards.tsv rows are chosen by shared area (crate dir or top-level dir).
+# test_teeth_rows*        guards.tsv rows are chosen by shared area, by a changed own patch, or by a new/changed line.
 # test_stops_at_first_fail  the driver stops at the first failing gate, names it, exits 1, no commit, no record.
 # test_not_built_*        a not_built gate does not block and is listed in the record.
 # test_timeout            a timeout is a failure.
@@ -139,6 +139,9 @@ class TierTest(unittest.TestCase):
         Path(root, "teeth/guards.tsv").write_text(GUARDS)
         Path(root, "teeth/patches/Q-1.patch").write_text(PATCH.format(p="crates/idb-storage/src/a.rs"))
         Path(root, "teeth/patches/Q-2.patch").write_text(PATCH.format(p="crates/idb-txn/src/b.rs"))
+        # The rows are committed so that only the area rule selects them.
+        sh(root, "git", "add", "-A")
+        sh(root, "git", "commit", "-q", "-m", "teeth")
         # Q-3 has no patch file, so its row is ignored.
         rows = gate.teeth_rows(root, ["crates/idb-storage/src/other.rs"])
         self.assertEqual(rows, [("Q-1", 300)])
@@ -149,6 +152,42 @@ class TierTest(unittest.TestCase):
         # Outside crates/, the top-level directory is the area.
         Path(root, "teeth/patches/Q-3.patch").write_text(PATCH.format(p="src/engines/a.rs"))
         self.assertEqual(gate.teeth_rows(root, ["src/lib.rs"]), [("Q-3", 300)])
+
+
+    def teeth_repo(self):
+        """A repo whose HEAD holds the three-row guards file and Q-1, Q-2 patches in two areas."""
+        tmp, root = make_repo()
+        self.addCleanup(tmp.cleanup)
+        Path(root, "teeth/patches").mkdir(parents=True)
+        Path(root, "teeth/guards.tsv").write_text(GUARDS)
+        Path(root, "teeth/patches/Q-1.patch").write_text(PATCH.format(p="crates/idb-storage/src/a.rs"))
+        Path(root, "teeth/patches/Q-2.patch").write_text(PATCH.format(p="crates/idb-txn/src/b.rs"))
+        sh(root, "git", "add", "-A")
+        sh(root, "git", "commit", "-q", "-m", "teeth")
+        return root
+
+    def test_teeth_rows_patch_only_change(self):
+        root = self.teeth_repo()
+        # The patch file alone is a change in the teeth/ area, which no patch targets.
+        self.assertEqual(gate.teeth_rows(root, ["teeth/patches/Q-2.patch"]), [("Q-2", 400)])
+
+    def test_teeth_rows_changed_and_added_lines(self):
+        root = self.teeth_repo()
+        self.assertEqual(gate.teeth_rows(root, ["teeth/guards.tsv"]), [])  # Unchanged file, no rows.
+        Path(root, "teeth/guards.tsv").write_text("Q-1\tcargo test a\nQ-2\tcargo test b2\t400\nQ-3\tcargo test c\n")
+        self.assertEqual(gate.teeth_rows(root, ["teeth/guards.tsv"]), [("Q-2", 400)])
+        Path(root, "teeth/patches/Q-4.patch").write_text(PATCH.format(p="crates/idb-sql/src/c.rs"))
+        Path(root, "teeth/guards.tsv").write_text(
+            "Q-1\tcargo test a\nQ-2\tcargo test b\t400\nQ-4\tcargo test d\t500\n")
+        self.assertEqual(gate.teeth_rows(root, ["teeth/guards.tsv"]), [("Q-4", 500)])
+
+    def test_teeth_rows_no_head_file_means_all_new(self):
+        tmp, root = make_repo()
+        self.addCleanup(tmp.cleanup)
+        Path(root, "teeth/patches").mkdir(parents=True)
+        Path(root, "teeth/guards.tsv").write_text(GUARDS)
+        Path(root, "teeth/patches/Q-1.patch").write_text(PATCH.format(p="crates/idb-storage/src/a.rs"))
+        self.assertEqual(gate.teeth_rows(root, ["docs/a.md"]), [("Q-1", 300)])
 
 
 class DriverTest(unittest.TestCase):

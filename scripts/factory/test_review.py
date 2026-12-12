@@ -1,6 +1,8 @@
 # Tests for review.py. Droid is a fake; git runs for real in a temporary repository.
 #
 # test_pass / test_block_*      verdict handling: pass, block, and a blocker finding under a pass verdict.
+# test_note_*, test_notes_*  notes never block; a block needs a blocker or major; notes print under their own heading.
+# test_block_with_only_notes  invalid answer, one retry.
 # test_fenced_json              a code fence around the answer is tolerated.
 # test_retry_*                  one bad answer then a good one passes; two failures give "review unavailable".
 # test_timeout_*                a timeout counts as a failed attempt.
@@ -9,6 +11,8 @@
 # test_command_line             the exact droid argv: read-only tools, working directory, timeout.
 # test_wrapper_file             the saved wrapper has the fields that cost.py reads.
 # test_prompt_blind             the prompt holds the task, the diff, and the fixed text.
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -93,6 +97,37 @@ class ReviewTest(unittest.TestCase):
     def test_block_blocker_with_pass_verdict(self):
         outcome, _ = self.run_review(droid_output(good("pass", [finding("blocker")])))
         self.assertEqual(outcome["status"], "fail")
+
+    def test_note_does_not_block(self):
+        outcome, _ = self.run_review(droid_output(good("pass", [finding("note")])))
+        self.assertEqual(outcome["status"], "pass")
+        self.assertEqual(outcome["detail"]["findings"][0]["severity"], "note")
+
+    def test_block_with_note_and_blocker_ignores_note_in_tail(self):
+        outcome, _ = self.run_review(droid_output(good("block", [finding("note"), finding("blocker")])))
+        self.assertEqual(outcome["status"], "fail")
+        self.assertIn("[blocker]", outcome["output_tail"])
+        self.assertNotIn("[note]", outcome["output_tail"])
+
+    def test_block_with_only_notes_is_invalid_then_retried(self):
+        bad = droid_output(good("block", [finding("note"), finding("minor")]))
+        outcome, fake = self.run_review(bad, droid_output(good()))
+        self.assertEqual((outcome["status"], len(fake.calls)), ("pass", 2))
+        outcome, fake = self.run_review(bad, bad)
+        self.assertEqual((outcome["status"], outcome["output_tail"]), ("fail", "review unavailable"))
+
+    def test_notes_heading(self):
+        text = review.format_notes([finding("note"), finding("major")])
+        self.assertTrue(text.startswith("notes (outside the change, not blocking):\n- [note] a.py:3"))
+        self.assertNotIn("[major]", text)
+        self.assertEqual(review.format_notes([finding("major")]), "")
+
+    def test_gate_summary_prints_notes(self):
+        result = gate.GateResult(gate.PASS, 1.0, "droid", "", {"findings": [finding("note")]})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gate.print_summary([("review", result)], "code")
+        self.assertIn("notes (outside the change, not blocking):", out.getvalue())
 
     def test_fenced_json(self):
         fenced = "Here is my answer:\n```json\n" + json.dumps(good()) + "\n```\n"

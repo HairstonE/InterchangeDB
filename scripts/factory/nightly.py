@@ -195,10 +195,26 @@ def run_suites(suites, elle_repeats):
     return by_suite
 
 
+def with_earlier_reds(path, results):
+    """`results` plus every red result a rerun of the same date would otherwise erase.
+
+    NOTE: a night that was ever red for a key stays red in the stored file. Without this, a green
+    rerun of a red night would overwrite it, and close_if_green could count greens from before
+    that red. The rerun's own status still drives the tracker through `by_suite`.
+    """
+    if not path.exists():
+        return results
+    now_red = {r["key"] for r in results if r["status"] == "red"}
+    kept = [r for r in json.loads(path.read_text()) if r["status"] == "red" and r["key"] not in now_red]
+    kept_keys = {r["key"] for r in kept}
+    return [r for r in results if r["key"] not in kept_keys] + kept
+
+
 def write_results(directory, date, by_suite, commit):
     directory.mkdir(parents=True, exist_ok=True)
     for suite, results in by_suite.items():
-        (directory / f"{suite}.json").write_text(json.dumps(results, indent=2) + "\n")
+        path = directory / f"{suite}.json"
+        path.write_text(json.dumps(with_earlier_reds(path, results), indent=2) + "\n")
     summary = {"date": date, "commit": commit,
                "suites": {s: {"green": sum(r["status"] == "green" for r in rs),
                               "red": sum(r["status"] == "red" for r in rs)} for s, rs in by_suite.items()},

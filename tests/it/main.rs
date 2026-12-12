@@ -79,6 +79,7 @@ mod planner_index_scan_test;
 mod planner_three_way_test;
 mod predicate_pushdown_test;
 mod prepared_statement_test;
+mod preset_test;
 mod proptest_test;
 mod push_equivalence_test;
 mod q37_lost_write_probe;

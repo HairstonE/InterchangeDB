@@ -71,6 +71,7 @@ pub use idb_storage::default_index_opener;
 pub use idb_sql::execution;
 /// The pluggable `StorageEngine` implementations (B+Tree, LSM).
 pub use idb_storage::engines;
+pub mod preset;
 pub mod session;
 pub use idb_core::types;
 pub use idb_sql::sql;

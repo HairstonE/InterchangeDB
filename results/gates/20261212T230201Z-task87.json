@@ -1,0 +1,165 @@
+{
+  "task": 87,
+  "message": "P-1: shared presets, scratch databases, SQL corpus on every preset",
+  "parent": "1b66b38846acda14121dc15f60672b07bdde32a8",
+  "tier": "code",
+  "changed_paths": [
+    "Cargo.toml",
+    "src/lib.rs",
+    "src/preset.rs",
+    "tests/it/main.rs",
+    "tests/it/preset_test.rs",
+    "tests/it/slt.rs"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 0.8,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 18.3,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 257.5,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 317.1,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 156.2,
+      "command": "droid exec (blind review)"
+    }
+  ],
+  "seconds_total": 749.9,
+  "started_at": "2026-12-12T23:02:01Z",
+  "finished_at": "2026-12-12T23:14:40Z",
+  "diff_stat": {
+    "files": 6,
+    "insertions": 969,
+    "deletions": 10
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-12T22:30:52+00:00",
+      "to": "2026-12-12T23:14:40+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 226,
+          "output": 48619,
+          "cache_write_5m": 0,
+          "cache_write_1h": 97278,
+          "cache_read": 14094744,
+          "responses": 80,
+          "usd": 6.321964800000001
+        },
+        "claude-sonnet-5-5": {
+          "input": 270,
+          "output": 95337,
+          "cache_write_5m": 662930,
+          "cache_write_1h": 0,
+          "cache_read": 21720038,
+          "responses": 118,
+          "usd": 4.7832388
+        }
+      },
+      "usd": 11.105203600000001
+    },
+    "droid": {
+      "runs": 14,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 2940,
+          "output": 116966,
+          "cache_write_5m": 990605,
+          "cache_write_1h": 0,
+          "cache_read": 6750920,
+          "runs": 14,
+          "factory_credits": 1730919,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1730919
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 11.105203600000001,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "major",
+        "file": "tests/it/preset_test.rs",
+        "line": 446,
+        "summary": "The corpus rewrite still compares rule-based plan pins on other planners when valid EXPLAIN SQL starts with a comment.",
+        "failure_scenario": "Put a `-- check the join plan` line between `query T` and the first EXPLAIN in `tests/slt/join.slt`. The SQL still runs, but both rewrite checks miss it, so `postgres-like` fails when its valid hash join is compared with the pinned index nested-loop join."
+      },
+      {
+        "severity": "minor",
+        "file": "tests/it/preset_test.rs",
+        "line": 419,
+        "summary": "The rewrite changes non-EXPLAIN records by treating whitespace-only SQL lines as record separators.",
+        "failure_scenario": "Split `SELECT i_name FROM item WHERE i_price = 3` in `tests/slt/create_index.slt` across three lines, with a spaces-only line before `WHERE`. The shared runner accepts the original as one query, but the rewrite turns the spaces-only line into an empty separator, so the runner rejects `WHERE` as a new directive."
+      }
+    ],
+    "droid_file": "results/droid/20261212T231201Z-task87-review.json",
+    "factory_credits": 160225
+  }
+}

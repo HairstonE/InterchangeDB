@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-12T23:12:01Z",
+  "finished_at": "2026-12-12T23:14:40Z",
+  "model": "gpt-6.2-sol",
+  "task": 87,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 156736,
+    "num_turns": 101,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"major\",\n      \"file\": \"tests/it/preset_test.rs\",\n      \"line\": 446,\n      \"summary\": \"The corpus rewrite still compares rule-based plan pins on other planners when valid EXPLAIN SQL starts with a comment.\",\n      \"failure_scenario\": \"Put a `-- check the join plan` line between `query T` and the first EXPLAIN in `tests/slt/join.slt`. The SQL still runs, but both rewrite checks miss it, so `postgres-like` fails when its valid hash join is compared with the pinned index nested-loop join.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"file\": \"tests/it/preset_test.rs\",\n      \"line\": 419,\n      \"summary\": \"The rewrite changes non-EXPLAIN records by treating whitespace-only SQL lines as record separators.\",\n      \"failure_scenario\": \"Split `SELECT i_name FROM item WHERE i_price = 3` in `tests/slt/create_index.slt` across three lines, with a spaces-only line before `WHERE`. The shared runner accepts the original as one query, but the rewrite turns the spaces-only line into an empty separator, so the runner rejects `WHERE` as a new directive.\"\n    }\n  ]\n}",
+    "session_id": "09631e96-7d6f-44be-b5bd-082e4cf9985b",
+    "usage": {
+      "input_tokens": 300,
+      "output_tokens": 9455,
+      "cache_read_input_tokens": 804959,
+      "cache_creation_input_tokens": 89960,
+      "factory_credits": 160225,
+      "thinking_tokens": 5375,
+      "ttft_ms": 1370.8666666666666
+    }
+  }
+}

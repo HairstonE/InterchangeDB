@@ -20,12 +20,30 @@ use interchangedb::wal::SyncMode;
 use interchangedb::Database;
 use sqllogictest::{DBOutput, DefaultColumnType};
 
-struct SltDb {
-    session: Session<BTreeEngine>,
-    _dir: tempfile::TempDir,
+/// What the harness needs from a session, so one runner serves both the
+/// plain `Session<BTreeEngine>` and a preset's `AnySession`.
+pub(crate) trait Exec {
+    fn exec(&mut self, sql: &str) -> interchangedb::Result<QueryResult>;
 }
 
-fn slt_db() -> SltDb {
+impl Exec for Session<BTreeEngine> {
+    fn exec(&mut self, sql: &str) -> interchangedb::Result<QueryResult> {
+        self.execute(sql)
+    }
+}
+
+impl Exec for interchangedb::preset::AnySession {
+    fn exec(&mut self, sql: &str) -> interchangedb::Result<QueryResult> {
+        self.execute(sql)
+    }
+}
+
+pub(crate) struct SltDb<S: Exec> {
+    session: S,
+    _dir: Option<tempfile::TempDir>,
+}
+
+fn slt_db() -> SltDb<Session<BTreeEngine>> {
     let dir = tempfile::tempdir().unwrap();
     let dm = MemoryDiskManager::new();
     let bpm = BufferPoolManager::new(512, dm);
@@ -42,7 +60,7 @@ fn slt_db() -> SltDb {
     );
     SltDb {
         session: Session::new(database, catalog),
-        _dir: dir,
+        _dir: Some(dir),
     }
 }
 
@@ -95,12 +113,12 @@ fn column_code(ty: &ColumnType) -> DefaultColumnType {
     }
 }
 
-impl sqllogictest::DB for SltDb {
+impl<S: Exec + Send + 'static> sqllogictest::DB for SltDb<S> {
     type Error = interchangedb::Error;
     type ColumnType = DefaultColumnType;
 
     fn run(&mut self, sql: &str) -> Result<DBOutput<DefaultColumnType>, Self::Error> {
-        match self.session.execute(sql)? {
+        match self.session.exec(sql)? {
             QueryResult::Rows { schema, rows } => Ok(DBOutput::Rows {
                 types: schema.columns.iter().map(|c| column_code(&c.ty)).collect(),
                 rows: rows
@@ -118,10 +136,36 @@ impl sqllogictest::DB for SltDb {
     }
 }
 
+/// Wrap a session as a harness database.
+pub(crate) fn slt_over<S: Exec>(session: S) -> SltDb<S> {
+    SltDb {
+        session,
+        _dir: None,
+    }
+}
+
+/// The one runner: executes the `.slt` file at `path` against databases built
+/// by `make`. Shared by the corpus tests below and the per-preset run in
+/// `preset_test.rs`.
+pub(crate) fn run_slt_file<D>(
+    path: &std::path::Path,
+    make: impl Fn() -> D + 'static,
+) -> Result<(), sqllogictest::TestError>
+where
+    D: sqllogictest::DB<Error = interchangedb::Error, ColumnType = DefaultColumnType>
+        + Send
+        + 'static,
+{
+    let mut runner = sqllogictest::Runner::new(move || {
+        let db = make();
+        async move { Ok::<_, interchangedb::Error>(db) }
+    });
+    futures::executor::block_on(runner.run_file_async(path))
+}
+
 fn run_slt(name: &str) {
     let path = format!("{}/tests/slt/{}", env!("CARGO_MANIFEST_DIR"), name);
-    let mut runner = sqllogictest::Runner::new(|| async { Ok(slt_db()) });
-    futures::executor::block_on(runner.run_file_async(path)).unwrap();
+    run_slt_file(std::path::Path::new(&path), slt_db).unwrap();
 }
 
 #[test]

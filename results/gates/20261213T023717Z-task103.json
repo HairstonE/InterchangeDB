@@ -1,0 +1,155 @@
+{
+  "task": 103,
+  "message": "M-3: planted-bug runner and Elle script cannot report a false green",
+  "parent": "5eb7a7204e2738e32594c7d8b33678561c015340",
+  "tier": "code",
+  "changed_paths": [
+    "scripts/elle_check.sh",
+    "scripts/factory/test_teeth_elle.py",
+    "teeth/run.sh"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 23.8,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 0.9,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 0.5,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 245.3,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 454.9,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 106.8,
+      "command": "droid exec (blind review)"
+    }
+  ],
+  "seconds_total": 832.2,
+  "started_at": "2026-12-13T02:37:17Z",
+  "finished_at": "2026-12-13T02:51:14Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 349,
+    "deletions": 16
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-13T00:52:14+00:00",
+      "to": "2026-12-13T02:51:14+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 370,
+          "output": 79221,
+          "cache_write_5m": 0,
+          "cache_write_1h": 247710,
+          "cache_read": 29418654,
+          "responses": 132,
+          "usd": 13.018890800000001
+        },
+        "claude-sonnet-5-5": {
+          "input": 590,
+          "output": 156241,
+          "cache_write_5m": 1018615,
+          "cache_write_1h": 0,
+          "cache_read": 50692321,
+          "responses": 257,
+          "usd": 9.179359600000002
+        }
+      },
+      "usd": 22.198250400000003
+    },
+    "droid": {
+      "runs": 20,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 3720,
+          "output": 134461,
+          "cache_write_5m": 1271323,
+          "cache_write_1h": 0,
+          "cache_read": 7679378,
+          "runs": 20,
+          "factory_credits": 2119400,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 2119400
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 22.198250400000003,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "major",
+        "file": "teeth/run.sh",
+        "line": 56,
+        "summary": "Bash's noclobber option makes the new log redirection fail before the guard starts.",
+        "failure_scenario": "Run `teeth/run.sh Q-36` with `BASH_ENV` pointing to a file containing `set -C`. The compile step succeeds and `mktemp` creates the log, but the runner's `>` redirection refuses to open that existing file. The watchdog and guard never start, so a guard that would catch the planted bug instead reports exit 2."
+      }
+    ],
+    "droid_file": "results/droid/20261213T024928Z-task103-review.json",
+    "factory_credits": 88979
+  }
+}

@@ -16,6 +16,20 @@ readonly ELLE_DIR="target/elle"
 readonly ELLE_JAR="${ELLE_DIR}/target/elle-cli-${ELLE_VERSION}-standalone.jar"
 readonly HISTORIES_DIR="${ELLE_DIR}/histories"
 
+# Every history the matrix must find (one explicit list) and the number of asserted
+# verdicts it must produce. A run that asserts fewer or more is a failure, so a check
+# that silently skipped its work cannot report success.
+readonly EXPECTED_HISTORIES=(
+  si-storm.json
+  si-storm-btree-no-eviction-0.json
+  si-storm-lsm-0.json
+  rc-storm.json
+  si-write-skew.json
+  rc-lost-update.json
+)
+readonly EXPECTED_VERDICTS=11
+ASSERTED_VERDICTS=0
+
 # Colors for output (no-op on non-TTY).
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
@@ -118,14 +132,18 @@ fetch_elle_cli() {
 generate_histories() {
   echo "Generating histories..."
   mkdir -p "$HISTORIES_DIR"
+  # Stale histories from an earlier run must not satisfy this run's matrix.
+  local name
+  for name in "${EXPECTED_HISTORIES[@]}"; do
+    rm -f "${HISTORIES_DIR}/${name}"
+  done
 
   # Run all tests matching elle_ (both #[ignore] generators and any non-ignored tests).
   # The #[ignore] flag means they run only with --include-ignored.
-  # A failing test is a warning, not fatal: the matrix below guards each
-  # history file's existence individually, so a partial generation still
-  # yields a partial (honestly labeled) matrix instead of no information.
   if ! cargo test --test it elle_ -- --include-ignored --nocapture; then
-    echo >&2 "WARNING: some generation tests failed; checking whatever histories exist."
+    # Remembered, not fatal here: the matrix then names every missing history before the exit.
+    echo >&2 "Generation failed: a generator exited non-zero."
+    VERDICT_FAIL=1
   fi
 
   echo "Histories written to $HISTORIES_DIR/"
@@ -180,6 +198,7 @@ assert_verdict() {
   local expected="$3"
   local verdict="$4"
 
+  ASSERTED_VERDICTS=$((ASSERTED_VERDICTS + 1))
   local status
   if [[ "$verdict" == "$expected" ]]; then
     status="${GREEN}PASS${NC}"
@@ -199,6 +218,15 @@ check_verdict_matrix() {
   echo ""
   echo "=== Verdict Matrix ==="
   echo ""
+
+  # A missing history is a failure, named here; its rows below are then skipped.
+  local name
+  for name in "${EXPECTED_HISTORIES[@]}"; do
+    if [[ ! -f "${HISTORIES_DIR}/${name}" ]]; then
+      echo >&2 "  FAIL: expected history missing: ${HISTORIES_DIR}/${name}"
+      VERDICT_FAIL=1
+    fi
+  done
 
   # Print header.
   printf "%-35s %-25s %-10s %s\n" "History" "Model" "Verdict" "Expected"
@@ -232,7 +260,8 @@ check_verdict_matrix() {
       printf "  %-35s %-25s %s (print-only: random storms may/may not show write skew)\n" \
         "$(basename "$file")" "serializable" "$v"
     else
-      echo "  WARNING: $file not found (may not have been generated yet)"
+      echo >&2 "  FAIL: $file not found"
+      VERDICT_FAIL=1
     fi
   done
 
@@ -255,7 +284,8 @@ check_verdict_matrix() {
     printf "  %-35s %-25s %s (print-only)\n" \
       "$(basename "$file")" "serializable" "$v"
   else
-    echo "  WARNING: $file not found"
+    echo >&2 "  FAIL: $file not found"
+    VERDICT_FAIL=1
   fi
 
   #
@@ -277,7 +307,8 @@ check_verdict_matrix() {
     v=$(run_elle_check "$file" "serializable")
     assert_verdict "$file" "serializable" "false" "$v"
   else
-    echo "  WARNING: $file not found"
+    echo >&2 "  FAIL: $file not found"
+    VERDICT_FAIL=1
   fi
 
   #
@@ -297,7 +328,8 @@ check_verdict_matrix() {
     printf "  %-35s %-25s %s (print-only)\n" \
       "$(basename "$file")" "serializable" "$v"
   else
-    echo "  WARNING: $file not found"
+    echo >&2 "  FAIL: $file not found"
+    VERDICT_FAIL=1
   fi
 
   echo ""
@@ -311,6 +343,11 @@ main() {
   fetch_elle_cli
   generate_histories
   check_verdict_matrix
+
+  if (( ASSERTED_VERDICTS != EXPECTED_VERDICTS )); then
+    echo >&2 "Asserted ${ASSERTED_VERDICTS} verdicts, expected ${EXPECTED_VERDICTS}."
+    VERDICT_FAIL=1
+  fi
 
   if (( VERDICT_FAIL != 0 )); then
     echo "${RED}Some asserted verdicts FAILED.${NC}"

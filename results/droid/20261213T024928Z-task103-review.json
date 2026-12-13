@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-13T02:49:28Z",
+  "finished_at": "2026-12-13T02:51:14Z",
+  "model": "gpt-6.2-sol",
+  "task": 103,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 104300,
+    "num_turns": 37,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"major\",\n      \"file\": \"teeth/run.sh\",\n      \"line\": 56,\n      \"summary\": \"Bash's noclobber option makes the new log redirection fail before the guard starts.\",\n      \"failure_scenario\": \"Run `teeth/run.sh Q-36` with `BASH_ENV` pointing to a file containing `set -C`. The compile step succeeds and `mktemp` creates the log, but the runner's `>` redirection refuses to open that existing file. The watchdog and guard never start, so a guard that would catch the planted bug instead reports exit 2.\"\n    }\n  ]\n}",
+    "session_id": "c2ce0c88-c825-4f9a-970e-12d5fdfe647a",
+    "usage": {
+      "input_tokens": 180,
+      "output_tokens": 8138,
+      "cache_read_input_tokens": 258742,
+      "cache_creation_input_tokens": 45929,
+      "factory_credits": 88979,
+      "thinking_tokens": 6653,
+      "ttft_ms": 1246.7777777777778
+    }
+  }
+}

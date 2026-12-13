@@ -1,0 +1,30 @@
+diff --git i/crates/idb-storage/src/engines/lsm/mod.rs w/crates/idb-storage/src/engines/lsm/mod.rs
+index de453dc..dcd3fb3 100644
+--- i/crates/idb-storage/src/engines/lsm/mod.rs
++++ w/crates/idb-storage/src/engines/lsm/mod.rs
+@@ -383,11 +383,15 @@ impl LsmTree {
+         // The frozen entries go back to the active memtable, so the next flush
+         // writes them, and the retired list never holds a stale copy.
+         let written = match write_sstable_with(&sst_path, sst_id, entries, &self.dir_sync) {
+-            Ok(Some(meta)) => compaction::open_output_readers(
++            Ok(Some(meta)) => {
++                // PLANTED Q-69k: the ADD line before the reader open.
++                self.manifest.lock().log_add(0, &meta);
++                compaction::open_output_readers(
+                 std::slice::from_ref(&meta),
+                 &self.output_reader_failpoint,
+             )
+-            .map(|mut opened| Some((meta, opened.remove(0).1))),
++            .map(|mut opened| Some((meta, opened.remove(0).1)))
++            }
+             Ok(None) => Ok(None),
+             Err(e) => Err(e),
+         };
+@@ -402,7 +406,6 @@ impl LsmTree {
+         // After the ADD line nothing returns an error until phase 3 ends.
+         let (meta, reader) = match written {
+             Some((meta, reader)) => {
+-                self.manifest.lock().log_add(0, &meta);
+                 (Some(meta), Some(reader))
+             }
+             None => (None, None),

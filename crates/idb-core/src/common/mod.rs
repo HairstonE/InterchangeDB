@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod error;
+pub mod fatal;
 mod frame_id;
 pub mod fs;
 mod page_id;

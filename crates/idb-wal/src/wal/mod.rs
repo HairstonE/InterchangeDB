@@ -23,9 +23,6 @@ pub enum WalFailpoint {
     DirSync,
 }
 
-/// Longest the fatal exit waits for its stderr line before aborting anyway.
-const FATAL_PRINT_LIMIT: Duration = Duration::from_secs(1);
-
 pub mod lsn;
 pub mod reader;
 pub mod record;
@@ -38,10 +35,8 @@ pub use reader::WalReader;
 pub use record::{LogPayload, LogRecord, LogRecordType};
 pub use writer::{arm_open_dir_sync_failure, WalWriter};
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
@@ -165,20 +160,10 @@ impl Wal {
     /// state is unknown and a retry could report success for data that is
     /// not on disk. Callers invoke this while still holding the only lock
     /// that permits an fsync (the sync-leader lock), so no thread can fsync
-    /// after the failure. The print can block (stderr is a full pipe), so a
-    /// watchdog thread aborts after `FATAL_PRINT_LIMIT` regardless; if it
-    /// cannot be spawned we abort at once without printing. `writeln!` into
-    /// a discarded result, because `eprintln!` panics on an unwritable
-    /// stderr and the abort would be skipped.
+    /// after the failure. The abort itself, with its guard against a blocked
+    /// stderr, is `common::fatal::fatal_exit`.
     pub fn fatal_exit(context: &str, error: &dyn std::fmt::Display) -> ! {
-        let watchdog = std::thread::Builder::new().spawn(|| {
-            std::thread::sleep(FATAL_PRINT_LIMIT);
-            std::process::abort()
-        });
-        if watchdog.is_ok() {
-            let _ = writeln!(std::io::stderr(), "fatal: WAL {context} failed: {error}");
-        }
-        std::process::abort()
+        crate::common::fatal::fatal_exit(&format_args!("WAL {context} failed: {error}"))
     }
 
     /// Append a record and return its assigned LSN.

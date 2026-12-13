@@ -1,0 +1,18 @@
+diff --git i/crates/idb-storage/src/engines/lsm/manifest.rs w/crates/idb-storage/src/engines/lsm/manifest.rs
+index 8783577..1028250 100644
+--- i/crates/idb-storage/src/engines/lsm/manifest.rs
++++ w/crates/idb-storage/src/engines/lsm/manifest.rs
+@@ -305,12 +305,7 @@ impl Manifest {
+         } else {
+             crate::common::fs::sync_directory(directory)
+         };
+-        directory_synced.unwrap_or_else(|e| {
+-            fatal_exit(&format_args!(
+-                "LSM manifest directory fsync of {} failed: {e}",
+-                directory.display()
+-            ))
+-        });
++        directory_synced?;
+ 
+         // Sweep orphan `.sst.tmp` files left by a crash mid-flush. They have
+         // no manifest entries, so they're unreferenced bytes. Best-effort:

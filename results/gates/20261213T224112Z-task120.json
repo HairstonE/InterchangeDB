@@ -1,0 +1,185 @@
+{
+  "task": 120,
+  "message": "Q-69: an LSM flush or compaction is one manifest line, and open refuses a missing listed file",
+  "parent": "f818b8c950ff9f133d7d064b405aaa1ab0901b76",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-core/src/common/fatal.rs",
+    "crates/idb-core/src/common/fs.rs",
+    "crates/idb-core/src/common/mod.rs",
+    "crates/idb-storage/src/engines/lsm/compaction.rs",
+    "crates/idb-storage/src/engines/lsm/manifest.rs",
+    "crates/idb-storage/src/engines/lsm/mod.rs",
+    "crates/idb-storage/src/engines/lsm/sstable.rs",
+    "crates/idb-wal/src/wal/mod.rs",
+    "fuzz/fuzz_targets/manifest_open.rs",
+    "teeth/guards.tsv",
+    "teeth/patches/Q-69.patch",
+    "teeth/patches/Q-69b.patch",
+    "teeth/patches/Q-69c.patch",
+    "teeth/patches/Q-69d.patch",
+    "teeth/patches/Q-69e.patch",
+    "teeth/patches/Q-69f.patch",
+    "teeth/patches/Q-69g.patch",
+    "teeth/patches/Q-69h.patch",
+    "teeth/patches/Q-69i.patch",
+    "teeth/patches/Q-69j.patch",
+    "teeth/patches/Q-69k.patch",
+    "tests/it/decode_fuzz_test.rs",
+    "tests/it/lsm_atomic_flush_test.rs",
+    "tests/proptest-regressions/decode_fuzz_test.txt"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.6,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 35.5,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 152.1,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 404.9,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 552.2,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 2674.5,
+      "command": "teeth/run.sh Q-40; teeth/run.sh Q-37; teeth/run.sh Q-30; teeth/run.sh Q-35; teeth/run.sh Q-36; teeth/run.sh Q-46; teeth/run.sh Q-47; teeth/run.sh Q-48; teeth/run.sh Q-51; teeth/run.sh Q-49; teeth/run.sh Q-50; teeth/run.sh Q-54; teeth/run.sh Q-55; teeth/run.sh Q-53; teeth/run.sh Q-69; teeth/run.sh Q-69b; teeth/run.sh Q-69c; teeth/run.sh Q-69d; teeth/run.sh Q-69e; teeth/run.sh Q-69f; teeth/run.sh Q-69g; teeth/run.sh Q-69h; teeth/run.sh Q-69i; teeth/run.sh Q-69j; teeth/run.sh Q-69k"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 3820.9,
+  "started_at": "2026-12-13T22:41:12Z",
+  "finished_at": "2026-12-13T23:45:27Z",
+  "diff_stat": {
+    "files": 24,
+    "insertions": 2631,
+    "deletions": 212
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-13T20:31:42+00:00",
+      "to": "2026-12-13T23:45:27+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 232,
+          "output": 58055,
+          "cache_write_5m": 0,
+          "cache_write_1h": 223562,
+          "cache_read": 20839169,
+          "responses": 87,
+          "usd": 10.068881800000002
+        },
+        "claude-sonnet-5-5": {
+          "input": 624,
+          "output": 125008,
+          "cache_write_5m": 629583,
+          "cache_write_1h": 0,
+          "cache_read": 28372725,
+          "responses": 285,
+          "usd": 5.662558
+        },
+        "claude-haiku-5-5": {
+          "input": 62,
+          "output": 18396,
+          "cache_write_5m": 190631,
+          "cache_write_1h": 0,
+          "cache_read": 2095241,
+          "responses": 31,
+          "usd": 0.053985485
+        }
+      },
+      "usd": 15.785425285
+    },
+    "droid": {
+      "runs": 8,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 1500,
+          "output": 66615,
+          "cache_write_5m": 761211,
+          "cache_write_1h": 0,
+          "cache_read": 4971778,
+          "runs": 8,
+          "factory_credits": 1227774,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1227774
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 15.785425285,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "tests/it/lsm_atomic_flush_test.rs",
+        "line": 908,
+        "summary": "The new tests use `1 << 40` as a `usize` memtable limit, which does not compile on 32-bit targets.",
+        "failure_scenario": "Building the integration tests for `i686-unknown-linux-gnu` shifts a 32-bit `usize` by 40 at lines 908, 919, and 947, so compilation fails before any tests run."
+      }
+    ],
+    "droid_file": "results/droid/20261213T224149Z-task120-review.json",
+    "factory_credits": 208079
+  }
+}

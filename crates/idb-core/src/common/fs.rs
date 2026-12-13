@@ -25,3 +25,22 @@ pub fn sync_directory(dir: &Path) -> Result<()> {
 pub fn sync_directory(_dir: &Path) -> Result<()> {
     Ok(())
 }
+
+/// The directory that holds `path`; a bare file name lives in `.`, because
+/// `Path::parent` gives it an empty parent that cannot be opened (Q-69).
+pub fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_file_name_has_dot_as_parent_directory() {
+        assert_eq!(parent_directory(Path::new("MANIFEST")), Path::new("."));
+        assert_eq!(parent_directory(Path::new("d/MANIFEST")), Path::new("d"));
+    }
+}

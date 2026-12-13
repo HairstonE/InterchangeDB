@@ -1,0 +1,25 @@
+diff --git i/crates/idb-storage/src/engines/lsm/mod.rs w/crates/idb-storage/src/engines/lsm/mod.rs
+index caa5f82..82a0a8a 100644
+--- i/crates/idb-storage/src/engines/lsm/mod.rs
++++ w/crates/idb-storage/src/engines/lsm/mod.rs
+@@ -395,9 +395,6 @@ impl LsmTree {
+                 self.readers.lock().insert(meta.id, reader.unwrap());
+                 inner.level_state.levels[0].push(meta);
+             }
+-            inner
+-                .immutable_memtables
+-                .retain(|m| !Arc::ptr_eq(m, &frozen));
+             if published {
+                 compaction::maybe_compact(
+                     &mut inner.level_state,
+@@ -408,6 +405,10 @@ impl LsmTree {
+                     self.memtable_size_limit,
+                 )?;
+             }
++            // PLANTED Q-69i: retire only after the compaction.
++            inner
++                .immutable_memtables
++                .retain(|m| !Arc::ptr_eq(m, &frozen));
+         }
+ 
+         Ok(())

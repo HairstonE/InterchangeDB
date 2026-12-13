@@ -27,8 +27,8 @@ use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::*;
 
-use interchangedb::engines::lsm::manifest::Manifest;
 use interchangedb::engines::lsm::sstable::SSTableReader;
+use interchangedb::engines::lsm::LsmTree;
 use interchangedb::types::{keyenc, tuple, ColumnType, Decimal, Value};
 use interchangedb::wal::{LogPayload, LogRecord, Lsn};
 
@@ -289,17 +289,60 @@ proptest! {
         let _ = SSTableReader::open(&path, 1);
     }
 
-    /// Opening a manifest of arbitrary text lines must not panic — this drives
-    /// the private `replay_line` parser through the public open path.
+    /// Opening a manifest of arbitrary Unicode lines must not panic: this
+    /// drives the private `replay_line` parser through the public open path.
+    /// Every generated line ends with a newline (a last line without one is
+    /// cut as a torn tail and never parsed). Lines start with a real record
+    /// word half the time so the field decoders are reached with non-ASCII
+    /// text, including inside a SWAP.
     #[test]
     fn manifest_open_arbitrary_lines_never_panics(
-        lines in vec(proptest::string::string_regex("[ -~]{0,48}").unwrap(), 0..16),
+        lines in vec(
+            proptest::string::string_regex("(ADD 0 1 \\S{1,6} \\S{1,6} 100 1|SWAP ADD 0 1 \\S{1,6} 61 100 1;END|(ADD 0 1 |DEL |SWAP )?\\PC{0,40}(;END)?)").unwrap(),
+            0..16,
+        ),
     ) {
         let dir = tempfile::tempdir().unwrap();
         let manifest_path = dir.path().join("MANIFEST");
         let sst_dir = dir.path().join("sst");
         std::fs::create_dir_all(&sst_dir).unwrap();
-        std::fs::write(&manifest_path, lines.join("\n")).unwrap();
-        let _ = Manifest::open(&manifest_path, &sst_dir);
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&manifest_path, text).unwrap();
+        let _ = LsmTree::open(dir.path());
+    }
+
+    /// Raw bytes as a manifest, fed as-is and with a trailing newline so the
+    /// final line is parsed rather than cut as a torn tail.
+    #[test]
+    fn manifest_open_arbitrary_bytes_never_panics(bytes in vec(any::<u8>(), 0..256)) {
+        for terminated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let manifest_path = dir.path().join("MANIFEST");
+            let sst_dir = dir.path().join("sst");
+            std::fs::create_dir_all(&sst_dir).unwrap();
+            let mut input = bytes.clone();
+            if terminated {
+                input.push(b'\n');
+            }
+            std::fs::write(&manifest_path, input).unwrap();
+            let _ = LsmTree::open(dir.path());
+        }
+    }
+
+    /// Valid complete lines followed by an arbitrary non-empty tail with no
+    /// newline: open must succeed, and the tail's length is reported cut.
+    #[test]
+    fn manifest_open_unterminated_tail_is_cut(
+        tail in vec(11u8..=255u8, 1..48),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = dir.path().join("MANIFEST");
+        let sst_dir = dir.path().join("sst");
+        std::fs::create_dir_all(&sst_dir).unwrap();
+        let mut bytes = b"ADD 0 1 61 62 100 1\nDEL 1\n".to_vec();
+        bytes.extend_from_slice(&tail);
+        std::fs::write(&manifest_path, bytes).unwrap();
+        let tree = LsmTree::open(dir.path()).unwrap();
+        prop_assert_eq!(tree.torn_tail_bytes_cut(), tail.len() as u64);
     }
 }

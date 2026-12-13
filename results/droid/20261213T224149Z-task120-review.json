@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-13T22:41:49Z",
+  "finished_at": "2026-12-13T22:44:21Z",
+  "model": "gpt-6.2-sol",
+  "task": 120,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 149663,
+    "num_turns": 67,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"minor\",\n      \"file\": \"tests/it/lsm_atomic_flush_test.rs\",\n      \"line\": 908,\n      \"summary\": \"The new tests use `1 << 40` as a `usize` memtable limit, which does not compile on 32-bit targets.\",\n      \"failure_scenario\": \"Building the integration tests for `i686-unknown-linux-gnu` shifts a 32-bit `usize` by 40 at lines 908, 919, and 947, so compilation fails before any tests run.\"\n    }\n  ]\n}",
+    "session_id": "9b489227-ff64-4614-a091-48ad1e5d57b7",
+    "usage": {
+      "input_tokens": 240,
+      "output_tokens": 10824,
+      "cache_read_input_tokens": 1036268,
+      "cache_creation_input_tokens": 123136,
+      "factory_credits": 208079,
+      "thinking_tokens": 8428,
+      "ttft_ms": 1445.1666666666667
+    }
+  }
+}

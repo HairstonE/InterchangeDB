@@ -1,0 +1,14 @@
+diff --git i/crates/idb-storage/src/engines/lsm/manifest.rs w/crates/idb-storage/src/engines/lsm/manifest.rs
+index 4d71f30..058e7b1 100644
+--- i/crates/idb-storage/src/engines/lsm/manifest.rs
++++ w/crates/idb-storage/src/engines/lsm/manifest.rs
+@@ -257,6 +257,9 @@ impl Manifest {
+         // here, not by the caller, so every opener refuses before `apply`. A
+         // damaged table is found by the caller's real reader open (the full
+         // scan of data blocks is an accepted limit).
++        for level in &mut state.levels {
++            level.retain(|meta| std::fs::symlink_metadata(&meta.path).is_ok());
++        }
+         for meta in state.levels.iter().flatten() {
+             match std::fs::symlink_metadata(&meta.path) {
+                 Ok(metadata) if metadata.is_file() => {}

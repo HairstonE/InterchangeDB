@@ -1,0 +1,17 @@
+diff --git i/crates/idb-storage/src/engines/lsm/manifest.rs w/crates/idb-storage/src/engines/lsm/manifest.rs
+index 54d9002..b14f10c 100644
+--- i/crates/idb-storage/src/engines/lsm/manifest.rs
++++ w/crates/idb-storage/src/engines/lsm/manifest.rs
+@@ -30,12 +30,6 @@ fn hex_encode(data: &[u8]) -> String {
+ /// Decode a hex string to bytes. Only lowercase digits, as `hex_encode`
+ /// writes them: `from_str_radix` alone would also take a leading `+`.
+ fn hex_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
+-    if !s
+-        .bytes()
+-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+-    {
+-        return Err("not lowercase hex digits".into());
+-    }
+     if s.len() % 2 != 0 {
+         return Err("odd-length hex string".into());
+     }

@@ -26,9 +26,11 @@
 //! └─────────────────────────────────────────┘
 //! ```
 
+use parking_lot::Mutex;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Entry;
 use crate::common::error::{Error, Result};
@@ -161,6 +163,73 @@ pub(crate) struct IndexEntry {
 // write_sstable — flush sorted entries to a new SSTable file
 // ---------------------------------------------------------------------------
 
+/// Most recent directory fsyncs a `DirSync` remembers for tests.
+const DIR_SYNCS_REMEMBERED: usize = 64;
+
+/// The directory fsync that makes an SSTable's rename durable, owned by one
+/// tree so a test can fail it and observe it without touching other trees.
+/// A failure is fatal (see `common::fatal`): a flush that returned the
+/// error would leave its frozen memtable stranded, and a retry with no new
+/// write would succeed past data that never reached disk (Q-69).
+#[derive(Default)]
+pub struct DirSync {
+    /// One-shot failpoint, armed by tests.
+    fail_next: AtomicBool,
+    /// The manifest whose length each sync records; `None` records nothing.
+    manifest_path: Option<PathBuf>,
+    /// At each recent sync: the manifest length (a sync that runs before the
+    /// manifest write sees the length before that write) and whether the
+    /// final SSTable path existed (a sync that runs after the rename does).
+    observations: Mutex<Vec<(u64, bool)>>,
+}
+
+impl DirSync {
+    pub fn with_manifest(manifest_path: PathBuf) -> Self {
+        Self {
+            manifest_path: Some(manifest_path),
+            ..Self::default()
+        }
+    }
+
+    /// Make the next directory fsync fail (test support).
+    #[doc(hidden)]
+    pub fn arm_failure(&self) {
+        self.fail_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Observations at each recent directory fsync (test support).
+    #[doc(hidden)]
+    pub fn observations(&self) -> Vec<(u64, bool)> {
+        self.observations.lock().clone()
+    }
+
+    /// Fsync the directory that holds the SSTable at `path`.
+    fn sync(&self, path: &Path) {
+        let dir = crate::common::fs::parent_directory(path);
+        let real = crate::common::fs::sync_directory(dir);
+        let result = if self.fail_next.swap(false, Ordering::SeqCst) {
+            Err(std::io::Error::other("injected directory fsync failure").into())
+        } else {
+            real
+        };
+        // Check the result first; nothing touches the file system in between.
+        result.unwrap_or_else(|e| {
+            crate::common::fatal::fatal_exit(&format_args!(
+                "LSM directory fsync of {} failed: {e}",
+                dir.display()
+            ))
+        });
+        if let Some(manifest_path) = &self.manifest_path {
+            let length = std::fs::metadata(manifest_path).map_or(0, |m| m.len());
+            let mut seen = self.observations.lock();
+            if seen.len() == DIR_SYNCS_REMEMBERED {
+                seen.remove(0);
+            }
+            seen.push((length, path.exists()));
+        }
+    }
+}
+
 /// Write sorted entries to a new SSTable file.
 ///
 /// `entries` must yield `(key, Option<value>)` in sorted key order.
@@ -173,11 +242,21 @@ pub fn write_sstable(
     id: u64,
     entries: impl Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>,
 ) -> Result<Option<SSTableMeta>> {
+    write_sstable_with(path, id, entries, &DirSync::default())
+}
+
+/// `write_sstable` with the tree's own directory-sync step.
+pub fn write_sstable_with(
+    path: &Path,
+    id: u64,
+    entries: impl Iterator<Item = (Vec<u8>, Option<Vec<u8>>)>,
+    dir_sync: &DirSync,
+) -> Result<Option<SSTableMeta>> {
     // Write to a sibling .sst.tmp path, fsync, then atomically rename to
     // `path`. Guarantees on crash: either `path` exists as a complete,
     // fsync'd SSTable or it doesn't exist at all. Recovery never sees a
     // half-written final file. Orphan `.sst.tmp` files left by a crash are
-    // swept by `Manifest::open` on the next startup.
+    // swept by the manifest open on the next startup.
     let tmp_path = path.with_extension("sst.tmp");
     let file = File::create(&tmp_path)?;
     let mut writer = BufWriter::new(file);
@@ -317,12 +396,10 @@ pub fn write_sstable(
     drop(file);
     std::fs::rename(&tmp_path, path)?;
 
-    // Best-effort: fsync the parent directory so the rename itself is
-    // durable on POSIX. Failure here doesn't roll back — the file is
-    // already at its final path with valid, fsync'd contents.
-    if let Some(parent) = path.parent() {
-        let _ = crate::common::fs::sync_directory(parent);
-    }
+    // Q-69: the directory fsync is fatal on failure and runs before the
+    // caller writes the manifest, so the manifest never names a file whose
+    // directory entry may not be durable.
+    dir_sync.sync(path);
 
     Ok(Some(SSTableMeta {
         id,

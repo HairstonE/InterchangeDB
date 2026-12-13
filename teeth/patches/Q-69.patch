@@ -1,0 +1,12 @@
+diff --git a/crates/idb-storage/src/engines/lsm/sstable.rs b/crates/idb-storage/src/engines/lsm/sstable.rs
+--- a/crates/idb-storage/src/engines/lsm/sstable.rs
++++ b/crates/idb-storage/src/engines/lsm/sstable.rs
+@@ -398,7 +398,7 @@ pub fn write_sstable_with(
+     // Q-69: the directory fsync is fatal on failure and runs before the
+     // caller writes the manifest, so the manifest never names a file whose
+     // directory entry may not be durable.
+-    dir_sync.sync(path);
++    let _ = (dir_sync, path);
+ 
+     Ok(Some(SSTableMeta {
+         id,

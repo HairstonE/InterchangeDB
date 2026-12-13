@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 48df34925b13e6a1923e94076338b094cadde532850611d12954ac9386985435 # shrinks to bytes = []
 cc 62b137b82f1c07743c90ffc39cdd8cbe1a6eba9c4633d7aeb2bd771c27b387c2 # shrinks to types = [Varchar(0), Int32, Int32, Int32, Int32], bytes = [32, 0, 0], col_idx = 2
+cc 1a29f9bdce8ca1aa7ce228947d8704bba0f1a73c71e07ebbdd76556a3779c0f8 # shrinks to lines = ["ADD 0 1 a、!A\u{200b}a 、 100 1"]

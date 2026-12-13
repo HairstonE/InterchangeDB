@@ -16,3 +16,14 @@ Q-55	cargo test --release --test it torn_tail -j 2	600
 Q-53	cargo test --release --test it q53_ -j 2	600
 Q-66	cargo test --release --test it q66_ -j 2	600
 Q-76	cargo test --test it q76_ -j 2	600
+Q-69	cargo test --release --test it q69_directory_sync_runs_after_rename -j 2	600
+Q-69b	cargo test --release --test it q69_reopen_refuses -j 2	600
+Q-69c	cargo test --release -p idb-storage --lib nested_swap_is_corruption -j 2	600
+Q-69d	cargo test --release --test it q69_failed_manifest_open_sync -j 2	600
+Q-69e	cargo test --release --test it q69_failed_manifest_open_sync -j 2	600
+Q-69f	cargo test --release --test it q69_failed_manifest_open_sync -j 2	600
+Q-69g	cargo test --release -p idb-storage --lib lines_outside_the_grammar -j 2	600
+Q-69h	cargo test --release --test it q69_compaction_keeps_its_inputs -j 2	600
+Q-69i	cargo test --release --test it q69_failed_compaction_after_a_flush -j 2	600
+Q-69j	cargo test --release --test it q69_failed_output_reader_open -j 2	600
+Q-69k	cargo test --release --test it q69_failed_flush_reader_open -j 2	600

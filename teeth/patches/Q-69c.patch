@@ -1,0 +1,15 @@
+diff --git a/crates/idb-storage/src/engines/lsm/manifest.rs b/crates/idb-storage/src/engines/lsm/manifest.rs
+--- a/crates/idb-storage/src/engines/lsm/manifest.rs
++++ b/crates/idb-storage/src/engines/lsm/manifest.rs
+@@ -414,11 +414,6 @@ fn replay_line(line: &str, state: &mut LevelState, sst_dir: &Path) -> Result<()>
+             }
+             for record in body.split_terminator(';') {
+                 // Only DEL and ADD parts: no nested SWAP, no other word.
+-                if !matches!(record.split(' ').next(), Some("DEL" | "ADD")) {
+-                    return Err(Error::StorageCorrupted(format!(
+-                        "manifest SWAP part is not DEL or ADD: {record}"
+-                    )));
+-                }
+                 replay_line(record, state, sst_dir)?;
+             }
+         }

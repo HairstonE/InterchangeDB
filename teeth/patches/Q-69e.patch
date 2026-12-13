@@ -1,0 +1,15 @@
+diff --git i/crates/idb-storage/src/engines/lsm/manifest.rs w/crates/idb-storage/src/engines/lsm/manifest.rs
+index ebb7bed..718ce09 100644
+--- i/crates/idb-storage/src/engines/lsm/manifest.rs
++++ w/crates/idb-storage/src/engines/lsm/manifest.rs
+@@ -331,7 +331,9 @@ impl ManifestPlan {
+         // before its sync is invisible to this one (the tail looks intact),
+         // so only an unconditional sync makes the file's length durable
+         // before anything appends. A failure is FATAL.
+-        let file_synced = if failpoint == Some(OpenSyncFailpoint::File) {
++        let file_synced = if torn_tail_bytes_cut == 0 && complete_end > 0 {
++            Ok(())
++        } else if failpoint == Some(OpenSyncFailpoint::File) {
+             Err(std::io::Error::other("injected file fsync failure"))
+         } else {
+             file.sync_all()

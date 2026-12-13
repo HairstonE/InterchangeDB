@@ -1,0 +1,38 @@
+diff --git i/crates/idb-storage/src/engines/lsm/manifest.rs w/crates/idb-storage/src/engines/lsm/manifest.rs
+index ecbc2f8..acf0205 100644
+--- i/crates/idb-storage/src/engines/lsm/manifest.rs
++++ w/crates/idb-storage/src/engines/lsm/manifest.rs
+@@ -397,16 +397,6 @@ impl ManifestPlan {
+         //
+         // The cut: bytes cut = length - complete_end (0 when the manifest was
+         // intact).
+-        if torn_tail_bytes_cut > 0 {
+-            // A failed cut leaves the tail in place; stop rather than append
+-            // after it. Nothing is printed: stderr may be a full pipe.
+-            file.set_len(complete_end).unwrap_or_else(|e| {
+-                fatal_exit(&format_args!(
+-                    "LSM manifest {} torn-tail cut failed: {e}",
+-                    path.display()
+-                ))
+-            });
+-        }
+         // ALWAYS sync the file once, after the optional cut: whether the tail
+         // was torn, intact or the file is new. A cut by an opener that died
+         // before its sync is invisible to this one (the tail looks intact),
+@@ -423,6 +413,16 @@ impl ManifestPlan {
+                 path.display()
+             ))
+         });
++        if torn_tail_bytes_cut > 0 {
++            // A failed cut leaves the tail in place; stop rather than append
++            // after it. Nothing is printed: stderr may be a full pipe.
++            file.set_len(complete_end).unwrap_or_else(|e| {
++                fatal_exit(&format_args!(
++                    "LSM manifest {} torn-tail cut failed: {e}",
++                    path.display()
++                ))
++            });
++        }
+         // Q-69: make the manifest's own directory entry durable. Without it a
+         // power cut can drop the file whose lines were each fsynced.
+         let directory = crate::common::fs::parent_directory(path);

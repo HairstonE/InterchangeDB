@@ -14,6 +14,7 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::common::error::Result;
 use crate::engines::lsm::config::{
@@ -21,7 +22,7 @@ use crate::engines::lsm::config::{
 };
 use crate::engines::lsm::manifest::{LevelState, Manifest};
 use crate::engines::lsm::merge_iterator::MergeIterator;
-use crate::engines::lsm::sstable::{write_sstable, SSTableMeta, SSTableReader};
+use crate::engines::lsm::sstable::{write_sstable_with, DirSync, SSTableMeta, SSTableReader};
 use crate::engines::lsm::Entry;
 
 /// Check if compaction is needed and run it.
@@ -32,18 +33,35 @@ pub fn maybe_compact(
     manifest: &mut Manifest,
     readers: &Mutex<HashMap<u64, SSTableReader>>,
     sst_dir: &Path,
+    dir_sync: &DirSync,
+    output_reader_failpoint: &AtomicU32,
     memtable_size_limit: usize,
 ) -> Result<()> {
     // Check L0 → L1.
     if level_state.levels[0].len() >= MAX_L0_SSTABLE_COUNT {
-        compact_l0(level_state, manifest, readers, sst_dir)?;
+        compact_l0(
+            level_state,
+            manifest,
+            readers,
+            sst_dir,
+            dir_sync,
+            output_reader_failpoint,
+        )?;
     }
 
     // Check L1+ for cascading.
     for level in 1..MAX_LEVEL_COUNT - 1 {
         let limit = level_size_limit(level, memtable_size_limit);
         if level_state.level_size(level) > limit {
-            compact_level(level, level_state, manifest, readers, sst_dir)?;
+            compact_level(
+                level,
+                level_state,
+                manifest,
+                readers,
+                sst_dir,
+                dir_sync,
+                output_reader_failpoint,
+            )?;
         }
     }
 
@@ -56,6 +74,8 @@ fn compact_l0(
     manifest: &mut Manifest,
     readers: &Mutex<HashMap<u64, SSTableReader>>,
     sst_dir: &Path,
+    dir_sync: &DirSync,
+    output_reader_failpoint: &AtomicU32,
 ) -> Result<()> {
     if level_state.levels[0].is_empty() {
         return Ok(());
@@ -107,35 +127,19 @@ fn compact_l0(
     let merged = MergeIterator::new(sources).collect_all()?;
 
     // Write output SSTables, splitting at TARGET_SSTABLE_SIZE_BYTES.
-    let new_metas = write_split_sstables(merged, level_state, sst_dir, is_bottom_level)?;
+    let new_metas = write_split_sstables(merged, level_state, sst_dir, dir_sync, is_bottom_level)?;
 
-    // Update manifest: delete old, add new.
-    for id in &input_ids {
-        manifest.log_del(*id)?;
-    }
-    for meta in &new_metas {
-        manifest.log_add(1, meta)?;
-    }
+    // Every fallible step runs before the SWAP line (Q-69): open the real
+    // readers of the outputs. On error nothing durable changed; the output
+    // files are unlisted orphans (nothing sweeps them; they are never read).
+    let output_readers = open_output_readers(&new_metas, output_reader_failpoint)?;
 
-    // Close old readers, open new ones.
-    {
-        let mut readers_mut = readers.lock();
-        for id in &input_ids {
-            readers_mut.remove(id);
-        }
-        for meta in &new_metas {
-            let reader = SSTableReader::open(&meta.path, meta.id)?;
-            readers_mut.insert(meta.id, reader);
-        }
-    }
+    // One durable record swaps inputs for outputs; inputs are unlinked only
+    // after it is synced.
+    manifest.log_swap(1, &input_ids, &new_metas)?;
 
-    // Delete old SSTable files.
-    for id in &input_ids {
-        let old_path = sst_dir.join(format!("{id:06}.sst"));
-        let _ = std::fs::remove_file(old_path);
-    }
-
-    // Update level state.
+    // After the SWAP nothing returns an error: switch the in-memory state.
+    switch_readers(readers, &input_ids, output_readers);
     level_state.levels[0].clear();
     level_state.levels[1] = l1_remaining;
     // Insert new SSTables into L1 in sorted order.
@@ -143,6 +147,8 @@ fn compact_l0(
         let pos = level_state.levels[1].partition_point(|m| m.first_key < meta.first_key);
         level_state.levels[1].insert(pos, meta);
     }
+
+    unlink_inputs(sst_dir, &input_ids);
 
     Ok(())
 }
@@ -155,6 +161,8 @@ fn compact_level(
     manifest: &mut Manifest,
     readers: &Mutex<HashMap<u64, SSTableReader>>,
     sst_dir: &Path,
+    dir_sync: &DirSync,
+    output_reader_failpoint: &AtomicU32,
 ) -> Result<()> {
     assert!((1..MAX_LEVEL_COUNT - 1).contains(&level));
 
@@ -198,38 +206,16 @@ fn compact_level(
     let is_bottom = is_bottom_level(target_level, level_state);
     let merged = MergeIterator::new(sources).collect_all()?;
 
-    let new_metas = write_split_sstables(merged, level_state, sst_dir, is_bottom)?;
+    let new_metas = write_split_sstables(merged, level_state, sst_dir, dir_sync, is_bottom)?;
 
-    // Update manifest.
-    for id in &input_ids {
-        manifest.log_del(*id)?;
-    }
-    for meta in &new_metas {
-        manifest.log_add(target_level, meta)?;
-    }
+    // Every fallible step runs before the SWAP line (Q-69); see `compact_l0`.
+    let output_readers = open_output_readers(&new_metas, output_reader_failpoint)?;
 
-    // Close old readers, open new ones.
-    {
-        let mut readers_mut = readers.lock();
-        for id in &input_ids {
-            readers_mut.remove(id);
-        }
-        for meta in &new_metas {
-            let reader = SSTableReader::open(&meta.path, meta.id)?;
-            readers_mut.insert(meta.id, reader);
-        }
-    }
+    manifest.log_swap(target_level, &input_ids, &new_metas)?;
 
-    // Delete old files.
-    for id in &input_ids {
-        let old_path = sst_dir.join(format!("{id:06}.sst"));
-        let _ = std::fs::remove_file(old_path);
-    }
-
-    // Update level state.
-    // Remove picked from source level.
+    // After the SWAP nothing returns an error: switch the in-memory state.
+    switch_readers(readers, &input_ids, output_readers);
     level_state.levels[level].retain(|m| m.id != picked.id);
-    // Replace target level.
     level_state.levels[target_level] = target_remaining;
     for meta in new_metas {
         let pos =
@@ -237,7 +223,53 @@ fn compact_level(
         level_state.levels[target_level].insert(pos, meta);
     }
 
+    unlink_inputs(sst_dir, &input_ids);
+
     Ok(())
+}
+
+/// Open the real reader of every flush or compaction output, before its
+/// ADD or SWAP line.
+///
+/// `failpoint` (test support) makes the Nth open fail, counted from 1; 0 is off.
+pub fn open_output_readers(
+    metas: &[SSTableMeta],
+    failpoint: &AtomicU32,
+) -> Result<Vec<(u64, SSTableReader)>> {
+    let mut opened = Vec::with_capacity(metas.len());
+    for meta in metas {
+        let remaining = failpoint.load(Ordering::SeqCst);
+        if remaining > 0 {
+            failpoint.store(remaining - 1, Ordering::SeqCst);
+            if remaining == 1 {
+                return Err(std::io::Error::other("injected output reader open failure").into());
+            }
+        }
+        opened.push((meta.id, SSTableReader::open(&meta.path, meta.id)?));
+    }
+    Ok(opened)
+}
+
+/// Drop the input readers and publish the output readers under one lock hold.
+/// Infallible: it runs after the SWAP line is durable.
+fn switch_readers(
+    readers: &Mutex<HashMap<u64, SSTableReader>>,
+    input_ids: &[u64],
+    output_readers: Vec<(u64, SSTableReader)>,
+) {
+    let mut readers_mut = readers.lock();
+    for id in input_ids {
+        readers_mut.remove(id);
+    }
+    readers_mut.extend(output_readers);
+}
+
+/// Delete the input files once the SWAP line is durable. Best effort: a
+/// failure leaves an unlisted orphan, and is not an error.
+fn unlink_inputs(sst_dir: &Path, input_ids: &[u64]) {
+    for id in input_ids {
+        let _ = std::fs::remove_file(sst_dir.join(format!("{id:06}.sst")));
+    }
 }
 
 /// Write merged entries into one or more SSTables, splitting at TARGET_SSTABLE_SIZE_BYTES.
@@ -247,6 +279,7 @@ fn write_split_sstables(
     entries: Vec<Entry>,
     level_state: &mut LevelState,
     sst_dir: &Path,
+    dir_sync: &DirSync,
     is_bottom_level: bool,
 ) -> Result<Vec<SSTableMeta>> {
     let mut output_metas = Vec::new();
@@ -264,7 +297,7 @@ fn write_split_sstables(
         current_size += entry_size;
 
         if current_size >= TARGET_SSTABLE_SIZE_BYTES {
-            let meta = flush_batch(&mut current_batch, level_state, sst_dir)?;
+            let meta = flush_batch(&mut current_batch, level_state, sst_dir, dir_sync)?;
             if let Some(m) = meta {
                 output_metas.push(m);
             }
@@ -274,7 +307,7 @@ fn write_split_sstables(
 
     // Flush remaining.
     if !current_batch.is_empty() {
-        let meta = flush_batch(&mut current_batch, level_state, sst_dir)?;
+        let meta = flush_batch(&mut current_batch, level_state, sst_dir, dir_sync)?;
         if let Some(m) = meta {
             output_metas.push(m);
         }
@@ -288,11 +321,12 @@ fn flush_batch(
     batch: &mut Vec<Entry>,
     level_state: &mut LevelState,
     sst_dir: &Path,
+    dir_sync: &DirSync,
 ) -> Result<Option<SSTableMeta>> {
     let sst_id = level_state.next_id();
     let path = sst_dir.join(format!("{sst_id:06}.sst"));
     let entries = batch.drain(..);
-    write_sstable(&path, sst_id, entries)
+    write_sstable_with(&path, sst_id, entries, dir_sync)
 }
 
 /// Compute the size limit for a given level.

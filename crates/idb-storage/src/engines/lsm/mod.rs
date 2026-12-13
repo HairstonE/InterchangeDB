@@ -30,6 +30,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::common::error::Result;
@@ -37,7 +38,7 @@ use config::DEFAULT_MEMTABLE_SIZE_BYTES;
 use manifest::{LevelState, Manifest};
 use memtable::Memtable;
 use merge_iterator::MergeIterator;
-use sstable::{write_sstable, SSTableReader};
+use sstable::{write_sstable_with, DirSync, SSTableReader};
 
 /// Mutable state grouped behind a single Mutex for interior mutability.
 ///
@@ -67,6 +68,10 @@ pub struct LsmTree {
     /// agree, and bounds `immutable_memtables` to a single in-flight entry.
     /// Reads never take this lock.
     flush_lock: Mutex<()>,
+    /// The directory fsync after each SSTable rename (Q-69).
+    dir_sync: DirSync,
+    /// Test failpoint: the Nth compaction-output reader open fails; 0 is off.
+    output_reader_failpoint: AtomicU32,
     #[allow(dead_code)]
     data_dir: PathBuf,
     sst_dir: PathBuf,
@@ -81,23 +86,30 @@ impl LsmTree {
 
     /// Open or create an LSM-tree with a custom memtable size limit.
     pub fn open_with_memtable_size(data_dir: &Path, memtable_size_limit: usize) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
-        let sst_dir = data_dir.join("sst");
-        std::fs::create_dir_all(&sst_dir)?;
+        Self::open_with_failpoint(data_dir, memtable_size_limit, None)
+    }
 
+    /// `open_with_memtable_size` with one manifest sync made to fail (test
+    /// support, for child-process tests): the full production open runs.
+    #[doc(hidden)]
+    pub fn open_with_failpoint(
+        data_dir: &Path,
+        memtable_size_limit: usize,
+        failpoint: Option<manifest::OpenSyncFailpoint>,
+    ) -> Result<Self> {
+        // Phase 1 (read only): the manifest plan (which checks every listed
+        // table exists as a regular file), then the REAL reader of each, kept.
+        // Nothing has changed on disk until `apply`, so any refusal below
+        // leaves the directory byte-identical (Q-69).
         let manifest_path = data_dir.join("MANIFEST");
-        let (manifest, level_state) = Manifest::open(&manifest_path, &sst_dir)?;
-
-        // Open readers for all SSTables referenced in the manifest.
+        let sst_dir = data_dir.join("sst");
+        let plan = Manifest::plan(&manifest_path, &sst_dir)?;
         let mut readers = HashMap::new();
-        for level in &level_state.levels {
-            for meta in level {
-                if meta.path.exists() {
-                    let reader = SSTableReader::open(&meta.path, meta.id)?;
-                    readers.insert(meta.id, reader);
-                }
-            }
+        for meta in plan.state().levels.iter().flatten() {
+            readers.insert(meta.id, SSTableReader::open(&meta.path, meta.id)?);
         }
+        // Phase 2: the first change to the disk.
+        let (manifest, level_state) = plan.apply(failpoint)?;
 
         let inner = LsmInner {
             memtable: Memtable::new(),
@@ -110,6 +122,8 @@ impl LsmTree {
             readers: Mutex::new(readers),
             manifest: Mutex::new(manifest),
             flush_lock: Mutex::new(()),
+            dir_sync: DirSync::with_manifest(manifest_path),
+            output_reader_failpoint: AtomicU32::new(0),
             data_dir: data_dir.to_path_buf(),
             sst_dir,
             memtable_size_limit,
@@ -361,37 +375,135 @@ impl LsmTree {
         // critical section and dwarfed by the disk write it feeds.
         let sst_path = self.sst_dir.join(format!("{sst_id:06}.sst"));
         let entries = frozen.iter().map(|(k, v)| (k.clone(), v.clone()));
-        let meta = write_sstable(&sst_path, sst_id, entries)?;
-
-        let reader = match &meta {
-            Some(meta) => {
-                self.manifest.lock().log_add(0, meta)?;
-                Some(SSTableReader::open(&meta.path, meta.id)?)
+        // Every fallible step runs before the ADD line (Q-69): the table is
+        // written, synced, renamed and its directory synced, then its real
+        // reader is opened. On error nothing durable changed and the file is an
+        // unlisted orphan (nothing sweeps it; its id is not reused in this
+        // process, and after a reopen the next flush overwrites it by rename).
+        // The frozen entries go back to the active memtable, so the next flush
+        // writes them, and the retired list never holds a stale copy.
+        let written = match write_sstable_with(&sst_path, sst_id, entries, &self.dir_sync) {
+            Ok(Some(meta)) => compaction::open_output_readers(
+                std::slice::from_ref(&meta),
+                &self.output_reader_failpoint,
+            )
+            .map(|mut opened| Some((meta, opened.remove(0).1))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let written = match written {
+            Ok(written) => written,
+            Err(e) => {
+                self.restore_frozen(&frozen);
+                return Err(e);
             }
-            None => None,
+        };
+
+        // After the ADD line nothing returns an error until phase 3 ends.
+        let (meta, reader) = match written {
+            Some((meta, reader)) => {
+                self.manifest.lock().log_add(0, &meta);
+                (Some(meta), Some(reader))
+            }
+            None => (None, None),
         };
 
         // Phase 3 — publish into L0 and retire the frozen memtable, under `inner`.
+        // The flush is complete once the table is listed, its reader is
+        // published and the memtable is retired, in that order and under one
+        // guard, so no reader sees the memtable gone before the table is
+        // there. Compaction runs after, so an error from it leaves a
+        // consistent read path (no stranded memtable); the next flush retries.
         {
             let mut inner = self.inner.lock();
+            let published = meta.is_some();
             if let Some(meta) = meta {
                 // The reader must be visible before the L0 entry that names it.
                 self.readers.lock().insert(meta.id, reader.unwrap());
                 inner.level_state.levels[0].push(meta);
+            }
+            inner
+                .immutable_memtables
+                .retain(|m| !Arc::ptr_eq(m, &frozen));
+            if published {
                 compaction::maybe_compact(
                     &mut inner.level_state,
                     &mut self.manifest.lock(),
                     &self.readers,
                     &self.sst_dir,
+                    &self.dir_sync,
+                    &self.output_reader_failpoint,
                     self.memtable_size_limit,
                 )?;
             }
-            inner
-                .immutable_memtables
-                .retain(|m| !Arc::ptr_eq(m, &frozen));
         }
 
         Ok(())
+    }
+
+    /// Put a failed flush's frozen entries back into the active memtable, where
+    /// a newer write or delete of the same key wins, and retire the frozen copy.
+    ///
+    /// NOTE: deviation from the Q-69 plan (round 15). The frozen copy is read
+    /// before L0, so a stranded copy would mask a later flushed value, and its
+    /// data is not durable. A newer delete wins too: the memtable stores a
+    /// tombstone as an entry, so `get(..).is_some()` covers it.
+    fn restore_frozen(&self, frozen: &Arc<FrozenMemtable>) {
+        let mut inner = self.inner.lock();
+        for (key, value) in frozen.iter() {
+            if inner.memtable.get(key).is_some() {
+                continue;
+            }
+            match value {
+                Some(value) => inner.memtable.put(key.clone(), value.clone()),
+                None => inner.memtable.delete(key.clone()),
+            }
+        }
+        inner
+            .immutable_memtables
+            .retain(|m| !Arc::ptr_eq(m, frozen));
+    }
+
+    /// Make the next SSTable directory fsync fail, which aborts the process
+    /// (test support, for child-process tests).
+    #[doc(hidden)]
+    pub fn arm_dir_sync_failure(&self) {
+        self.dir_sync.arm_failure();
+    }
+
+    /// Make the `nth` flush or compaction-output reader open (counted from 1)
+    /// fail with a returned error, before the ADD or SWAP line (test support).
+    #[doc(hidden)]
+    pub fn arm_output_reader_open_failure(&self, nth: u32) {
+        self.output_reader_failpoint.store(nth, Ordering::SeqCst);
+    }
+
+    /// Observation at each recent SSTable directory fsync: the manifest
+    /// length and whether the final SSTable path existed (test support).
+    #[doc(hidden)]
+    pub fn dir_sync_observations(&self) -> Vec<(u64, bool)> {
+        self.dir_sync.observations()
+    }
+
+    /// Bytes of torn manifest tail that open cut away (test support).
+    #[doc(hidden)]
+    pub fn torn_tail_bytes_cut(&self) -> u64 {
+        self.manifest.lock().torn_tail_bytes_cut()
+    }
+
+    /// Let `appends_to_skip` manifest appends succeed, then make the next one
+    /// write half its line and fail, which aborts the process (test support,
+    /// for child-process tests).
+    #[doc(hidden)]
+    pub fn arm_manifest_append_failure(&self, appends_to_skip: u32) {
+        self.manifest.lock().arm_append_failure(appends_to_skip);
+    }
+
+    /// Lower the longest manifest SWAP line the tree writes, so a compaction
+    /// fails with a returned error (test support).
+    #[doc(hidden)]
+    pub fn set_manifest_line_bytes_max(&self, bytes: usize) {
+        self.manifest.lock().set_line_bytes_max(bytes);
     }
 
     /// Access the level state (for status reporting).
@@ -546,5 +658,33 @@ mod tests {
             let tree = LsmTree::open(dir.path()).unwrap();
             assert_eq!(tree.get(b"persist").unwrap(), Some(b"me".to_vec()));
         }
+    }
+
+    /// Q-69. The restore rule, with the newer entries already in the active
+    /// memtable (the order one thread cannot reach through a failed flush).
+    /// How: a hand-built frozen map holds x, y, z = old and sits in the
+    /// immutable list; the active memtable holds a tombstone for x and y = new.
+    /// After the restore: x stays a tombstone, y stays new, z comes back old,
+    /// and the immutable list is empty.
+    #[test]
+    fn restore_frozen_keeps_newer_writes_and_deletes() {
+        let (tree, _dir) = test_tree();
+        let old = |k: &[u8]| (k.to_vec(), Some(b"old".to_vec()));
+        let frozen: Arc<FrozenMemtable> =
+            Arc::new([old(b"x"), old(b"y"), old(b"z")].into_iter().collect());
+        tree.inner
+            .lock()
+            .immutable_memtables
+            .push(Arc::clone(&frozen));
+        tree.delete(b"x".to_vec()).unwrap();
+        tree.put(b"y".to_vec(), b"new".to_vec()).unwrap();
+
+        tree.restore_frozen(&frozen);
+
+        let inner = tree.inner.lock();
+        assert!(inner.immutable_memtables.is_empty());
+        assert_eq!(inner.memtable.get(b"x"), Some(&None));
+        assert_eq!(inner.memtable.get(b"y"), Some(&Some(b"new".to_vec())));
+        assert_eq!(inner.memtable.get(b"z"), Some(&Some(b"old".to_vec())));
     }
 }

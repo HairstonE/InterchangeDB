@@ -1,0 +1,23 @@
+diff --git i/crates/idb-storage/src/engines/lsm/compaction.rs w/crates/idb-storage/src/engines/lsm/compaction.rs
+index 34a633b..190ea77 100644
+--- i/crates/idb-storage/src/engines/lsm/compaction.rs
++++ w/crates/idb-storage/src/engines/lsm/compaction.rs
+@@ -134,6 +134,9 @@ fn compact_l0(
+     // files are unlisted orphans (nothing sweeps them; they are never read).
+     let output_readers = open_output_readers(&new_metas, output_reader_failpoint)?;
+ 
++    // PLANTED Q-69h: unlink inputs before the SWAP line.
++    unlink_inputs(sst_dir, &input_ids);
++
+     // One durable record swaps inputs for outputs; inputs are unlinked only
+     // after it is synced.
+     manifest.log_swap(1, &input_ids, &new_metas)?;
+@@ -148,8 +151,6 @@ fn compact_l0(
+         level_state.levels[1].insert(pos, meta);
+     }
+ 
+-    unlink_inputs(sst_dir, &input_ids);
+-
+     Ok(())
+ }
+ 

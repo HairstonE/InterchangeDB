@@ -1,0 +1,90 @@
+{
+  "task": 139,
+  "message": "F-12: the gate runs the review before the test gates",
+  "parent": "94734e264e513eef2fe77e9131fb091959551b8f",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/gate.py",
+    "scripts/factory/test_gate.py",
+    "specs/01-software-factory-additions.md"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 28.9,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 28.9,
+  "started_at": "2026-12-13T18:24:02Z",
+  "finished_at": "2026-12-13T18:24:31Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 16,
+    "deletions": 7
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-13T05:00:44+00:00",
+      "to": "2026-12-13T18:24:31+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 844,
+          "output": 302933,
+          "cache_write_5m": 0,
+          "cache_write_1h": 810551,
+          "cache_read": 68853381,
+          "responses": 322,
+          "usd": 38.863564200000006
+        },
+        "claude-sonnet-5-5": {
+          "input": 2544,
+          "output": 679683,
+          "cache_write_5m": 4020604,
+          "cache_write_1h": 0,
+          "cache_read": 156102518,
+          "responses": 1191,
+          "usd": 32.4636798
+        },
+        "claude-haiku-5-5": {
+          "input": 84,
+          "output": 61130,
+          "cache_write_5m": 284708,
+          "cache_write_1h": 0,
+          "cache_read": 2636702,
+          "responses": 42,
+          "usd": 0.09252892
+        }
+      },
+      "usd": 71.41977292000001
+    },
+    "droid": {
+      "runs": 44,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 9960,
+          "output": 318996,
+          "cache_write_5m": 3682794,
+          "cache_write_1h": 0,
+          "cache_read": 24941653,
+          "runs": 44,
+          "factory_credits": 5964636,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 5964636
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 71.41977292000001,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null
+}

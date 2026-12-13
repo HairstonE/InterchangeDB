@@ -281,6 +281,10 @@ GATES = [
         ],
         TIMEOUT_FAST_S,
     ),
+    # NOTE: the review runs before the test gates (owner decision 2026-12-13). It reads only the
+    # task and the diff, and a block here costs two minutes, not a whole suite run. It still
+    # runs after fmt and clippy, so no credits go to a change that does not compile.
+    Gate("review", lambda changed, tier: tier == "code", run_review),
     command_gate("test-debug", [["cargo", "test", "--workspace", "--no-fail-fast", "-j", "2"]], TIMEOUT_TEST_S),
     command_gate(
         "test-release",
@@ -292,7 +296,6 @@ GATES = [
     plugin_slot("answers"),
     plugin_slot("mutants"),
     plugin_slot("perf"),
-    Gate("review", lambda changed, tier: tier == "code", run_review),  # Last: it costs credits.
 ]
 
 

@@ -238,8 +238,11 @@ class DriverTest(unittest.TestCase):
 
     def test_command_failure_uses_exit_code(self):
         stage(self.root, "src/a.rs")
-        runner = FakeRunner({"cargo test --workspace --no-fail-fast": gate.RunResult(101, "boom")})
-        code, out, _ = run_main(self.argv, self.root, runner)
+        # The review runs before the test gates, so it must pass for the run to reach them.
+        runner = FakeRunner({"cargo test --workspace --no-fail-fast": gate.RunResult(101, "boom"),
+                             "droid": gate.RunResult(0, DROID_PASS)})
+        with patched_review():
+            code, out, _ = run_main(self.argv, self.root, runner)
         self.assertEqual(code, 1)
         self.assertIn("GATE FAILED: test-debug", out)
         names = [" ".join(c[0][:2]) for c in runner.calls]
@@ -300,8 +303,8 @@ class DriverTest(unittest.TestCase):
             code, out, _ = run_main(self.argv, self.root, runner)
         self.assertEqual(code, 0, out)
         names = [g["name"] for g in self.read_record()["gates"]]
-        self.assertEqual(names, ["pyunit", "fmt", "clippy", "test-debug", "test-release", "shuttle",
-                                 "teeth", "answers", "mutants", "perf", "review"])
+        self.assertEqual(names, ["pyunit", "fmt", "clippy", "review", "test-debug", "test-release",
+                                 "shuttle", "teeth", "answers", "mutants", "perf"])
         by_name = {g["name"]: g["status"] for g in self.read_record()["gates"]}
         self.assertEqual(by_name["pyunit"], "skipped")
         self.assertEqual(by_name["shuttle"], "pass")
@@ -405,7 +408,7 @@ class ReviewGateTest(unittest.TestCase):
     def droid_calls(self, runner):
         return [c for c in runner.calls if c[0][0] == "droid"]
 
-    def test_review_runs_last_and_in_snapshot(self):
+    def test_review_runs_after_clippy_and_in_snapshot(self):
         stage(self.root, "src/a.rs")
         order = []
         first = gate.Gate("fmt", lambda changed, tier: True,
@@ -424,7 +427,8 @@ class ReviewGateTest(unittest.TestCase):
         work = self.droid_calls(runner)[0][2]
         self.assertNotEqual(work, self.root)  # Ran in the snapshot worktree.
         self.assertFalse(Path(work).exists())  # And it is removed again.
-        self.assertEqual(gate.GATES[-1].name, "review")
+        names = [g.name for g in gate.GATES]
+        self.assertEqual(names.index("review"), names.index("clippy") + 1)  # Before every test gate.
 
     def test_review_skipped_outside_code_tier(self):
         stage(self.root, "scripts/x.py")

@@ -77,6 +77,8 @@ One script, `scripts/factory/gate.sh`, runs the gates, makes the commit, and wri
 7. A performance check: a short fixed benchmark set compared with `main`. It blocks when the change is slower by more than measured noise.
 8. A blind review by a different model that sees only the task, the diff, and the test output (Addition 3).
 
+Order of the run (changed 2026-12-13): gate 1 first, then gate 8, then gates 2 to 7. The review reads the task and the diff. A block then costs minutes and not a full suite run. The numbers above are names, not the order.
+
 **Nightly.** Elle with several repeats (its random histories differ per run), long soak tests, and long random-query runs (Additions 1 and 2). The nightly job uses no model.
 
 **Periodic.** An audit for tests that no longer catch anything. A test that kills no mutant is a candidate for removal. Removing a test is a design decision and goes to Erich.

@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-13T00:24:05Z",
+  "finished_at": "2026-12-13T00:25:59Z",
+  "model": "gpt-6.2-sol",
+  "task": 86,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 109672,
+    "num_turns": 54,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-wal/src/wal/writer.rs\",\n      \"line\": 159,\n      \"summary\": \"A partial append can leave a torn record in a live WAL writer that still accepts later writes.\",\n      \"failure_scenario\": \"A record larger than the write buffer is partially written before the disk returns ENOSPC. Free disk space and append and sync another record with the same writer. Those calls succeed, but the next open refuses the log because the new record follows the torn bytes.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-txn/src/txn/engine.rs\",\n      \"line\": 181,\n      \"summary\": \"The storage engine can persist an uncommitted version before its transaction's WAL records reach disk.\",\n      \"failure_scenario\": \"Use an LSM memtable small enough for a short write to trigger a flush. Begin a transaction and write key x, then kill the process after the SSTable flush but before committing or flushing the WAL buffer. Recovery does not see the transaction ID and reuses it. A new transaction that commits an unrelated key under that ID makes the uncommitted value of x visible.\"\n    }\n  ]\n}",
+    "session_id": "20bdd657-d743-4dda-93e5-517887052793",
+    "usage": {
+      "input_tokens": 260,
+      "output_tokens": 8127,
+      "cache_read_input_tokens": 737525,
+      "cache_creation_input_tokens": 86769,
+      "factory_credits": 148992,
+      "thinking_tokens": 5473,
+      "ttft_ms": 2360.3076923076924
+    }
+  }
+}

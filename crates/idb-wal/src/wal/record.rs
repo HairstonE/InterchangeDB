@@ -25,16 +25,16 @@ use crate::common::Error;
 use crate::wal::Lsn;
 
 /// Header size: length(4) + type(1) + lsn(8) + txn_id(8) + prev_lsn(8) = 29 bytes.
-const HEADER_SIZE: usize = 29;
+pub(crate) const HEADER_SIZE: usize = 29;
 
 /// CRC32 trailer size.
 const CRC_SIZE: usize = 4;
 
 /// Minimum record size: header + CRC, no payload.
-const MIN_RECORD_SIZE: usize = HEADER_SIZE + CRC_SIZE;
+pub(crate) const MIN_RECORD_SIZE: usize = HEADER_SIZE + CRC_SIZE;
 
 /// Maximum record size: 64MB — bounded to prevent unbounded allocation.
-const MAX_RECORD_SIZE: u32 = 64 * 1024 * 1024;
+pub(crate) const MAX_RECORD_SIZE: u32 = 64 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Record type discriminant

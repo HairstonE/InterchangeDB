@@ -292,6 +292,792 @@ fn truncated_tail_recovery() {
 }
 
 // ---------------------------------------------------------------------------
+// Torn tail, then a new commit (Q-55)
+// ---------------------------------------------------------------------------
+
+/// Claim under test: after a torn record at the WAL tail, reopen skips it but
+/// leaves it in the file, a fresh write appends after it, and the next
+/// reopen's reader stops at the torn record and never replays the fresh
+/// write. Method: write "a", close, append a partial record (a prefix of a
+/// real record) to the last segment by hand, reopen, write "b", close,
+/// reopen, and require both keys. Path 5 (crash recovery).
+#[test]
+fn torn_tail_then_new_commit_survives_second_reopen() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let lsm_dir = data_dir.join("lsm");
+    let open = || Database::open(&data_dir, LsmEngine::new(&lsm_dir).unwrap()).unwrap();
+
+    {
+        let db = open();
+        db.put(b"a", b"1").unwrap();
+    }
+
+    // Tear the tail: append the first 10 bytes of a valid record's encoding.
+    let wal_dir = data_dir.join("wal");
+    let segments = interchangedb::wal::segment::list_segments(&wal_dir).unwrap();
+    let (_, ref path) = segments.last().unwrap();
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    let mut record = interchangedb::wal::LogRecord::commit(99, Lsn::INVALID, 99);
+    record.lsn = Lsn::new(1000);
+    std::io::Write::write_all(&mut file, &record.encode()[..10]).unwrap();
+    drop(file);
+
+    {
+        let db = open();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+        db.put(b"b", b"2").unwrap();
+    }
+
+    let db = open();
+    assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()), "txn 1 lost");
+    assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()), "txn 2 lost");
+}
+
+// ---------------------------------------------------------------------------
+// Q-55 torn-tail matrix (verification path 5, crash recovery)
+// ---------------------------------------------------------------------------
+
+type Db = Database<LsmEngine>;
+
+fn open_at(data_dir: &std::path::Path) -> Db {
+    Database::open(data_dir, LsmEngine::new(&data_dir.join("lsm")).unwrap()).unwrap()
+}
+
+fn new_data_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    (dir, data_dir)
+}
+
+fn last_segment(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let segments = interchangedb::wal::segment::list_segments(&data_dir.join("wal")).unwrap();
+    segments.last().unwrap().1.clone()
+}
+
+/// Append raw bytes to the last WAL segment, as a crash mid-append would.
+fn append_tail(data_dir: &std::path::Path, tail: &[u8]) {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(last_segment(data_dir))
+        .unwrap();
+    std::io::Write::write_all(&mut file, tail).unwrap();
+}
+
+/// Encoding of a valid Put record, for cutting into torn shapes.
+fn sample_record_bytes() -> Vec<u8> {
+    let mut record = interchangedb::wal::LogRecord::put(b"torn".to_vec(), b"tail-value".to_vec());
+    record.lsn = Lsn::new(1000);
+    record.encode()
+}
+
+/// Shared method for the shape tests: commit "a", close, append `tail`,
+/// reopen, commit "b", close, reopen; every acknowledged commit must be
+/// there. The cases that call this are torn tails by the Q-55 rule.
+fn assert_tail_shape_survives(tail: &[u8]) {
+    let (_dir, data_dir) = new_data_dir();
+    {
+        open_at(&data_dir).put(b"a", b"1").unwrap();
+    }
+    append_tail(&data_dir, tail);
+    {
+        let db = open_at(&data_dir);
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+        db.put(b"b", b"2").unwrap();
+    }
+    let db = open_at(&data_dir);
+    assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()), "txn 1 lost");
+    assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()), "txn 2 lost");
+}
+
+/// Goal: a tail of one stray byte (not even a length field) must not hide
+/// later commits. Method: `assert_tail_shape_survives` with `[0x01]`.
+#[test]
+fn torn_tail_shape_one_byte() {
+    assert_tail_shape_survives(&[0x01]);
+}
+
+/// Goal: a tail that cuts the record inside its header. Method: first 10
+/// bytes of a valid record (length field complete, header incomplete).
+#[test]
+fn torn_tail_shape_partial_header() {
+    assert_tail_shape_survives(&sample_record_bytes()[..10]);
+}
+
+/// Goal: a tail with a full header and a cut payload. Method: first 32
+/// bytes of a valid record (29-byte header plus 3 payload bytes).
+#[test]
+fn torn_tail_shape_partial_payload() {
+    let bytes = sample_record_bytes();
+    assert!(bytes.len() > 33);
+    assert_tail_shape_survives(&bytes[..32]);
+}
+
+/// Q-55 rule 3. Goal: a whole record on disk whose CRC does not match, with
+/// nothing valid behind it, is damage, not a stopped write: open refuses and
+/// touches nothing. Method: commit a; append a valid record with its last
+/// byte flipped; open must fail and the file stay unchanged.
+#[test]
+fn torn_tail_shape_wrong_crc() {
+    let (_dir, data_dir) = new_data_dir();
+    {
+        open_at(&data_dir).put(b"a", b"1").unwrap();
+    }
+    let mut bytes = sample_record_bytes();
+    *bytes.last_mut().unwrap() ^= 0xFF;
+    append_tail(&data_dir, &bytes);
+    let path = last_segment(&data_dir);
+    let before = std::fs::read(&path).unwrap();
+    let error = try_open_at(&data_dir).err().expect("must refuse");
+    assert!(error.contains("Q-59"), "error: {error}");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "bytes changed");
+}
+
+/// Q-55 rule 2. Goal: a torn record whose payload holds a valid WAL record
+/// with `Lsn::INVALID` (the default LSN of a record that was never appended)
+/// is still a torn tail. Method: a Put whose value is the encoding of such a
+/// record, cut 2 bytes short of its own end; the shape helper cuts it.
+#[test]
+fn torn_tail_shape_payload_holds_valid_record() {
+    let inner = interchangedb::wal::LogRecord::commit(7, Lsn::INVALID, 7).encode();
+    let outer = interchangedb::wal::LogRecord::put(b"k".to_vec(), inner).encode();
+    assert_tail_shape_survives(&outer[..outer.len() - 2]);
+}
+
+/// Q-55 accepted false refusal. Goal: document that a torn record whose value
+/// holds a CRC-valid record with a higher LSN makes open refuse, leaving the
+/// file unchanged (the safe direction; the way out is Q-59). Method: as
+/// above with the inner record at LSN 1000.
+#[test]
+fn torn_tail_payload_holds_higher_lsn_record_refuses() {
+    let (_dir, data_dir) = new_data_dir();
+    {
+        open_at(&data_dir).put(b"a", b"1").unwrap();
+    }
+    let outer = interchangedb::wal::LogRecord::put(b"k".to_vec(), sample_record_bytes()).encode();
+    append_tail(&data_dir, &outer[..outer.len() - 2]);
+    let path = last_segment(&data_dir);
+    let before = std::fs::read(&path).unwrap();
+    assert!(try_open_at(&data_dir).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before, "bytes changed");
+}
+
+/// Encoding of a commit record with an explicit LSN, for hand-built logs.
+fn commit_bytes(lsn: u64) -> Vec<u8> {
+    let mut record = interchangedb::wal::LogRecord::commit(7, Lsn::INVALID, 7);
+    record.lsn = Lsn::new(lsn);
+    record.encode()
+}
+
+/// Opens the WAL in `wal_dir` at the writer level and returns whether it
+/// failed; the hand-built logs below have no engine behind them.
+fn writer_open_fails(wal_dir: &std::path::Path) -> bool {
+    interchangedb::wal::WalWriter::open(wal_dir).is_err()
+}
+
+/// Q-55 rule 2, no upper bound on the LSN. Goal: a log that starts at a high
+/// LSN (a pruned log) with a damaged first record and a valid commit behind
+/// it is refused. Method: hand-built single segment: commit LSN 5000 with
+/// its length field flipped to run past the end of the file, then a valid
+/// commit LSN 5001; the writer-level open must fail and the file stay
+/// unchanged.
+#[test]
+fn torn_tail_high_lsn_start_length_flip_is_damage() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let mut first = commit_bytes(5000);
+    first[2] ^= 0x01;
+    let mut data = first;
+    data.extend_from_slice(&commit_bytes(5001));
+    let path = wal_dir.join("00000000.wal");
+    std::fs::write(&path, &data).unwrap();
+    assert!(writer_open_fails(&wal_dir));
+    assert_eq!(std::fs::read(&path).unwrap(), data, "bytes changed");
+}
+
+/// Q-55 rule 2, gaps. Goal: a gap in LSNs (failed appends consume LSNs)
+/// before a valid later record does not hide the damage, and only the scan
+/// can refuse it. Method: failed appends are hard to produce here, so the
+/// segment is hand-built with the lowest-level encoder: valid LSN 0 and 1, a
+/// record LSN 2 whose length field runs past the end of the file (so the
+/// complete-length rule cannot fire), then a valid record at LSN 10; open
+/// must fail and the file stay unchanged.
+#[test]
+fn torn_tail_lsn_gap_before_valid_record_is_damage() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let mut data = commit_bytes(0);
+    data.extend_from_slice(&commit_bytes(1));
+    let mut bad = commit_bytes(2);
+    bad[2] ^= 0x01;
+    data.extend_from_slice(&bad);
+    data.extend_from_slice(&commit_bytes(10));
+    let path = wal_dir.join("00000000.wal");
+    std::fs::write(&path, &data).unwrap();
+    assert!(writer_open_fails(&wal_dir));
+    assert_eq!(std::fs::read(&path).unwrap(), data, "bytes changed");
+}
+
+/// Q-55 order. Goal: open must not modify the log and then refuse. Method:
+/// hand-built two segments: the first has a complete record with a bad CRC
+/// in the middle, the second ends in a torn tail (which the open would cut);
+/// open must fail and BOTH files be byte-identical afterwards.
+#[test]
+fn torn_tail_earlier_segment_damage_refuses_before_any_cut() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let mut first = commit_bytes(0);
+    let mut bad = commit_bytes(1);
+    *bad.last_mut().unwrap() ^= 0xFF;
+    first.extend_from_slice(&bad);
+    first.extend_from_slice(&commit_bytes(2));
+    let mut second = commit_bytes(3);
+    second.extend_from_slice(&commit_bytes(4)[..10]);
+    let first_path = wal_dir.join("00000000.wal");
+    let second_path = wal_dir.join("00000001.wal");
+    std::fs::write(&first_path, &first).unwrap();
+    std::fs::write(&second_path, &second).unwrap();
+    assert!(writer_open_fails(&wal_dir));
+    assert_eq!(std::fs::read(&first_path).unwrap(), first, "first changed");
+    assert_eq!(std::fs::read(&second_path).unwrap(), second, "second cut");
+}
+
+/// A last segment of `prefix` followed by the reviewer's pattern `01 01 80 00`
+/// repeated up to the segment limit; the writer-level open is timed.
+fn open_pattern_segment(prefix: &[u8]) -> (std::time::Duration, Result<(), String>) {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let limit = interchangedb::wal::segment::DEFAULT_MAX_SEGMENT_SIZE as usize;
+    let mut data = prefix.to_vec();
+    while data.len() < limit {
+        data.extend_from_slice(&[0x01, 0x01, 0x80, 0x00]);
+    }
+    let path = wal_dir.join("00000000.wal");
+    std::fs::write(&path, &data).unwrap();
+    let started = std::time::Instant::now();
+    let result = interchangedb::wal::WalWriter::open(&wal_dir)
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    let elapsed = started.elapsed();
+    assert_eq!(std::fs::read(&path).unwrap(), data, "bytes changed");
+    (elapsed, result)
+}
+
+/// Q-55 cost. Goal: the pattern `01 01 80 00` (every offset looks like a
+/// record of 8 MB with a valid type and a huge LSN) must not make the open
+/// slow. Method: a segment filled with the pattern from byte 0; the length
+/// field at byte 0 is in range and the extent is inside the file, so the open
+/// refuses at once without the scan, in well under 5 s, file unchanged.
+#[test]
+fn torn_tail_pattern_segment_refuses_fast() {
+    let (elapsed, result) = open_pattern_segment(&[]);
+    eprintln!("pattern segment open took {elapsed:?}");
+    assert!(result.is_err());
+    assert!(elapsed.as_secs() < 5, "took {elapsed:?}");
+}
+
+/// Q-55 cost bound. Goal: when the scan itself meets many large candidates,
+/// the checksum work bound stops it and the open refuses as unclassified.
+/// Method: a 29-byte zero header (implausible, so the cheap rule does not
+/// apply and the scan runs) followed by the same pattern; every candidate
+/// is a CRC over 8 MB, so the 64 MB bound is hit after about 8 of them. The
+/// error must say so, quickly, with the file unchanged.
+#[test]
+fn torn_tail_scan_work_bound_refuses_unclassified() {
+    let (elapsed, result) = open_pattern_segment(&[0u8; 29]);
+    eprintln!("bounded scan open took {elapsed:?}");
+    let error = result.expect_err("must refuse");
+    assert!(error.contains("work bound"), "error: {error}");
+    assert!(elapsed.as_secs() < 5, "took {elapsed:?}");
+}
+
+/// Q-55 invalid LSN. Goal: a checksum-valid record carrying `Lsn::INVALID`
+/// (a written log never holds one) must not become the "last valid LSN" and
+/// hide a valid later commit. Method: hand-built segment: commit LSN 0, a
+/// checksum-valid commit with `Lsn::INVALID`, 29 zero bytes, commit LSN 1;
+/// open must fail and the file stay unchanged.
+#[test]
+fn torn_tail_invalid_lsn_record_is_not_last_valid() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let mut data = commit_bytes(0);
+    data.extend_from_slice(&interchangedb::wal::LogRecord::commit(7, Lsn::INVALID, 7).encode());
+    data.extend_from_slice(&[0u8; 29]);
+    data.extend_from_slice(&commit_bytes(1));
+    let path = wal_dir.join("00000000.wal");
+    std::fs::write(&path, &data).unwrap();
+    assert!(writer_open_fails(&wal_dir));
+    assert_eq!(std::fs::read(&path).unwrap(), data, "bytes changed");
+}
+
+/// Q-55 header plus checksum. Goal: a later record counts on header and CRC
+/// alone; its payload need not decode. Method: hand-built segment: commit
+/// LSN 0, a 29-byte zero gap, then a record with a valid header (type
+/// Commit, LSN 5), a 3-byte garbage payload (a Commit needs 8) and a correct
+/// CRC; open must fail and the file stay unchanged.
+#[test]
+fn torn_tail_later_record_counts_without_decoding_payload() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let mut later = Vec::new();
+    later.extend_from_slice(&(29u32 + 3 + 4).to_le_bytes());
+    later.push(4); // Commit
+    later.extend_from_slice(&5u64.to_le_bytes()); // lsn
+    later.extend_from_slice(&7u64.to_le_bytes()); // txn id
+    later.extend_from_slice(&u64::MAX.to_le_bytes()); // prev lsn
+    later.extend_from_slice(&[0xEE; 3]);
+    let crc = crc32fast::hash(&later);
+    later.extend_from_slice(&crc.to_le_bytes());
+    assert!(interchangedb::wal::LogRecord::decode(&later).is_err());
+    let mut data = commit_bytes(0);
+    data.extend_from_slice(&[0u8; 29]);
+    data.extend_from_slice(&later);
+    let path = wal_dir.join("00000000.wal");
+    std::fs::write(&path, &data).unwrap();
+    assert!(writer_open_fails(&wal_dir));
+    assert_eq!(std::fs::read(&path).unwrap(), data, "bytes changed");
+}
+
+/// Q-55 `WalWriter::open`. Goal: the public writer open validates the whole
+/// log on every open, not only when it has a tail to cut, so a direct caller
+/// cannot append behind damage in an earlier segment. Method: hand-built
+/// segment 0 with a full-length bad-CRC record, a clean segment 1 (nothing
+/// to cut); `WalWriter::open` must return an error and both files stay
+/// unchanged.
+#[test]
+fn torn_tail_writer_open_refuses_earlier_segment_damage() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let mut first = commit_bytes(0);
+    let mut bad = commit_bytes(1);
+    *bad.last_mut().unwrap() ^= 0xFF;
+    first.extend_from_slice(&bad);
+    first.extend_from_slice(&commit_bytes(2));
+    let mut second = commit_bytes(3);
+    second.extend_from_slice(&commit_bytes(4));
+    let first_path = wal_dir.join("00000000.wal");
+    let second_path = wal_dir.join("00000001.wal");
+    std::fs::write(&first_path, &first).unwrap();
+    std::fs::write(&second_path, &second).unwrap();
+    assert!(writer_open_fails(&wal_dir));
+    assert_eq!(std::fs::read(&first_path).unwrap(), first, "first changed");
+    assert_eq!(
+        std::fs::read(&second_path).unwrap(),
+        second,
+        "second changed"
+    );
+}
+
+/// Q-55 `Wal::open`. Goal: damage in an earlier segment fails `Wal::open`
+/// itself (checkpoint discovery used to swallow the scan error, so the log
+/// opened for appending and recovery later stopped before the new records).
+/// Method: hand-built segment 0 with a full-length bad-CRC record, a clean
+/// segment 1; `Wal::open` must return an error and both files stay unchanged.
+#[test]
+fn torn_tail_wal_open_refuses_earlier_segment_damage() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let mut first = commit_bytes(0);
+    let mut bad = commit_bytes(1);
+    *bad.last_mut().unwrap() ^= 0xFF;
+    first.extend_from_slice(&bad);
+    first.extend_from_slice(&commit_bytes(2));
+    let mut second = commit_bytes(3);
+    second.extend_from_slice(&commit_bytes(4));
+    let first_path = wal_dir.join("00000000.wal");
+    let second_path = wal_dir.join("00000001.wal");
+    std::fs::write(&first_path, &first).unwrap();
+    std::fs::write(&second_path, &second).unwrap();
+    assert!(interchangedb::wal::Wal::open(&wal_dir).is_err());
+    assert_eq!(std::fs::read(&first_path).unwrap(), first, "first changed");
+    assert_eq!(
+        std::fs::read(&second_path).unwrap(),
+        second,
+        "second changed"
+    );
+}
+
+/// Q-55 LSN order across segments. Goal: a segment that repeats an LSN of the
+/// previous segment is damage. Method: hand-built segment 0 with LSN 0 to
+/// 10, segment 1 with LSN 10 and 11 (both CRC-valid); `Wal::open` must
+/// return an error and both files stay unchanged.
+#[test]
+fn torn_tail_duplicate_lsn_across_segments_refuses() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let first: Vec<u8> = (0..=10u64).flat_map(commit_bytes).collect();
+    let mut second = commit_bytes(10);
+    second.extend_from_slice(&commit_bytes(11));
+    let first_path = wal_dir.join("00000000.wal");
+    let second_path = wal_dir.join("00000001.wal");
+    std::fs::write(&first_path, &first).unwrap();
+    std::fs::write(&second_path, &second).unwrap();
+    assert!(interchangedb::wal::Wal::open(&wal_dir).is_err());
+    assert_eq!(std::fs::read(&first_path).unwrap(), first, "first changed");
+    assert_eq!(
+        std::fs::read(&second_path).unwrap(),
+        second,
+        "second changed"
+    );
+}
+
+/// Q-55 size check before the read. Goal: an oversized EARLIER segment is
+/// refused from its file length alone, without reading it into memory.
+/// Method: a sparse 3 GiB segment 0 (`set_len`, no data written) and a clean
+/// segment 1; the writer-level open must return an error in under 2 s.
+#[test]
+fn torn_tail_oversized_earlier_segment_refuses_without_reading() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let file = std::fs::File::create(wal_dir.join("00000000.wal")).unwrap();
+    file.set_len(3 * 1024 * 1024 * 1024).unwrap();
+    std::fs::write(wal_dir.join("00000001.wal"), commit_bytes(0)).unwrap();
+    let started = std::time::Instant::now();
+    assert!(writer_open_fails(&wal_dir));
+    assert!(
+        started.elapsed().as_secs() < 2,
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+/// Q-55 unknown record type. Goal: a later record counts on length, LSN and
+/// checksum alone, so a record with a type this version does not know (as a
+/// newer version could write) is still found and the open refuses. Method:
+/// hand-built segment: commit LSN 0, 29 zero bytes, then a 41-byte record at
+/// LSN 1 with type byte 9 and a correct CRC; open must fail and the file
+/// stay unchanged.
+#[test]
+fn torn_tail_later_record_with_unknown_type_counts() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let mut later = commit_bytes(1);
+    assert_eq!(later.len(), 41);
+    later[4] = 9;
+    let body = later.len() - 4;
+    let crc = crc32fast::hash(&later[..body]);
+    later[body..].copy_from_slice(&crc.to_le_bytes());
+    assert!(interchangedb::wal::LogRecord::decode(&later).is_err());
+    let mut data = commit_bytes(0);
+    data.extend_from_slice(&[0u8; 29]);
+    data.extend_from_slice(&later);
+    let path = wal_dir.join("00000000.wal");
+    std::fs::write(&path, &data).unwrap();
+    assert!(writer_open_fails(&wal_dir));
+    assert_eq!(std::fs::read(&path).unwrap(), data, "bytes changed");
+}
+
+/// Q-55 oversized segment. Goal: a last segment larger than the segment
+/// limit plus one record is reported as corruption, not a panic. Method: a
+/// sparse zero file one byte over the limit (zeros are an invalid record at
+/// byte 0); the open must return an error.
+#[test]
+fn torn_tail_oversized_segment_errors() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let file = std::fs::File::create(wal_dir.join("00000000.wal")).unwrap();
+    file.set_len(interchangedb::wal::segment::DEFAULT_MAX_SEGMENT_SIZE + 64 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(writer_open_fails(&wal_dir));
+}
+
+/// Q-55 rule 3. Goal: the final commit record of the log with one flipped bit
+/// is damage, not a torn tail: open refuses and leaves the bytes. Method:
+/// commit a and b; flip one bit inside the last record; open must fail and
+/// the file stay unchanged. A second case flips the type byte (0x04 to 0x84)
+/// of that record: the length is complete, so it is damage whatever the type
+/// byte says.
+#[test]
+fn torn_tail_final_record_bit_flip_is_damage() {
+    let (_dir, data_dir) = new_data_dir();
+    {
+        let db = open_at(&data_dir);
+        db.put(b"a", b"1").unwrap();
+        db.put(b"b", b"2").unwrap();
+    }
+    let path = last_segment(&data_dir);
+    let offsets = record_offsets(&path);
+    let mut data = std::fs::read(&path).unwrap();
+    data[*offsets.last().unwrap() + 10] ^= 0x01;
+    std::fs::write(&path, &data).unwrap();
+    assert!(try_open_at(&data_dir).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), data, "bytes changed");
+
+    data[*offsets.last().unwrap() + 10] ^= 0x01; // undo the first flip
+    assert_eq!(data[*offsets.last().unwrap() + 4], 0x04, "last is a Commit");
+    data[*offsets.last().unwrap() + 4] = 0x84;
+    std::fs::write(&path, &data).unwrap();
+    assert!(try_open_at(&data_dir).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), data, "bytes changed");
+}
+
+/// Q-55 rule 2. Goal: a flipped bit in a length field makes the claimed
+/// extent run past the end of the file; with valid records behind it that is
+/// damage, not a torn tail, and open must not cut b and c. Method: commit a,
+/// b, c; flip the lowest bit of byte 2 of the length field of b's first
+/// record (length grows by 65536); open must fail and the file stay
+/// unchanged.
+#[test]
+fn torn_tail_length_field_bit_flip_is_damage() {
+    let (_dir, data_dir) = new_data_dir();
+    {
+        let db = open_at(&data_dir);
+        db.put(b"a", b"1").unwrap();
+        db.put(b"b", b"2").unwrap();
+        db.put(b"c", b"3").unwrap();
+    }
+    let path = last_segment(&data_dir);
+    let offsets = record_offsets(&path);
+    let mut data = std::fs::read(&path).unwrap();
+    data[offsets[offsets.len() / 3 + 1] + 2] ^= 0x01;
+    std::fs::write(&path, &data).unwrap();
+    let error = try_open_at(&data_dir).err().expect("must refuse");
+    assert!(error.contains("valid record"), "error: {error}");
+    assert_eq!(std::fs::read(&path).unwrap(), data, "bytes changed");
+}
+
+/// Q-55 rule 2. Goal: a hole (zeros the size of a record) followed by a valid
+/// record with a plausible LSN is refused. Method: commit a; append zeros,
+/// then a valid record whose LSN is the next one plus 1; open must fail and
+/// the file stay unchanged.
+#[test]
+fn torn_tail_hole_then_valid_record_is_damage() {
+    let (_dir, data_dir) = new_data_dir();
+    {
+        open_at(&data_dir).put(b"a", b"1").unwrap();
+    }
+    let path = last_segment(&data_dir);
+    let last = record_offsets(&path)
+        .last()
+        .map(|&at| {
+            interchangedb::wal::LogRecord::decode(&std::fs::read(&path).unwrap()[at..])
+                .unwrap()
+                .0
+                .lsn
+        })
+        .unwrap();
+    let mut record = interchangedb::wal::LogRecord::put(b"torn".to_vec(), b"tail-value".to_vec());
+    record.lsn = Lsn::new(last.0 + 2);
+    let mut tail = vec![0u8; record.encode().len() + 8];
+    tail.extend_from_slice(&record.encode());
+    append_tail(&data_dir, &tail);
+    let before = std::fs::read(&path).unwrap();
+    assert!(try_open_at(&data_dir).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before, "bytes changed");
+}
+
+/// Goal: a tail of zero bytes, as left by a file extended but not written.
+/// Method: 64 zero bytes (a zero length field is below the minimum size).
+#[test]
+fn torn_tail_shape_zero_block() {
+    assert_tail_shape_survives(&[0u8; 64]);
+}
+
+/// Goal: the torn tail sits in the last segment while an earlier segment
+/// exists. Method: the segment size is settable only inside the wal crate's
+/// own unit tests, so there is no cheap way to force a rotation from here.
+/// Instead the second segment is created by hand as an empty file, which is
+/// the state right after a rotation. Commit "a" (segment 0), add the empty
+/// segment 1, commit "b" (lands in segment 1), tear segment 1, reopen,
+/// commit "c", reopen.
+#[test]
+fn torn_tail_in_last_segment_with_earlier_segment() {
+    let (_dir, data_dir) = new_data_dir();
+    {
+        open_at(&data_dir).put(b"a", b"1").unwrap();
+    }
+    std::fs::write(data_dir.join("wal").join("00000001.wal"), b"").unwrap();
+    {
+        open_at(&data_dir).put(b"b", b"2").unwrap();
+    }
+    assert!(std::fs::metadata(last_segment(&data_dir)).unwrap().len() > 0);
+    append_tail(&data_dir, &sample_record_bytes()[..10]);
+    {
+        let db = open_at(&data_dir);
+        assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+        db.put(b"c", b"3").unwrap();
+    }
+    let db = open_at(&data_dir);
+    for (key, value) in [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")] {
+        assert_eq!(
+            db.get(key).unwrap(),
+            Some(value.to_vec()),
+            "commit {} lost",
+            String::from_utf8_lossy(key)
+        );
+    }
+}
+
+/// Goal: repeated tears. Method: commit a; tear; reopen; commit b; tear
+/// again; reopen; commit c; reopen. All three must be visible.
+#[test]
+fn torn_tail_two_rounds() {
+    let (_dir, data_dir) = new_data_dir();
+    {
+        open_at(&data_dir).put(b"a", b"1").unwrap();
+    }
+    append_tail(&data_dir, &sample_record_bytes()[..10]);
+    {
+        open_at(&data_dir).put(b"b", b"2").unwrap();
+    }
+    append_tail(&data_dir, &[0u8; 7]);
+    {
+        open_at(&data_dir).put(b"c", b"3").unwrap();
+    }
+    let db = open_at(&data_dir);
+    for (key, value) in [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")] {
+        assert_eq!(
+            db.get(key).unwrap(),
+            Some(value.to_vec()),
+            "commit {} lost",
+            String::from_utf8_lossy(key)
+        );
+    }
+}
+
+/// Byte offset of the start of every record in `path`.
+fn record_offsets(path: &std::path::Path) -> Vec<usize> {
+    let data = std::fs::read(path).unwrap();
+    let mut offsets = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let (_, consumed) = interchangedb::wal::LogRecord::decode(&data[at..]).unwrap();
+        offsets.push(at);
+        at += consumed;
+    }
+    offsets
+}
+
+/// Build a last segment holding commits a, b, c with the first record of
+/// the middle commit corrupted. Returns the path and the corrupted bytes.
+fn corrupt_middle_of_last_segment(data_dir: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
+    {
+        let db = open_at(data_dir);
+        db.put(b"a", b"1").unwrap();
+        db.put(b"b", b"2").unwrap();
+        db.put(b"c", b"3").unwrap();
+    }
+    let path = last_segment(data_dir);
+    let offsets = record_offsets(&path);
+    let mut data = std::fs::read(&path).unwrap();
+    data[offsets[offsets.len() / 3 + 1] + 6] ^= 0xFF; // inside record, past length field
+    std::fs::write(&path, &data).unwrap();
+    (path, data)
+}
+
+fn try_open_at(data_dir: &std::path::Path) -> Result<Db, String> {
+    Database::open(data_dir, LsmEngine::new(&data_dir.join("lsm")).unwrap())
+        .map_err(|e| e.to_string())
+}
+
+/// Negative space. Goal: corruption in the MIDDLE of the last segment, with
+/// valid records behind it, is not a torn tail: open must fail loudly.
+/// Method: commit a, b, c; corrupt b's first record; reopen. Q-55 contract
+/// (owner-approved): open returns the corruption error, which says the log
+/// is unchanged and that no override exists yet (Q-59). Valid records follow
+/// the bad one, so it is refused. Before Q-55 open succeeded
+/// and b and c vanished silently.
+#[test]
+fn torn_tail_midlog_corruption_last_segment_errors() {
+    let (_dir, data_dir) = new_data_dir();
+    corrupt_middle_of_last_segment(&data_dir);
+    let error = try_open_at(&data_dir)
+        .err()
+        .expect("corrupt middle must not open");
+    assert!(error.contains("Q-59"), "unexpected error: {error}");
+}
+
+/// Negative space. Goal: the failed open above must not repair anything: the
+/// valid records behind the corruption stay on disk. Method: same setup;
+/// attempt to open; the segment file must be byte-identical afterwards.
+#[test]
+fn torn_tail_midlog_corruption_keeps_bytes() {
+    let (_dir, data_dir) = new_data_dir();
+    let (path, data) = corrupt_middle_of_last_segment(&data_dir);
+    assert!(try_open_at(&data_dir).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), data, "segment bytes changed");
+}
+
+/// Negative space. Goal: corruption in the middle PLUS a torn tail is still
+/// corruption: the tear must not make the open truncate valid records.
+/// Method: corrupt b as above, then append a torn partial record; open must
+/// fail and the file stay byte-identical.
+#[test]
+fn torn_tail_midlog_corruption_then_torn_tail_errors() {
+    let (_dir, data_dir) = new_data_dir();
+    let (path, _) = corrupt_middle_of_last_segment(&data_dir);
+    append_tail(&data_dir, &sample_record_bytes()[..10]);
+    let data = std::fs::read(&path).unwrap();
+    assert!(try_open_at(&data_dir).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), data, "segment bytes changed");
+}
+
+/// Goal: a torn tail whose garbage holds a byte-for-byte copy of an OLDER
+/// valid record (LSN not above the last valid one) is still a torn tail and
+/// is truncated, not reported as corruption. Method: commit a, b; append 5
+/// bytes of 0xAB (invalid length field) then a copy of the first record in
+/// the file; reopen, commit c, reopen; a, b, c visible.
+#[test]
+fn torn_tail_garbage_with_older_record_copy_truncates() {
+    let (_dir, data_dir) = new_data_dir();
+    {
+        let db = open_at(&data_dir);
+        db.put(b"a", b"1").unwrap();
+        db.put(b"b", b"2").unwrap();
+    }
+    let path = last_segment(&data_dir);
+    let data = std::fs::read(&path).unwrap();
+    let (_, first_len) = interchangedb::wal::LogRecord::decode(&data).unwrap();
+    let mut tail = vec![0xABu8; 5];
+    tail.extend_from_slice(&data[..first_len]);
+    append_tail(&data_dir, &tail);
+    {
+        open_at(&data_dir).put(b"c", b"3").unwrap();
+    }
+    let db = open_at(&data_dir);
+    for (key, value) in [(b"a", b"1"), (b"b", b"2"), (b"c", b"3")] {
+        assert_eq!(db.get(key).unwrap(), Some(value.to_vec()));
+    }
+}
+
+/// Negative space. Goal: corruption in a NON-last segment is an error, not a
+/// silent skip. Method: commit a; add segment 1 holding commit b; flip a byte
+/// in segment 0; open must return Err. PINNED CURRENT BEHAVIOR
+/// (reader.rs: non-last segment invalid record yields StorageCorrupted).
+#[test]
+fn torn_tail_midlog_corruption_earlier_segment_errors() {
+    let (_dir, data_dir) = new_data_dir();
+    {
+        open_at(&data_dir).put(b"a", b"1").unwrap();
+    }
+    std::fs::write(data_dir.join("wal").join("00000001.wal"), b"").unwrap();
+    {
+        open_at(&data_dir).put(b"b", b"2").unwrap();
+    }
+    let first = data_dir.join("wal").join("00000000.wal");
+    let mut data = std::fs::read(&first).unwrap();
+    data[6] ^= 0xFF;
+    std::fs::write(&first, &data).unwrap();
+
+    let result = Database::open(&data_dir, LsmEngine::new(&data_dir.join("lsm")).unwrap());
+    assert!(result.is_err(), "corrupt earlier segment must not open");
+}
+
+// ---------------------------------------------------------------------------
 // Multi-op crash recovery
 // ---------------------------------------------------------------------------
 

@@ -11,3 +11,4 @@ Q-48	cargo test --features shuttle --test it shuttle_q48_flush_without_pin_pct -
 Q-51	cargo test --features shuttle --test it shuttle_q51_evict_vs_latch_holder_pct -j 2	400
 Q-49	cargo test --test it failed_flush_in_eviction_leaves_no_pin_and_loses_no_write -j 2	400
 Q-50	cargo test --features shuttle --test it bpm_delete_shuttle -j 2	400
+Q-55	cargo test --release --test it torn_tail -j 2	600

@@ -270,14 +270,17 @@ impl Wal {
         }
 
         let mut last_checkpoint = Lsn::INVALID;
-        for result in reader.scan_forward(Lsn::new(0)) {
-            match result {
-                Ok(record) => {
-                    if record.record_type() == LogRecordType::Checkpoint {
-                        last_checkpoint = record.lsn;
-                    }
-                }
-                Err(_) => break, // Truncated tail.
+        // NOTE (Q-55): a scan error is damage and fails the open. It used to
+        // be swallowed ("truncated tail"), from the time the reader returned
+        // an error for a torn tail; the reader now ends the log quietly at a
+        // torn tail and returns `Err` only for damage. This scan reads every
+        // segment, so it is also the read-only validation of the whole log
+        // (including LSN order across segment boundaries). It uses the
+        // validation scan: no record-count limit, bounded by segment bytes.
+        for result in reader.scan_for_validation() {
+            let record = result?;
+            if record.record_type() == LogRecordType::Checkpoint {
+                last_checkpoint = record.lsn;
             }
         }
 

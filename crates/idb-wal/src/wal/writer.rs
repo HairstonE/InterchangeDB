@@ -8,7 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
-use crate::common::Result;
+use crate::common::{Error, Result};
 use crate::wal::segment::{self, DEFAULT_MAX_SEGMENT_SIZE, MAX_SEGMENTS};
 use crate::wal::{LogRecord, Lsn};
 
@@ -63,54 +63,56 @@ impl WalWriter {
             return Self::create(wal_dir);
         }
 
-        // Find the highest LSN by scanning the last segment.
-        let (last_id, last_path) = segments.last().unwrap();
-        let last_data = std::fs::read(last_path)?;
-        let segment_size = last_data.len() as u64;
-
-        let mut highest_lsn: Option<Lsn> = None;
-        let mut offset = 0;
-        while offset < last_data.len() {
-            match LogRecord::decode(&last_data[offset..]) {
-                Ok((record, consumed)) => {
-                    highest_lsn = Some(record.lsn);
-                    offset += consumed;
-                }
-                Err(_) => {
-                    // Truncated tail — stop scanning.
-                    break;
-                }
-            }
+        // NOTE (Q-55): validate the whole log, read-only, before anything
+        // else, on every open, so a direct caller cannot append behind damage
+        // in an earlier segment. The pass goes through the reader: it refuses
+        // (error, nothing changed) on damage in an earlier segment, on LSN
+        // disorder across segments, and, through `check_torn_tail`, on damage
+        // in the last segment that is not a torn tail. It has no record-count
+        // limit (a long retained log must still open); it is bounded by the
+        // bytes in the segment files. Cost: one sequential read of the log,
+        // measured at 2.8 ms for a small clean log and about 110 ms per 64 MB.
+        // `Wal::open` then reads the log a second time in checkpoint
+        // discovery. Follow-up, not built: share one pass between the two.
+        for record in crate::wal::WalReader::open(wal_dir)?.scan_for_validation() {
+            record?;
         }
 
-        // Also scan earlier segments if the last segment was empty.
-        let next_lsn = match highest_lsn {
-            Some(lsn) => Lsn::new(lsn.0 + 1),
-            None => {
-                // Scan backwards through segments to find any LSN.
-                let mut found_lsn = None;
-                for (_, seg_path) in segments.iter().rev().skip(1) {
-                    let data = std::fs::read(seg_path)?;
-                    let mut off = 0;
-                    while off < data.len() {
-                        match LogRecord::decode(&data[off..]) {
-                            Ok((record, consumed)) => {
-                                found_lsn = Some(record.lsn);
-                                off += consumed;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if found_lsn.is_some() {
-                        break;
-                    }
-                }
-                match found_lsn {
-                    Some(lsn) => Lsn::new(lsn.0 + 1),
-                    None => Lsn::new(0),
-                }
-            }
-        };
+        // NOTE (Q-55): the last segment is read ONCE, here. Every decision
+        // below (is there a torn tail, where to cut, the next LSN) comes from
+        // this one buffer, and the buffer is classified by `check_torn_tail`
+        // before anything is cut. The validation pass above reads the files
+        // itself and only refuses; nothing the writer acts on comes from it.
+        let (last_id, last_path) = segments.last().unwrap();
+        let last_data = std::fs::read(last_path)?;
+        let (offset, next_lsn) =
+            match decide_last_segment(&last_data, *last_id, || highest_lsn_before_last(&segments))?
+            {
+                LastSegment::Clean { next_lsn } => (last_data.len(), next_lsn),
+                LastSegment::Cut { offset, next_lsn } => (offset, next_lsn),
+            };
+
+        // NOTE (Q-55): cut a torn tail off before appending. Otherwise new
+        // commits land behind the torn bytes and the reader never replays
+        // them. The cut is the only write open ever makes to the log; the
+        // read-only validation pass above has already refused anything that
+        // is not a torn tail.
+        if offset < last_data.len() {
+            // Recovery is never silent about discarded bytes.
+            let _ = writeln!(
+                std::io::stderr(),
+                "WAL recovery: segment {} cut at byte {}, {} bytes discarded",
+                last_id,
+                offset,
+                last_data.len() - offset
+            );
+            let file = OpenOptions::new().write(true).open(last_path)?;
+            file.set_len(offset as u64)?;
+            file.sync_all()?;
+            // Truncating changes no directory entry, so no directory fsync.
+        }
+        let segment_size = offset as u64;
+        assert_eq!(segment_size, std::fs::metadata(last_path)?.len());
 
         // Open the last segment for append.
         let file = OpenOptions::new().append(true).open(last_path)?;
@@ -131,8 +133,15 @@ impl WalWriter {
     /// The record's `lsn` field is set by this method. Returns the assigned LSN.
     /// The record is buffered — call `sync()` to ensure durability.
     pub fn append(&mut self, record: &mut LogRecord) -> Result<Lsn> {
-        // Assign LSN.
+        // Assign LSN. NOTE (Q-55): `Lsn::INVALID` (u64::MAX) is reserved and
+        // the reader rejects a record that carries it, so the last usable LSN
+        // is u64::MAX - 1. Refuse before anything is written or changed.
         let lsn = self.next_lsn;
+        if !lsn.is_valid() {
+            return Err(Error::Io(std::io::Error::other(
+                "log sequence numbers are exhausted",
+            )));
+        }
         record.lsn = lsn;
         self.next_lsn = Lsn::new(lsn.0 + 1);
 
@@ -226,10 +235,151 @@ impl WalWriter {
     }
 }
 
+/// What to do with the last segment, decided from one buffer.
+#[derive(Debug, PartialEq, Eq)]
+enum LastSegment {
+    /// Every byte is a valid record; append after them.
+    Clean { next_lsn: Lsn },
+    /// A torn tail starts at `offset`; cut there, then append.
+    Cut { offset: usize, next_lsn: Lsn },
+}
+
+/// Decode `data` (the whole last segment) forward, then classify the first
+/// invalid record with `check_torn_tail` on the SAME buffer: torn tail gives
+/// `Cut`, damage gives an error. `earlier_lsn` is only called when the buffer
+/// holds no valid record. A record with `Lsn::INVALID` or an LSN that does
+/// not increase is invalid at its offset, as in the reader.
+fn decide_last_segment(
+    data: &[u8],
+    segment_id: u64,
+    earlier_lsn: impl FnOnce() -> Result<Option<Lsn>>,
+) -> Result<LastSegment> {
+    let mut highest_lsn: Option<Lsn> = None;
+    let mut offset = 0;
+    while offset < data.len() {
+        match LogRecord::decode(&data[offset..]) {
+            Ok((record, consumed))
+                if record.lsn.is_valid() && highest_lsn.is_none_or(|h| record.lsn > h) =>
+            {
+                highest_lsn = Some(record.lsn);
+                offset += consumed;
+            }
+            _ => break,
+        }
+    }
+    let last_lsn = match highest_lsn {
+        Some(lsn) => Some(lsn),
+        None => earlier_lsn()?,
+    };
+    let next_lsn = last_lsn.map_or(Lsn::new(0), |lsn| Lsn::new(lsn.0 + 1));
+    if offset == data.len() {
+        return Ok(LastSegment::Clean { next_lsn });
+    }
+    crate::wal::reader::check_torn_tail(data, offset, last_lsn, segment_id)?;
+    Ok(LastSegment::Cut { offset, next_lsn })
+}
+
+/// Highest LSN in the nearest earlier segment that holds a valid record.
+fn highest_lsn_before_last(segments: &[(u64, PathBuf)]) -> Result<Option<Lsn>> {
+    for (_, seg_path) in segments.iter().rev().skip(1) {
+        let data = std::fs::read(seg_path)?;
+        let mut found_lsn: Option<Lsn> = None;
+        let mut off = 0;
+        while off < data.len() {
+            match LogRecord::decode(&data[off..]) {
+                Ok((record, consumed))
+                    if record.lsn.is_valid() && found_lsn.is_none_or(|l| record.lsn > l) =>
+                {
+                    found_lsn = Some(record.lsn);
+                    off += consumed;
+                }
+                _ => break,
+            }
+        }
+        if found_lsn.is_some() {
+            return Ok(found_lsn);
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wal::record::LogPayload;
+
+    fn commit_at(lsn: u64) -> Vec<u8> {
+        let mut record = LogRecord::commit(7, Lsn::INVALID, 7);
+        record.lsn = Lsn::new(lsn);
+        record.encode()
+    }
+
+    /// Q-55. Goal: the writer never assigns the reserved `Lsn::INVALID`.
+    /// Method: a hand-built segment whose last record has LSN u64::MAX - 2;
+    /// open resumes at u64::MAX - 1, which is the last usable LSN and
+    /// succeeds; the next append (next LSN u64::MAX) returns an error and the
+    /// file does not change.
+    #[test]
+    fn append_refuses_the_reserved_lsn() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("wal");
+        std::fs::create_dir_all(&wal_dir).unwrap();
+        let path = wal_dir.join("00000000.wal");
+        std::fs::write(&path, commit_at(u64::MAX - 2)).unwrap();
+
+        let mut writer = WalWriter::open(&wal_dir).unwrap();
+        assert_eq!(writer.next_lsn(), Lsn::new(u64::MAX - 1));
+        let mut last = LogRecord::commit(7, Lsn::INVALID, 7);
+        assert_eq!(writer.append(&mut last).unwrap(), Lsn::new(u64::MAX - 1));
+        writer.sync().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+
+        let mut refused = LogRecord::commit(7, Lsn::INVALID, 7);
+        assert!(writer.append(&mut refused).is_err());
+        assert_eq!(refused.lsn, Lsn::INVALID, "record was assigned an LSN");
+        writer.sync().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+    }
+
+    /// Q-55. Goal: the cut decision is made from one buffer, with the torn
+    /// tail classified on that buffer. Method: `decide_last_segment` on a
+    /// clean buffer (Clean), a torn buffer (Cut at the end of the valid
+    /// records), a full-length record with a wrong CRC (error), and an empty
+    /// buffer (next LSN from the earlier-segment closure).
+    #[test]
+    fn decide_last_segment_clean_torn_damaged_empty() {
+        let mut clean = commit_at(0);
+        clean.extend_from_slice(&commit_at(1));
+        assert_eq!(
+            decide_last_segment(&clean, 0, || Ok(None)).unwrap(),
+            LastSegment::Clean {
+                next_lsn: Lsn::new(2)
+            }
+        );
+
+        let mut torn = clean.clone();
+        torn.extend_from_slice(&commit_at(2)[..10]);
+        assert_eq!(
+            decide_last_segment(&torn, 0, || Ok(None)).unwrap(),
+            LastSegment::Cut {
+                offset: clean.len(),
+                next_lsn: Lsn::new(2)
+            }
+        );
+
+        let mut damaged = clean.clone();
+        let mut bad = commit_at(2);
+        *bad.last_mut().unwrap() ^= 0xFF;
+        damaged.extend_from_slice(&bad);
+        assert!(decide_last_segment(&damaged, 0, || Ok(None)).is_err());
+
+        assert_eq!(
+            decide_last_segment(&[], 1, || Ok(Some(Lsn::new(41)))).unwrap(),
+            LastSegment::Clean {
+                next_lsn: Lsn::new(42)
+            }
+        );
+    }
 
     #[test]
     fn create_and_append() {

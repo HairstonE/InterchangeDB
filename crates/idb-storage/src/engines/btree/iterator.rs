@@ -71,9 +71,6 @@ use super::page_layout::EncodedLeaf;
 use super::tree::BTree;
 use crate::storage::page::PageHeader;
 
-/// Safety bound on maximum pages visited during a single scan.
-const MAX_SCAN_PAGES: usize = 10_000;
-
 /// Safety bound on *consecutive* re-seeks with no progress (no entry
 /// yielded) in between. Each re-seek is cheap (one root-to-leaf descent),
 /// and a live tree under realistic concurrent churn resolves in a handful
@@ -177,18 +174,28 @@ impl<'a> BTreeScanIterator<'a> {
     /// tombstone/sibling pointer, or live keys that don't continue past
     /// `last_yielded_key`) is treated as a broken chain link, not a hard
     /// failure — `reseek()` recovers by re-descending from the root. Only
-    /// a genuine BPM error, or exceeding `MAX_SCAN_PAGES`/`MAX_RESEEKS`,
+    /// a genuine BPM error, or visiting more pages than the file holds (`disk_page_count()`), or exceeding `MAX_RESEEKS`,
     /// ends the scan.
     fn load_next_page(&mut self) -> Result<()> {
         debug_assert!(self.current_page_id != PageId::INVALID);
         debug_assert!(!self.done);
 
-        // Safety bound: prevent infinite scans.
-        if self.pages_visited >= MAX_SCAN_PAGES {
+        // Safety bound: prevent infinite scans. A healthy chain visits each
+        // page of the file at most once, so more visits than the file has
+        // pages means a cycle. Read live at each check, so a tree that grows
+        // during the scan raises the bound with it.
+        // NOTE (Q-66): `pages_visited` counts only pages that passed
+        // validation (it is bumped after the `chain_broken` early return) and
+        // `reseek()` does not reset it. A page re-visited after a re-seek
+        // counts again, so a scan visits at most (distinct leaves + re-seeks)
+        // pages. The file also holds the header and every internal page, which
+        // a scan never visits, so the bound is loose by at least that much.
+        let pages_in_file = self.bpm.disk_page_count() as usize;
+        if self.pages_visited >= pages_in_file {
             self.done = true;
             return Err(Error::StorageCorrupted(format!(
-                "Scan exceeded {} pages",
-                MAX_SCAN_PAGES
+                "Scan visited {} pages but the file holds {}",
+                self.pages_visited, pages_in_file
             )));
         }
 

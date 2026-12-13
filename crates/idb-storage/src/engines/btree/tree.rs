@@ -1482,9 +1482,16 @@ impl<'a> BTree<'a> {
 
         let mut current = first;
         let mut count = 0;
-        let max_leaves = 10_000;
-
-        while current != PageId::INVALID && count < max_leaves {
+        while current != PageId::INVALID {
+            // A healthy chain visits each page of the file at most once.
+            // Read live at each check, so a tree that grows during the count
+            // raises the bound with it.
+            let pages_in_file = self.bpm.disk_page_count() as usize;
+            if count >= pages_in_file {
+                return Err(Error::StorageCorrupted(format!(
+                    "leaf chain visited {count} pages but the file holds {pages_in_file}"
+                )));
+            }
             let leaf = self.read_leaf(current)?;
             count += 1;
             current = leaf.next_page_id;

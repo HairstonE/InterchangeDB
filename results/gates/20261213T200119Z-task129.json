@@ -1,0 +1,171 @@
+{
+  "task": 129,
+  "message": "Q-76: deleting the last row keeps the root leaf, so the next insert reuses it",
+  "parent": "75b7ad9c731cbb6c1a90c29c00cffc5267ea95d6",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-storage/src/engines/btree/tree.rs",
+    "teeth/guards.tsv",
+    "teeth/patches/Q-76.patch",
+    "tests/it/btree_overwrite_growth_test.rs",
+    "tests/it/main.rs"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.9,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 20.3,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 95.0,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 409.1,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 464.3,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "pass",
+      "seconds": 416.6,
+      "command": "cargo test --release --features shuttle --test it shuttle -j 2"
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 396.3,
+      "command": "teeth/run.sh Q-40; teeth/run.sh Q-37; teeth/run.sh Q-30; teeth/run.sh Q-35; teeth/run.sh Q-36; teeth/run.sh Q-46; teeth/run.sh Q-47; teeth/run.sh Q-48; teeth/run.sh Q-51; teeth/run.sh Q-49; teeth/run.sh Q-50; teeth/run.sh Q-76"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 1803.5,
+  "started_at": "2026-12-13T20:01:19Z",
+  "finished_at": "2026-12-13T20:31:39Z",
+  "diff_stat": {
+    "files": 5,
+    "insertions": 844,
+    "deletions": 9
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-13T20:00:31+00:00",
+      "to": "2026-12-13T20:31:39+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 24,
+          "output": 6929,
+          "cache_write_5m": 0,
+          "cache_write_1h": 14745,
+          "cache_read": 2763076,
+          "responses": 10,
+          "usd": 1.0658872000000001
+        },
+        "claude-sonnet-5-5": {
+          "input": 84,
+          "output": 16742,
+          "cache_write_5m": 33993,
+          "cache_write_1h": 0,
+          "cache_read": 5611155,
+          "responses": 40,
+          "usd": 0.813686
+        }
+      },
+      "usd": 1.8795732000000003
+    },
+    "droid": {
+      "runs": 2,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 420,
+          "output": 12619,
+          "cache_write_5m": 164850,
+          "cache_write_1h": 0,
+          "cache_read": 1005277,
+          "runs": 2,
+          "factory_credits": 255884,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 255884
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 1.8795732000000003,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-storage/src/engines/btree/tree.rs",
+        "line": 168,
+        "summary": "`is_empty()` now requires two buffer frames even when checking a healthy, nonempty tree.",
+        "failure_scenario": "Create and flush a one-row tree, then reopen it with a one-frame buffer pool and call `is_empty()`. The old code returned `Ok(false)` from the header alone; the new code pins the header while fetching the root and returns `NoFreeFrames`."
+      },
+      {
+        "severity": "minor",
+        "file": "tests/it/btree_overwrite_growth_test.rs",
+        "line": 664,
+        "summary": "The empty-root regression test can fail solely because the runner was paused.",
+        "failure_scenario": "If a CI worker is descheduled for more than one second after the timer starts, a correct scan can return no rows and still fail the elapsed-time assertion."
+      },
+      {
+        "severity": "minor",
+        "file": "tests/it/btree_overwrite_growth_test.rs",
+        "line": 757,
+        "summary": "The stale-link tests check the forward link but do not verify that the backward link is cleared.",
+        "failure_scenario": "If deletion stops clearing `prev_page_id`, an older root with a stale backward link retains it after the last key is deleted. The fixture only sets `next_page_id`, and the leaf count and scan only follow forward links, so the tests still pass."
+      }
+    ],
+    "droid_file": "results/droid/20261213T200141Z-task129-review.json",
+    "factory_credits": 133848
+  }
+}

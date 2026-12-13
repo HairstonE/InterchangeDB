@@ -15,3 +15,4 @@ Q-54	cargo test --release --test it q54_ -j 2	600
 Q-55	cargo test --release --test it torn_tail -j 2	600
 Q-53	cargo test --release --test it q53_ -j 2	600
 Q-66	cargo test --release --test it q66_ -j 2	600
+Q-76	cargo test --test it q76_ -j 2	600

@@ -161,8 +161,34 @@ impl<'a> BTree<'a> {
     }
 
     /// Check if the tree is empty.
+    ///
+    /// NOTE: Q-76 spike R1. A root that is a physically empty leaf also counts
+    /// as empty, because delete keeps that leaf as the root.
     pub fn is_empty(&self) -> Result<bool> {
-        Ok(self.get_root_page_id()?.is_none())
+        let Some(root_guard) = self.get_root_read_guard()? else {
+            return Ok(true);
+        };
+        let data = root_guard.as_slice();
+        // Verify the checksum before trusting the node-type byte: a torn
+        // root with a zeroed type byte would otherwise read as a non-leaf.
+        // No zero special case, unlike `decode_leaf_node`: a valid page can
+        // have a CRC of exactly zero, and a torn page that zeroed the stored
+        // checksum has a non-zero computed one, so `stored != computed` alone
+        // catches both.
+        let stored_checksum = u32::from_le_bytes([
+            data[PageHeader::OFFSET_CHECKSUM],
+            data[PageHeader::OFFSET_CHECKSUM + 1],
+            data[PageHeader::OFFSET_CHECKSUM + 2],
+            data[PageHeader::OFFSET_CHECKSUM + 3],
+        ]);
+        if stored_checksum != PageHeader::compute_checksum(data) {
+            return Err(Error::StorageCorrupted(format!(
+                "root page {} checksum mismatch (stored {stored_checksum})",
+                root_guard.page_id().0
+            )));
+        }
+        Ok(data[PageHeader::SIZE] == NodeType::Leaf as u8
+            && decode_leaf_node(data).physical_size() == 0)
     }
 
     // =========================================================================
@@ -637,18 +663,20 @@ impl<'a> BTree<'a> {
         }
 
         let underflowed = leaf.has_underflowed();
+        // NOTE: Q-76 spike R1. A root leaf (write_set empty) that empties stays
+        // the root, so a root leaf has no siblings: clear its links in the same
+        // write, so a file written by older code with stale links scans empty.
+        if ctx.write_set.is_empty() && leaf.physical_size() == 0 {
+            leaf.next_page_id = PageId::INVALID;
+            leaf.prev_page_id = PageId::INVALID;
+        }
         encode_leaf_node(&leaf, leaf_guard.as_mut_slice());
 
         // Root leaf (write_set empty) is allowed to underflow.
+        // NOTE: Q-76 spike R1. An emptied root leaf stays the root (the header
+        // keeps pointing at it) so the next insert reuses the page instead of
+        // allocating a new root leaf. Readers already handle an empty leaf.
         if ctx.write_set.is_empty() {
-            // Check if root leaf is now physically empty.
-            if leaf.physical_size() == 0 {
-                if let Some(mut header_guard) = ctx.header_guard.take() {
-                    let mut header = BTreeHeaderPage::decode(header_guard.as_slice());
-                    header.root_page_id = PageId::INVALID;
-                    header.encode(header_guard.as_mut_slice());
-                }
-            }
             return Ok(true);
         }
 
@@ -1514,6 +1542,7 @@ impl<'a> BTree<'a> {
     /// boolean, never a root-page latch, so this gap doesn't apply to it.
     /// Every caller that *does* need to lock the root uses
     /// `get_root_read_guard` instead (Q-40).
+    #[cfg(test)]
     fn get_root_page_id(&self) -> Result<Option<PageId>> {
         let guard = self.bpm.fetch_page_read(self.header_page_id)?;
         let header = BTreeHeaderPage::decode(guard.as_slice());

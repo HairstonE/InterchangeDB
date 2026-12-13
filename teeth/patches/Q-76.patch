@@ -1,0 +1,18 @@
+diff --git i/crates/idb-storage/src/engines/btree/tree.rs w/crates/idb-storage/src/engines/btree/tree.rs
+index a0df6df..0619ee0 100644
+--- i/crates/idb-storage/src/engines/btree/tree.rs
++++ w/crates/idb-storage/src/engines/btree/tree.rs
+@@ -652,6 +652,13 @@ impl<'a> BTree<'a> {
+         // keeps pointing at it) so the next insert reuses the page instead of
+         // allocating a new root leaf. Readers already handle an empty leaf.
+         if ctx.write_set.is_empty() {
++            if leaf.physical_size() == 0 {
++                if let Some(mut header_guard) = ctx.header_guard.take() {
++                    let mut header = BTreeHeaderPage::decode(header_guard.as_slice());
++                    header.root_page_id = PageId::INVALID;
++                    header.encode(header_guard.as_mut_slice());
++                }
++            }
+             return Ok(true);
+         }
+ 

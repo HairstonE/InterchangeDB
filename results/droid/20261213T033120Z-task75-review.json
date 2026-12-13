@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-13T03:31:20Z",
+  "finished_at": "2026-12-13T03:33:08Z",
+  "model": "gpt-6.2-sol",
+  "task": 75,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 106278,
+    "num_turns": 60,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"major\",\n      \"file\": \"teeth/patches/Q-53.patch\",\n      \"line\": 8,\n      \"summary\": \"The planted patch removes the path recorder and failpoint along with the sync, so the guard does not establish that it detects a missing directory fsync.\",\n      \"failure_scenario\": \"Delete only `.sync_all()` from the Unix `sync_directory` helper, leaving the directory open and the WAL wrapper intact. The path assertions still see every expected entry, and the injected failures still abort. The Q-53 tests pass even though a power cut can again lose a newly created segment.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-storage/src/engines/lsm/mod.rs\",\n      \"line\": 95,\n      \"summary\": \"LSM recovery silently skips SSTables that the manifest lists but that are missing from disk.\",\n      \"failure_scenario\": \"Compaction renames a replacement SSTable, ignores a directory fsync failure, and durably updates the manifest to replace its inputs. If power fails before the rename is durable, reopening the engine skips the missing replacement and returns success even though keys from the retired inputs are no longer visible.\"\n    }\n  ]\n}",
+    "session_id": "ea6e88dd-21dd-4cb5-85cd-0079906a2be8",
+    "usage": {
+      "input_tokens": 200,
+      "output_tokens": 7337,
+      "cache_read_input_tokens": 491334,
+      "cache_creation_input_tokens": 81886,
+      "factory_credits": 131052,
+      "thinking_tokens": 4902,
+      "ttft_ms": 1466.9
+    }
+  }
+}

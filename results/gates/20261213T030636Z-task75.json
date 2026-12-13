@@ -1,0 +1,168 @@
+{
+  "task": 75,
+  "message": "Q-53: the log directory is synced on open and on rotation, and a failed directory sync aborts the process",
+  "parent": "e70d2065432f20ab0c496ad12cc1d4865d33e182",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-core/src/common/fs.rs",
+    "crates/idb-core/src/common/mod.rs",
+    "crates/idb-storage/src/engines/lsm/sstable.rs",
+    "crates/idb-wal/src/wal/mod.rs",
+    "crates/idb-wal/src/wal/writer.rs",
+    "teeth/guards.tsv",
+    "teeth/patches/Q-53.patch",
+    "tests/it/wal_commit_failure_test.rs",
+    "tests/it/wal_test.rs"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 0.9,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 14.2,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 261.2,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 438.3,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 754.5,
+      "command": "teeth/run.sh Q-40; teeth/run.sh Q-37; teeth/run.sh Q-30; teeth/run.sh Q-35; teeth/run.sh Q-36; teeth/run.sh Q-46; teeth/run.sh Q-47; teeth/run.sh Q-48; teeth/run.sh Q-51; teeth/run.sh Q-49; teeth/run.sh Q-50; teeth/run.sh Q-54; teeth/run.sh Q-55; teeth/run.sh Q-53"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 105.5,
+      "command": "droid exec (blind review)"
+    }
+  ],
+  "seconds_total": 1574.7,
+  "started_at": "2026-12-13T03:06:36Z",
+  "finished_at": "2026-12-13T03:33:08Z",
+  "diff_stat": {
+    "files": 9,
+    "insertions": 663,
+    "deletions": 24
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-13T02:51:17+00:00",
+      "to": "2026-12-13T03:33:08+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 58,
+          "output": 13328,
+          "cache_write_5m": 0,
+          "cache_write_1h": 23304,
+          "cache_read": 4640364,
+          "responses": 22,
+          "usd": 1.8345208
+        },
+        "claude-sonnet-5-5": {
+          "input": 68,
+          "output": 18075,
+          "cache_write_5m": 30532,
+          "cache_write_1h": 0,
+          "cache_read": 9192573,
+          "responses": 31,
+          "usd": 1.1764733
+        }
+      },
+      "usd": 3.0109941
+    },
+    "droid": {
+      "runs": 3,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 800,
+          "output": 24531,
+          "cache_write_5m": 294791,
+          "cache_write_1h": 0,
+          "cache_read": 2704626,
+          "runs": 3,
+          "factory_credits": 501758,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 501758
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 3.0109941,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "major",
+        "file": "teeth/patches/Q-53.patch",
+        "line": 8,
+        "summary": "The planted patch removes the path recorder and failpoint along with the sync, so the guard does not establish that it detects a missing directory fsync.",
+        "failure_scenario": "Delete only `.sync_all()` from the Unix `sync_directory` helper, leaving the directory open and the WAL wrapper intact. The path assertions still see every expected entry, and the injected failures still abort. The Q-53 tests pass even though a power cut can again lose a newly created segment."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-storage/src/engines/lsm/mod.rs",
+        "line": 95,
+        "summary": "LSM recovery silently skips SSTables that the manifest lists but that are missing from disk.",
+        "failure_scenario": "Compaction renames a replacement SSTable, ignores a directory fsync failure, and durably updates the manifest to replace its inputs. If power fails before the rename is durable, reopening the engine skips the missing replacement and returns success even though keys from the retired inputs are no longer visible."
+      }
+    ],
+    "droid_file": "results/droid/20261213T033120Z-task75-review.json",
+    "factory_credits": 131052
+  }
+}

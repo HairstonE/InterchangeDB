@@ -10,7 +10,7 @@
 
 use interchangedb::database::Database;
 use interchangedb::engines::lsm::LsmEngine;
-use interchangedb::wal::{LogPayload, Lsn, SyncMode, WalReader};
+use interchangedb::wal::{LogPayload, LogRecord, Lsn, SyncMode, WalReader, WalWriter};
 use tempfile::tempdir;
 
 // ---------------------------------------------------------------------------
@@ -1343,4 +1343,162 @@ fn nosync_data_survives_clean_reopen() {
         assert_eq!(db.get(b"k1").unwrap(), None);
         assert_eq!(db.get(b"k2").unwrap(), Some(b"v2".to_vec()));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Q-53, verification path 5 (crash recovery). A new segment's directory entry
+// is lost on power cut unless the WAL directory is fsynced. There is no
+// file-system seam to drop unsynced entries, so HOW: we count directory
+// fsyncs on the writer. This proves the call happens (one per segment
+// creation, one per rotation, none under NoSync), not the crash behavior.
+// Rotation is driven by real 60 KB records across the 16 MB segment limit;
+// no record is ever synced, so the only fsyncs are the directory ones.
+// ---------------------------------------------------------------------------
+
+fn append_until_segments(writer: &mut WalWriter, wal_dir: &std::path::Path, want: usize) {
+    let value = vec![7u8; 60_000];
+    // 16 MB / ~60 KB is ~280 records per segment; bound the loop at 3x that.
+    for i in 0..(want * 840) {
+        let mut record = LogRecord::put(i.to_le_bytes().to_vec(), value.clone());
+        writer.append(&mut record).unwrap();
+        if std::fs::read_dir(wal_dir).unwrap().count() >= want {
+            return;
+        }
+    }
+    panic!("never reached {want} segments");
+}
+
+/// The open-time syncs are a multiset: their order is not part of the
+/// contract. `synced` must start with `open_time` in any order, then continue
+/// with exactly `after`, in order.
+fn assert_syncs(
+    synced: &[std::path::PathBuf],
+    open_time: &[&std::path::PathBuf],
+    after: &[&std::path::PathBuf],
+) {
+    assert_eq!(synced.len(), open_time.len() + after.len(), "{synced:?}");
+    let mut actual: Vec<_> = synced[..open_time.len()].iter().collect();
+    let mut expected = open_time.to_vec();
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected, "open-time syncs");
+    let rest: Vec<_> = synced[open_time.len()..].iter().collect();
+    assert_eq!(rest, after, "syncs after open");
+}
+
+#[test]
+fn q53_wal_directory_is_synced_on_segment_creation_and_rotation() {
+    let dir = tempdir().unwrap();
+    // The WAL sits at `<data directory>/wal`: the data directory `t` and its
+    // parent `g` are named by canonical path; the WAL directory `w` is named
+    // exactly as the caller gave it.
+    let t = dir.path().canonicalize().unwrap();
+    let g = t.parent().unwrap().to_path_buf();
+    let w = dir.path().join("wal");
+
+    // Fresh create: the data directory's parent, the data directory, the WAL
+    // directory, and the first segment's entry (the WAL directory again).
+    let mut writer = WalWriter::create(&w).unwrap();
+    assert_syncs(writer.dir_sync_paths(), &[&g, &t, &w, &w], &[]);
+
+    // Each rotation syncs the WAL directory once, after creating the segment.
+    append_until_segments(&mut writer, &w, 3);
+    assert_syncs(writer.dir_sync_paths(), &[&g, &t, &w, &w], &[&w, &w]);
+    drop(writer);
+
+    // Every Durable open syncs all three, even when it created nothing (a
+    // crash may have lost an earlier sync).
+    let reopened = WalWriter::open(&w).unwrap();
+    assert_syncs(reopened.dir_sync_paths(), &[&g, &t, &w], &[]);
+
+    // Opening an empty WAL creates the first segment: the returned writer
+    // reports every sync of that open, not only the segment's. The path goes
+    // through `..`: the holder directory is canonical (`t`), the WAL directory
+    // is as given.
+    let fresh = t.join("elsewhere").join("..").join("fresh");
+    let fresh_open = WalWriter::open(&fresh).unwrap();
+    assert_syncs(fresh_open.dir_sync_paths(), &[&g, &t, &fresh, &fresh], &[]);
+}
+
+/// A WAL directory that is a symbolic link: the directory holding the link
+/// (`t`) and its parent are synced, not the link target's parent.
+#[cfg(unix)]
+#[test]
+fn q53_symlinked_wal_directory_syncs_the_directory_holding_the_link() {
+    let dir = tempdir().unwrap();
+    let t = dir.path().canonicalize().unwrap();
+    let g = t.parent().unwrap().to_path_buf();
+    let target = t.join("other").join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = t.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let writer = WalWriter::create(&link).unwrap();
+    assert_syncs(writer.dir_sync_paths(), &[&g, &t, &link, &link], &[]);
+    assert!(
+        !writer.dir_sync_paths().contains(&t.join("other")),
+        "the link target's parent is not ours to sync"
+    );
+    // The segment is in the target: the link was used as given.
+    assert!(target.join("00000000.wal").exists());
+}
+
+/// `create` on a WAL directory that already holds a segment returns an error
+/// naming it, and leaves the existing segment's bytes unchanged.
+#[test]
+fn q53_create_on_an_existing_wal_returns_an_error_and_keeps_the_segment() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    let mut writer = WalWriter::create(&wal_dir).unwrap();
+    writer
+        .append(&mut LogRecord::put(b"k".to_vec(), b"v".to_vec()))
+        .unwrap();
+    writer.sync().unwrap();
+    drop(writer);
+    let segment = wal_dir.join("00000000.wal");
+    let before = std::fs::read(&segment).unwrap();
+    assert!(!before.is_empty());
+
+    let error = WalWriter::create_with_sync_mode(&wal_dir, SyncMode::NoSync)
+        .err()
+        .expect("create must fail");
+    assert!(
+        error.to_string().contains("00000000.wal"),
+        "the error must name the path: {error}"
+    );
+    assert_eq!(std::fs::read(&segment).unwrap(), before);
+}
+
+/// A dangling symbolic link at the first segment's name: discovery skips it,
+/// so the open tries to create the segment. Creation must fail with an error
+/// and must not create anything at the link's target.
+#[cfg(unix)]
+#[test]
+fn q53_open_refuses_a_dangling_link_at_the_segment_name() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    std::fs::create_dir_all(&wal_dir).unwrap();
+    let target = dir.path().join("nowhere");
+    let link = wal_dir.join("00000000.wal");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let error = WalWriter::open(&wal_dir).err().expect("open must fail");
+    assert!(
+        error.to_string().contains("00000000.wal"),
+        "the error must name the path: {error}"
+    );
+    assert!(!target.exists(), "creation followed the link");
+}
+
+#[test]
+fn q53_nosync_wal_never_syncs_the_directory() {
+    let dir = tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+
+    let mut writer = WalWriter::create_with_sync_mode(&wal_dir, SyncMode::NoSync).unwrap();
+    append_until_segments(&mut writer, &wal_dir, 2);
+    assert!(
+        writer.dir_sync_paths().is_empty(),
+        "NoSync must issue no sync syscall"
+    );
 }

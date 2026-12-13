@@ -20,6 +20,7 @@ pub enum WalFailpoint {
     Sync,
     Append,
     RotationSync,
+    DirSync,
 }
 
 /// Longest the fatal exit waits for its stderr line before aborting anyway.
@@ -35,7 +36,7 @@ pub mod writer;
 pub use lsn::Lsn;
 pub use reader::WalReader;
 pub use record::{LogPayload, LogRecord, LogRecordType};
-pub use writer::WalWriter;
+pub use writer::{arm_open_dir_sync_failure, WalWriter};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -116,7 +117,7 @@ impl Wal {
 
     /// Open or create a WAL with an explicit [`SyncMode`].
     pub fn open_with_sync_mode(wal_dir: &Path, sync_mode: SyncMode) -> Result<Self> {
-        let writer = WalWriter::open(wal_dir)?;
+        let writer = WalWriter::open_with_sync_mode(wal_dir, sync_mode)?;
 
         // Scan for the last checkpoint LSN.
         let last_checkpoint_lsn = Self::find_last_checkpoint(wal_dir)?;
@@ -147,6 +148,8 @@ impl Wal {
             WalFailpoint::Append => self.fail_next_append.store(true, Ordering::SeqCst),
             // The next segment rotation's fsync fails.
             WalFailpoint::RotationSync => self.writer.lock().arm_rotation_sync_failure(),
+            // The next rotation's directory fsync fails.
+            WalFailpoint::DirSync => self.writer.lock().arm_dir_sync_failure(),
         }
     }
 

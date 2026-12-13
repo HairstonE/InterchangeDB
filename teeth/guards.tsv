@@ -13,3 +13,4 @@ Q-49	cargo test --test it failed_flush_in_eviction_leaves_no_pin_and_loses_no_wr
 Q-50	cargo test --features shuttle --test it bpm_delete_shuttle -j 2	400
 Q-54	cargo test --release --test it q54_ -j 2	600
 Q-55	cargo test --release --test it torn_tail -j 2	600
+Q-53	cargo test --release --test it q53_ -j 2	600

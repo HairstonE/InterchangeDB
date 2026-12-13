@@ -8,6 +8,7 @@
 pub mod config;
 pub mod error;
 mod frame_id;
+pub mod fs;
 mod page_id;
 
 pub mod ids;

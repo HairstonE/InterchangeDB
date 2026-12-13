@@ -1,0 +1,19 @@
+diff --git a/crates/idb-wal/src/wal/writer.rs b/crates/idb-wal/src/wal/writer.rs
+--- a/crates/idb-wal/src/wal/writer.rs
++++ b/crates/idb-wal/src/wal/writer.rs
+@@ -94,7 +94,6 @@ fn create_wal_dir(wal_dir: &Path, sync_mode: SyncMode, dir_syncs: &mut Vec<PathB
+         // The root has no parent and is its own.
+         let holder_parent = holder.parent().unwrap_or(&holder);
+         for dir in [holder_parent, holder.as_path(), wal_dir] {
+-            sync_dir_or_die(dir, dir_syncs, take_open_failpoint());
+         }
+     }
+     Ok(())
+@@ -132,7 +131,6 @@ fn create_segment_file(
+         })?;
+     if sync_mode == SyncMode::Durable {
+         assert_eq!(file.metadata()?.len(), 0, "a new segment must be empty");
+-        sync_dir_or_die(wal_dir, dir_syncs, inject());
+     }
+     Ok(file)
+ }

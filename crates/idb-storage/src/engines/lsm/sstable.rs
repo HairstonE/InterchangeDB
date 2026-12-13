@@ -321,9 +321,7 @@ pub fn write_sstable(
     // durable on POSIX. Failure here doesn't roll back — the file is
     // already at its final path with valid, fsync'd contents.
     if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        let _ = crate::common::fs::sync_directory(parent);
     }
 
     Ok(Some(SSTableMeta {

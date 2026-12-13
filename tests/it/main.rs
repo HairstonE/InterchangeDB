@@ -44,6 +44,7 @@ mod decode_fuzz_test;
 mod derived_table_test;
 mod deterministic_test;
 mod disk_manager_conformance;
+mod doombench_test;
 mod dst_recovery_test;
 mod elle_history_test;
 mod engine_conformance;

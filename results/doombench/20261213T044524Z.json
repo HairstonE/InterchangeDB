@@ -1,0 +1,263 @@
+{
+  "commit": "3740830ff5711dea76fe41a31e64cc8100fde341",
+  "configurations": [
+    {
+      "engine": "btree",
+      "execution_model": "volcano",
+      "explain": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        SeqScan(rays)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\nSubquery[0] (in h > x > g):\nProjection([3])\n  PkLookup(player)\n",
+      "explain_with_angle_literal": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        IndexScan(rays, on rays_angle)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "rule-based",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "push",
+      "explain": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        SeqScan(rays)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\nSubquery[0] (in h > x > g):\nProjection([3])\n  PkLookup(player)\n",
+      "explain_with_angle_literal": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        IndexScan(rays, on rays_angle)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "rule-based",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "volcano",
+      "explain": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        SeqScan(rays)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\nSubquery[0] (in h > x > g):\nProjection([3])\n  PkLookup(player)\n",
+      "explain_with_angle_literal": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        IndexScan(rays, on rays_angle)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "selinger",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "push",
+      "explain": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        SeqScan(rays)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\nSubquery[0] (in h > x > g):\nProjection([3])\n  PkLookup(player)\n",
+      "explain_with_angle_literal": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        IndexScan(rays, on rays_angle)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "selinger",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "volcano",
+      "explain": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        SeqScan(rays)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        IndexScan(rays, on rays_angle)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "volcano-memo",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "push",
+      "explain": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        SeqScan(rays)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Compute[c3, c0, CASE(4 branches, else)]\n  Sort[3 ASC, 0 ASC]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            HashAggregate[group=(c0), MIN(c1)]\n              HashJoin(outer_key=2, inner_key=0)\n                DerivedScan(g)\n                  Compute[c1, c5, (((c7 + c3) / 1024) + (((c8 + c4) / 1024) * 16))]\n                    NestedLoopJoin\n                      Filter\n                        IndexScan(rays, on rays_angle)\n                      PkLookup(player)\n                Filter\n                  SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "volcano-memo",
+      "preset": "default"
+    }
+  ],
+  "cores": 4,
+  "frames": 3,
+  "measurements": [
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 77.82549599999999,
+      "frame_ms_p50": 75.32534000000001,
+      "frame_ms_p99": 77.82549599999999,
+      "frames_per_second": 13.437656429718157,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 1,
+      "seconds": 0.223253215
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 77.671261,
+      "frame_ms_p50": 63.454258,
+      "frame_ms_p99": 77.671261,
+      "frames_per_second": 16.22420396186624,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 1,
+      "seconds": 0.184908918
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 41.402338,
+      "frame_ms_p50": 41.153020999999995,
+      "frame_ms_p99": 41.402338,
+      "frames_per_second": 24.416177455996433,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 1,
+      "seconds": 0.122869356
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 73.189262,
+      "frame_ms_p50": 47.866912,
+      "frame_ms_p99": 73.189262,
+      "frames_per_second": 18.316953895940078,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 1,
+      "seconds": 0.163782691
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 87.618094,
+      "frame_ms_p50": 76.963302,
+      "frame_ms_p99": 87.618094,
+      "frames_per_second": 12.624277649879117,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 1,
+      "seconds": 0.237637359
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 42.965981,
+      "frame_ms_p50": 41.804578,
+      "frame_ms_p99": 42.965981,
+      "frames_per_second": 23.744721261548175,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 1,
+      "seconds": 0.126343871
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 41.881827,
+      "frame_ms_p50": 41.610419,
+      "frame_ms_p99": 41.881827,
+      "frames_per_second": 24.200114619809543,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 2,
+      "seconds": 0.123966355
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 80.86432,
+      "frame_ms_p50": 80.00013799999999,
+      "frame_ms_p99": 80.86432,
+      "frames_per_second": 12.533533311706302,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 2,
+      "seconds": 0.23935788300000002
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 76.599832,
+      "frame_ms_p50": 76.343942,
+      "frame_ms_p99": 76.599832,
+      "frames_per_second": 13.162867933914171,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 2,
+      "seconds": 0.227913857
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 59.230034,
+      "frame_ms_p50": 44.608368000000006,
+      "frame_ms_p99": 59.230034,
+      "frames_per_second": 20.36506427801479,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 2,
+      "seconds": 0.147311099
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 75.380378,
+      "frame_ms_p50": 74.803281,
+      "frame_ms_p99": 75.380378,
+      "frames_per_second": 13.475006073634406,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 2,
+      "seconds": 0.22263440799999998
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 44.671702,
+      "frame_ms_p50": 44.44189,
+      "frame_ms_p99": 44.671702,
+      "frames_per_second": 22.80115572674055,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 2,
+      "seconds": 0.13157227800000001
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 70.774936,
+      "frame_ms_p50": 58.480053999999996,
+      "frame_ms_p99": 70.774936,
+      "frames_per_second": 17.56433596710551,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 3,
+      "seconds": 0.17080065
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 42.803377,
+      "frame_ms_p50": 42.544049,
+      "frame_ms_p99": 42.803377,
+      "frames_per_second": 23.541506929368015,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 3,
+      "seconds": 0.127434493
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 86.509651,
+      "frame_ms_p50": 83.46732399999999,
+      "frame_ms_p99": 86.509651,
+      "frames_per_second": 11.852827424420981,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 3,
+      "seconds": 0.25310416599999996
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 74.87605,
+      "frame_ms_p50": 74.234489,
+      "frame_ms_p99": 74.87605,
+      "frames_per_second": 13.525783714566865,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 3,
+      "seconds": 0.221798608
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 77.27296799999999,
+      "frame_ms_p50": 42.118961000000006,
+      "frame_ms_p99": 77.27296799999999,
+      "frames_per_second": 18.616739401336673,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 3,
+      "seconds": 0.161145297
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 87.804278,
+      "frame_ms_p50": 79.01764999999999,
+      "frame_ms_p99": 87.804278,
+      "frames_per_second": 12.250528151915827,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 3,
+      "seconds": 0.244887401
+    }
+  ],
+  "memory_total_kib": 16264188,
+  "recorded": null,
+  "rounds": 3,
+  "screen_rows": 25,
+  "script": "wwwdwwwdwwaaawwwsd",
+  "skipped": [],
+  "stamp_utc": "20261213T044624Z",
+  "warmup_frames": 20
+}

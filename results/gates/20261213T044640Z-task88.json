@@ -1,0 +1,179 @@
+{
+  "task": 88,
+  "message": "D-1: DoomBench phase 1, a text frame from one SQL query on every preset",
+  "parent": "9b5638e47f424a1e1f792e87a35bbe01cb81baec",
+  "tier": "code",
+  "changed_paths": [
+    "docs/doombench.md",
+    "results/doombench/20261213T041403Z.json",
+    "results/doombench/20261213T041403Z.txt",
+    "results/doombench/20261213T044455Z.json",
+    "results/doombench/20261213T044524Z.json",
+    "src/bin/doombench.rs",
+    "src/doombench.rs",
+    "src/lib.rs",
+    "tests/golden/doombench_frame0.txt",
+    "tests/golden/doombench_frame10.txt",
+    "tests/golden/doombench_rays_checksum.txt",
+    "tests/it/doombench_test.rs",
+    "tests/it/main.rs"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.6,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 14.4,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 325.2,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 390.3,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 105.0,
+      "command": "droid exec (blind review)"
+    }
+  ],
+  "seconds_total": 836.5,
+  "started_at": "2026-12-13T04:46:40Z",
+  "finished_at": "2026-12-13T05:00:42Z",
+  "diff_stat": {
+    "files": 13,
+    "insertions": 5563,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-13T03:33:09+00:00",
+      "to": "2026-12-13T05:00:42+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 136,
+          "output": 50187,
+          "cache_write_5m": 0,
+          "cache_write_1h": 81269,
+          "cache_read": 13434653,
+          "responses": 51,
+          "usd": 5.995802599999999
+        },
+        "claude-sonnet-5-5": {
+          "input": 354,
+          "output": 100903,
+          "cache_write_5m": 723772,
+          "cache_write_1h": 0,
+          "cache_read": 27031845,
+          "responses": 164,
+          "usd": 5.5223525
+        }
+      },
+      "usd": 11.5181551
+    },
+    "droid": {
+      "runs": 9,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 1780,
+          "output": 63763,
+          "cache_write_5m": 790046,
+          "cache_write_1h": 0,
+          "cache_read": 5534930,
+          "runs": 9,
+          "factory_credits": 1267960,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1267960
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 11.5181551,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "src/bin/doombench.rs",
+        "line": 134,
+        "summary": "The help path panics on a stdout write error instead of reporting it as an I/O failure.",
+        "failure_scenario": "Run `doombench --help >/dev/full` on Linux. The valid help request hits ENOSPC, and `print!` panics rather than taking a handled error path."
+      },
+      {
+        "severity": "minor",
+        "file": "src/doombench.rs",
+        "line": 289,
+        "summary": "Frame assembly accepts a newline as a cell and returns a frame with the wrong dimensions.",
+        "failure_scenario": "Pass 2,000 correctly ordered rows to `assemble_frame`, with a newline string at row 0, column 7. Assembly succeeds but returns 26 lines instead of 25. The current SQL query does not emit this character."
+      },
+      {
+        "severity": "minor",
+        "file": "results/doombench/20261213T044455Z.json",
+        "line": 0,
+        "summary": "The checked-in result file is empty and cannot be parsed as JSON.",
+        "failure_scenario": "A reader that parses each `results/doombench/*.json` file fails with unexpected end of input on this artifact."
+      }
+    ],
+    "droid_file": "results/droid/20261213T045857Z-task88-review.json",
+    "factory_credits": 154967
+  }
+}

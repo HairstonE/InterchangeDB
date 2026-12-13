@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-13T04:58:57Z",
+  "finished_at": "2026-12-13T05:00:42Z",
+  "model": "gpt-6.2-sol",
+  "task": 88,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 102863,
+    "num_turns": 53,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"minor\",\n      \"file\": \"src/bin/doombench.rs\",\n      \"line\": 134,\n      \"summary\": \"The help path panics on a stdout write error instead of reporting it as an I/O failure.\",\n      \"failure_scenario\": \"Run `doombench --help >/dev/full` on Linux. The valid help request hits ENOSPC, and `print!` panics rather than taking a handled error path.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"file\": \"src/doombench.rs\",\n      \"line\": 289,\n      \"summary\": \"Frame assembly accepts a newline as a cell and returns a frame with the wrong dimensions.\",\n      \"failure_scenario\": \"Pass 2,000 correctly ordered rows to `assemble_frame`, with a newline string at row 0, column 7. Assembly succeeds but returns 26 lines instead of 25. The current SQL query does not emit this character.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"file\": \"results/doombench/20261213T044455Z.json\",\n      \"line\": 0,\n      \"summary\": \"The checked-in result file is empty and cannot be parsed as JSON.\",\n      \"failure_scenario\": \"A reader that parses each `results/doombench/*.json` file fails with unexpected end of input on this artifact.\"\n    }\n  ]\n}",
+    "session_id": "cc7295ac-a4e8-47f0-a931-7144031d4ec7",
+    "usage": {
+      "input_tokens": 200,
+      "output_tokens": 7723,
+      "cache_read_input_tokens": 703694,
+      "cache_creation_input_tokens": 95763,
+      "factory_credits": 154967,
+      "thinking_tokens": 4518,
+      "ttft_ms": 1503.7
+    }
+  }
+}

@@ -62,6 +62,7 @@ pub use idb_core::common;
 pub use idb_sql::catalog;
 pub use idb_storage::buffer;
 pub mod database;
+pub mod doombench;
 pub use idb_sql::layout;
 pub use idb_storage::storage;
 

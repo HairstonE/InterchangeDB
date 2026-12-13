@@ -278,6 +278,12 @@ impl<E: StorageEngine> Database<E> {
         &self.engine
     }
 
+    /// Arm a one-shot WAL failpoint (test support). Panics without a WAL.
+    #[doc(hidden)]
+    pub fn arm_wal_failpoint(&self, point: crate::wal::WalFailpoint) {
+        self.wal.as_ref().unwrap().arm_failpoint(point);
+    }
+
     /// Check if WAL is enabled.
     pub fn has_wal(&self) -> bool {
         self.wal.is_some()
@@ -469,6 +475,10 @@ impl<E: StorageEngine> Database<E> {
             // sync_to batches multiple threads' fsyncs into one.
             let wal = self.wal.as_ref().ok_or(Error::TxnNotSupported)?;
             let mut record = LogRecord::commit(txn_id.0, prev_lsn, commit_ts.0);
+            // NOTE (Q-54): a failed append (partial write, rotation fsync) or
+            // a failed log fsync is fatal inside the WAL, with its lock held
+            // (see `Wal::sync_to`/`Wal::append`), so these calls return only
+            // on success: `sync_to` returns after the record is durable.
             let commit_lsn = wal.append(&mut record)?;
             wal.sync_to(commit_lsn)?;
         }

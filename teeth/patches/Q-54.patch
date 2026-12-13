@@ -1,0 +1,37 @@
+diff --git a/crates/idb-wal/src/wal/mod.rs b/crates/idb-wal/src/wal/mod.rs
+index c4b40d8..0408440 100644
+--- a/crates/idb-wal/src/wal/mod.rs
++++ b/crates/idb-wal/src/wal/mod.rs
+@@ -223,16 +223,14 @@ impl Wal {
+         let _leader = self.sync_lock.lock();
+         let mut writer = self.writer.lock();
+         if self.sync_mode == SyncMode::Durable {
+-            self.injected_sync_failure()
+-                .and_then(|()| writer.sync())
+-                .unwrap_or_else(|e| Self::fatal_exit("sync", &e));
++            self.injected_sync_failure()?;
++            writer.sync()?;
+             self.fsync_count.fetch_add(1, Ordering::Relaxed);
+         } else {
+             // NoSync: push the buffer to the OS (clean-shutdown reopen
+             // still sees every byte) but skip the sync syscall.
+-            self.injected_sync_failure()
+-                .and_then(|()| writer.flush_buffer())
+-                .unwrap_or_else(|e| Self::fatal_exit("flush", &e));
++            self.injected_sync_failure()?;
++            writer.flush_buffer()?;
+         }
+         // Cover everything written so far. `fetch_max` so a concurrent
+         // group-commit batch can't be clobbered backwards.
+@@ -284,9 +282,8 @@ impl Wal {
+                 // leading always makes our own commit durable.
+                 // A failure aborts here, while `_leader` is still held.
+                 if self.sync_mode == SyncMode::Durable {
+-                    self.injected_sync_failure()
+-                        .and_then(|()| file.sync_data().map_err(Into::into))
+-                        .unwrap_or_else(|e| Self::fatal_exit("fsync", &e));
++                    self.injected_sync_failure()?;
++                    file.sync_data()?;
+                     self.fsync_count.fetch_add(1, Ordering::Relaxed);
+                 } else {
+                     // NoSync: the buffer was flushed to the OS under the

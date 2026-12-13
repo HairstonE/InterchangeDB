@@ -20,6 +20,9 @@ pub struct WalWriter {
     active_segment_size: u64,
     next_lsn: Lsn,
     max_segment_size: u64,
+    /// Failpoint (Q-54): the next rotation fsync reports failure instead of
+    /// its real result. One-shot.
+    fail_next_rotation_sync: bool,
 }
 
 impl WalWriter {
@@ -48,6 +51,7 @@ impl WalWriter {
             active_segment_size: 0,
             next_lsn: Lsn::new(0),
             max_segment_size: DEFAULT_MAX_SEGMENT_SIZE,
+            fail_next_rotation_sync: false,
         })
     }
 
@@ -125,6 +129,7 @@ impl WalWriter {
             active_segment_size: segment_size,
             next_lsn,
             max_segment_size: DEFAULT_MAX_SEGMENT_SIZE,
+            fail_next_rotation_sync: false,
         })
     }
 
@@ -136,23 +141,15 @@ impl WalWriter {
         // Assign LSN. NOTE (Q-55): `Lsn::INVALID` (u64::MAX) is reserved and
         // the reader rejects a record that carries it, so the last usable LSN
         // is u64::MAX - 1. Refuse before anything is written or changed.
+        self.check_lsn_available()?;
         let lsn = self.next_lsn;
-        if !lsn.is_valid() {
-            return Err(Error::Io(std::io::Error::other(
-                "log sequence numbers are exhausted",
-            )));
-        }
         record.lsn = lsn;
         self.next_lsn = Lsn::new(lsn.0 + 1);
 
         let encoded = record.encode();
         let record_size = encoded.len() as u64;
 
-        // Rotate if this record would exceed the segment size limit.
-        // Always allow at least one record per segment.
-        if self.active_segment_size > 0
-            && self.active_segment_size + record_size > self.max_segment_size
-        {
+        if self.needs_rotation(record_size) {
             self.rotate_segment()?;
         }
 
@@ -160,6 +157,30 @@ impl WalWriter {
         self.active_segment_size += record_size;
 
         Ok(lsn)
+    }
+
+    /// Refusal before any write: the reserved `Lsn::INVALID` is never assigned.
+    /// `Wal::append` calls this first so the refusal stays a returned error
+    /// while every failure after it is fatal.
+    pub fn check_lsn_available(&self) -> Result<()> {
+        if !self.next_lsn.is_valid() {
+            return Err(Error::Io(std::io::Error::other(
+                "log sequence numbers are exhausted",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether appending `record_size` bytes would rotate the segment. Always
+    /// allows at least one record per segment.
+    pub fn needs_rotation(&self, record_size: u64) -> bool {
+        self.active_segment_size > 0
+            && self.active_segment_size + record_size > self.max_segment_size
+    }
+
+    /// Failpoint (Q-54): make the next rotation fsync fail.
+    pub fn arm_rotation_sync_failure(&mut self) {
+        self.fail_next_rotation_sync = true;
     }
 
     /// Flush the buffer and fsync the active segment to disk.
@@ -195,8 +216,13 @@ impl WalWriter {
     fn rotate_segment(&mut self) -> Result<()> {
         // Flush current segment.
         self.active_writer.flush()?;
-        // fdatasync over fsync — see `sync()`.
-        self.active_writer.get_ref().sync_data()?;
+        // fdatasync over fsync — see `sync()`. The failpoint replaces the
+        // real call's result.
+        let synced = self.active_writer.get_ref().sync_data();
+        if std::mem::take(&mut self.fail_next_rotation_sync) {
+            return Err(std::io::Error::other("injected WAL rotation fsync failure").into());
+        }
+        synced?;
 
         // Open next segment.
         let next_id = self.active_segment_id + 1;

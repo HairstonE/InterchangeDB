@@ -97,5 +97,8 @@ mod tpch_harness_test;
 mod txn_database_test;
 mod txn_engine_test;
 mod txn_isolation_test;
+// Unix only: the tests assert death by SIGABRT.
+#[cfg(unix)]
+mod wal_commit_failure_test;
 mod wal_group_commit_test;
 mod wal_test;

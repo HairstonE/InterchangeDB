@@ -247,6 +247,11 @@ impl LogRecord {
         }
     }
 
+    /// Size in bytes of this record's encoding, without encoding it.
+    pub fn encoded_len(&self) -> u64 {
+        (HEADER_SIZE + self.payload_size() + CRC_SIZE) as u64
+    }
+
     /// Encode this record into a byte buffer.
     ///
     /// Layout: `[length:u32][type:u8][lsn:u64][txn_id:u64][prev_lsn:u64][payload...][crc32:u32]`

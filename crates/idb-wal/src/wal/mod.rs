@@ -12,6 +12,19 @@
 //! - [`writer`] — WAL writer (append + sync)
 //! - [`reader`] — WAL reader (forward scan)
 
+/// One-shot failure injection points (Q-54). Each fails the next matching
+/// operation, then disarms.
+#[doc(hidden)] // test support
+#[derive(Clone, Copy, Debug)]
+pub enum WalFailpoint {
+    Sync,
+    Append,
+    RotationSync,
+}
+
+/// Longest the fatal exit waits for its stderr line before aborting anyway.
+const FATAL_PRINT_LIMIT: Duration = Duration::from_secs(1);
+
 pub mod lsn;
 pub mod reader;
 pub mod record;
@@ -24,8 +37,10 @@ pub use reader::WalReader;
 pub use record::{LogPayload, LogRecord, LogRecordType};
 pub use writer::WalWriter;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
@@ -59,6 +74,15 @@ pub struct Wal {
     /// so it never regresses (a concurrent checkpoint `sync` and a commit
     /// batch can publish out of order).
     synced_lsn: AtomicU64,
+    /// INVARIANT (Q-54): every fsync of a log file (segment data or, later,
+    /// its directory) happens while the caller holds this lock, and a failed
+    /// fsync never releases it: the process aborts with the lock held.
+    /// Therefore no thread can observe a successful fsync after a failed
+    /// one. Lock order: this lock, then `writer`. Sites: `sync`, `sync_to`'s
+    /// leader, and segment rotation inside `append` (which takes this lock
+    /// before the writer lock when a rotation is due). Open-time sites run
+    /// before the WAL is shared.
+    ///
     /// Group-commit leadership token, *separate* from `writer`. Only its
     /// holder performs the fsync — and it flushes the buffer then releases
     /// the writer lock *before* fsyncing, so appends proceed during the
@@ -74,6 +98,11 @@ pub struct Wal {
     /// See [`SyncMode`]. `NoSync` skips only the `sync_data` syscalls (and
     /// their `fsync_count` accounting); every other path is identical.
     sync_mode: SyncMode,
+    /// Test failpoints (Q-54): one-shot, armed by tests, consumed by the
+    /// next matching call. Two relaxed atomic swaps per sync/append; no
+    /// effect unless armed.
+    fail_next_sync: AtomicBool,
+    fail_next_append: AtomicBool,
 }
 
 impl Wal {
@@ -102,26 +131,118 @@ impl Wal {
             sync_waiters: Mutex::new(()),
             sync_notify: Condvar::new(),
             sync_mode,
+            fail_next_sync: AtomicBool::new(false),
+            fail_next_append: AtomicBool::new(false),
         })
     }
 
+    /// Arm a one-shot failpoint (test support).
+    pub fn arm_failpoint(&self, point: WalFailpoint) {
+        match point {
+            // The next fsync fails, after the buffer was flushed to the OS.
+            // Models an fsync error where the bytes may or may not reach disk.
+            WalFailpoint::Sync => self.fail_next_sync.store(true, Ordering::SeqCst),
+            // The next `append` fails after the record is in the writer's
+            // buffer (the record may still reach the file later).
+            WalFailpoint::Append => self.fail_next_append.store(true, Ordering::SeqCst),
+            // The next segment rotation's fsync fails.
+            WalFailpoint::RotationSync => self.writer.lock().arm_rotation_sync_failure(),
+        }
+    }
+
+    fn injected_sync_failure(&self) -> Result<()> {
+        if self.fail_next_sync.swap(false, Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected WAL fsync failure").into());
+        }
+        Ok(())
+    }
+
+    /// Stop the process after a failed log operation (Q-54). After a failed
+    /// fsync the kernel may have dropped the dirty pages, so the durable
+    /// state is unknown and a retry could report success for data that is
+    /// not on disk. Callers invoke this while still holding the only lock
+    /// that permits an fsync (the sync-leader lock), so no thread can fsync
+    /// after the failure. The print can block (stderr is a full pipe), so a
+    /// watchdog thread aborts after `FATAL_PRINT_LIMIT` regardless; if it
+    /// cannot be spawned we abort at once without printing. `writeln!` into
+    /// a discarded result, because `eprintln!` panics on an unwritable
+    /// stderr and the abort would be skipped.
+    pub fn fatal_exit(context: &str, error: &dyn std::fmt::Display) -> ! {
+        let watchdog = std::thread::Builder::new().spawn(|| {
+            std::thread::sleep(FATAL_PRINT_LIMIT);
+            std::process::abort()
+        });
+        if watchdog.is_ok() {
+            let _ = writeln!(std::io::stderr(), "fatal: WAL {context} failed: {error}");
+        }
+        std::process::abort()
+    }
+
     /// Append a record and return its assigned LSN.
+    ///
+    /// Any I/O failure inside the writer (buffer write, flush, rotation fsync)
+    /// is fatal here, with the lock(s) held: a partial record may be on
+    /// disk and a failed fsync leaves the durable state unknown. So this
+    /// never returns an error for an I/O failure.
+    ///
+    /// A rotation fsyncs the old segment, so it must run under the
+    /// sync-leader lock (lock order: leader, then writer). The writer lock
+    /// is dropped, the leader lock taken, the writer lock retaken, and the
+    /// writer re-checks whether rotation is still due. Cost: once per
+    /// segment (16 MB), one extra lock round trip, and the rotating append
+    /// waits out any fsync in progress.
     pub fn append(&self, record: &mut LogRecord) -> Result<Lsn> {
-        self.writer.lock().append(record)
+        let record_size = record.encoded_len();
+        let mut writer = self.writer.lock();
+        let _leader = if writer.needs_rotation(record_size) {
+            drop(writer);
+            let leader = self.sync_lock.lock();
+            writer = self.writer.lock();
+            Some(leader)
+        } else {
+            None
+        };
+        // A refusal before any write (exhausted LSNs, Q-55) is returned, not
+        // fatal. Checked under the final lock hold, so it cannot change
+        // before `append` below.
+        writer.check_lsn_available()?;
+        let lsn = writer
+            .append(record)
+            .unwrap_or_else(|e| Self::fatal_exit("append", &e));
+        if self.fail_next_append.swap(false, Ordering::SeqCst) {
+            Self::fatal_exit("append", &"injected WAL append failure");
+        }
+        Ok(lsn)
     }
 
     /// Flush + fsync the WAL to disk. Syncs all buffered records. Used by
     /// the single-threaded paths (checkpoint, `Database` shutdown); commit
     /// durability goes through `sync_to`'s group commit.
+    ///
+    /// A failed flush or fsync aborts the process (see `fatal_exit`),
+    /// so this never returns an error for a failed sync.
     pub fn sync(&self) -> Result<()> {
+        // Lock order everywhere: sync-leader lock, then writer lock. `append`
+        // and `next_lsn` take the writer lock alone and never the leader
+        // lock, so there is no inversion. Taking the leader lock here means
+        // every fsync of the log is serialized with `sync_to`'s leader, so a
+        // failed fsync aborts before any other thread can fsync the same
+        // file and see a success.
+        // NOTE (Q-54): no honest test of this exclusion exists without a
+        // blocking failpoint in the leader section, so none was written.
+        let _leader = self.sync_lock.lock();
         let mut writer = self.writer.lock();
         if self.sync_mode == SyncMode::Durable {
-            writer.sync()?;
+            self.injected_sync_failure()
+                .and_then(|()| writer.sync())
+                .unwrap_or_else(|e| Self::fatal_exit("sync", &e));
             self.fsync_count.fetch_add(1, Ordering::Relaxed);
         } else {
             // NoSync: push the buffer to the OS (clean-shutdown reopen
             // still sees every byte) but skip the sync syscall.
-            writer.flush_buffer()?;
+            self.injected_sync_failure()
+                .and_then(|()| writer.flush_buffer())
+                .unwrap_or_else(|e| Self::fatal_exit("flush", &e));
         }
         // Cover everything written so far. `fetch_max` so a concurrent
         // group-commit batch can't be clobbered backwards.
@@ -162,16 +283,20 @@ impl Wal {
                 // then drop the writer lock so appends resume during fsync.
                 let (flushed_lsn, file) = {
                     let mut writer = self.writer.lock();
-                    writer.flush_buffer()?;
-                    let flushed = writer.next_lsn().0.saturating_sub(1);
-                    let file = writer.active_file_clone()?;
-                    (flushed, file)
+                    let file = writer
+                        .flush_buffer()
+                        .and_then(|()| writer.active_file_clone())
+                        .unwrap_or_else(|e| Self::fatal_exit("flush", &e));
+                    (writer.next_lsn().0.saturating_sub(1), file)
                 };
                 // fsync — no writer lock held. We appended `target_lsn`
                 // before calling sync_to, so `flushed_lsn >= target_lsn`:
                 // leading always makes our own commit durable.
+                // A failure aborts here, while `_leader` is still held.
                 if self.sync_mode == SyncMode::Durable {
-                    file.sync_data()?;
+                    self.injected_sync_failure()
+                        .and_then(|()| file.sync_data().map_err(Into::into))
+                        .unwrap_or_else(|e| Self::fatal_exit("fsync", &e));
                     self.fsync_count.fetch_add(1, Ordering::Relaxed);
                 } else {
                     // NoSync: the buffer was flushed to the OS under the

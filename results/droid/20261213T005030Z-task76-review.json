@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-13T00:50:30Z",
+  "finished_at": "2026-12-13T00:52:13Z",
+  "model": "gpt-6.2-sol",
+  "task": 76,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 101317,
+    "num_turns": 43,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"major\",\n      \"file\": \"tests/it/wal_commit_failure_test.rs\",\n      \"line\": 194,\n      \"summary\": \"The recovery oracle accepts losing a complete commit record that the sync-failure test leaves in the WAL.\",\n      \"failure_scenario\": \"The sync failpoint fires after the WAL buffer is flushed to the OS, and SIGABRT kills only the child, so the parent can read the complete commit record on reopen. If recovery incorrectly skips that final commit, both keys are absent and the test still passes.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-txn/src/txn/mod.rs\",\n      \"line\": 552,\n      \"summary\": \"The existing commit timestamp assignment makes transaction writes visible before the commit record is appended.\",\n      \"failure_scenario\": \"T1 writes x and pauses after publishing its commit timestamp but before appending its commit record. T2 reads T1's x and durably commits a derived value to a different key. If the process crashes before T1 resumes, recovery keeps T2's write but discards the T1 value it depended on.\"\n    }\n  ]\n}",
+    "session_id": "73b52530-6799-431f-ae6a-f594c8a2001f",
+    "usage": {
+      "input_tokens": 180,
+      "output_tokens": 6776,
+      "cache_read_input_tokens": 370651,
+      "cache_creation_input_tokens": 70479,
+      "factory_credits": 112557,
+      "thinking_tokens": 5021,
+      "ttft_ms": 1513.5555555555557
+    }
+  }
+}

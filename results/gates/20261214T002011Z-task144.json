@@ -1,0 +1,68 @@
+{
+  "task": 144,
+  "message": "F-14: gate.py batch runs the slow gates once for up to four changes",
+  "parent": "4efa5eda9eeeb4d647458ebdedd7eb8fb452d8dc",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/gate.py",
+    "scripts/factory/test_gate.py",
+    "specs/01-software-factory-additions.md"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 31.7,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 31.7,
+  "started_at": "2026-12-14T00:20:11Z",
+  "finished_at": "2026-12-14T00:20:43Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 366,
+    "deletions": 13
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-14T00:17:40+00:00",
+      "to": "2026-12-14T00:20:43+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 14,
+          "output": 3671,
+          "cache_write_5m": 0,
+          "cache_write_1h": 11733,
+          "cache_read": 1639441,
+          "responses": 7,
+          "usd": 0.6625681999999999
+        },
+        "claude-sonnet-5-5": {
+          "input": 14,
+          "output": 4054,
+          "cache_write_5m": 8346,
+          "cache_write_1h": 0,
+          "cache_read": 593010,
+          "responses": 7,
+          "usd": 0.120734
+        }
+      },
+      "usd": 0.7833022
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.7833022,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null
+}

@@ -79,6 +79,8 @@ One script, `scripts/factory/gate.sh`, runs the gates, makes the commit, and wri
 
 Order of the run (changed 2026-12-13): gate 1 first, then gate 8, then gates 2 to 7. The review reads the task and the diff. A block then costs minutes and not a full suite run. The numbers above are names, not the order.
 
+Batches (added 2026-12-13): `gate.py batch --plan FILE` runs the slow gates once for up to four independent changes. FILE is a JSON list of `{"task", "branch", "message"}` in landing order. The script squash-merges each branch in turn, reviews each code change on its own, and then runs every other gate once on the union. If all pass, it replays each branch from the start commit and commits it with its own record. A record has a `batch` block (all tasks, the tested tree, the position). The result must match the tested tree outside `results/`, or the script resets to the start commit. Any failure resets to the start commit and nothing lands. `--dry-run` runs the gates and commits nothing.
+
 Scope of the review (changed 2026-12-13, owner decision): a finding blocks only if the change adds the defect or makes it worse. A defect that the code already had before the change is a note, and the coordinator files each note as a tracker task of its own. The reason is the record of task 120 (Q-69): 16 review rounds for one landing, because every old defect near the change blocked it.
 
 **Nightly.** Elle with several repeats (its random histories differ per run), long soak tests, and long random-query runs (Additions 1 and 2). The nightly job uses no model.

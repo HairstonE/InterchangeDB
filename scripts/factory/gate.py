@@ -379,6 +379,21 @@ def run_gates(ctx, gates, results):
     return None
 
 
+def tree_problem(runner, root):
+    """Why the working tree is not fit for the gates, or None. Shared by `commit` and `batch`."""
+    if git_out(runner, root, "diff", "--name-only")[1].split():
+        return "tracked files have unstaged changes; stage or discard them (the gates test what is committed)"
+    # An untracked file is in the tree that the gates test but not in the commit, so a change
+    # that forgets `git add` on a new file would pass here and break after it lands.
+    # A saved Droid result (results/droid/) is exempt: a failed review leaves one on disk for cost
+    # accounting, and it is staged only by a passing gate.
+    untracked = [p for p in git_out(runner, root, "ls-files", "--others", "--exclude-standard")[1].split()
+                 if not p.startswith("results/droid/")]
+    if untracked:
+        return f"untracked files; add or ignore them: {untracked[:5]}"
+    return None
+
+
 def commit_command(args, root, runner, gates=None, tracker=default_tracker, clock=time.monotonic):
     gates = GATES if gates is None else gates
     only = set(args.only.split(",")) if args.only else None
@@ -393,18 +408,9 @@ def commit_command(args, root, runner, gates=None, tracker=default_tracker, cloc
     if code != 0 or not changed:
         print("nothing is staged", file=sys.stderr)
         return 2
-    if git_out(runner, root, "diff", "--name-only")[1].split():
-        print("tracked files have unstaged changes; stage or discard them (the gates test what is committed)",
-              file=sys.stderr)
-        return 2
-    # An untracked file is in the tree that the gates test but not in the commit, so a change
-    # that forgets `git add` on a new file would pass here and break after it lands.
-    # A saved Droid result (results/droid/) is exempt: a failed review leaves one on disk for cost
-    # accounting, and it is staged only by a passing gate.
-    untracked = [p for p in git_out(runner, root, "ls-files", "--others", "--exclude-standard")[1].split()
-                 if not p.startswith("results/droid/")]
-    if untracked:
-        print(f"untracked files; add or ignore them: {untracked[:5]}", file=sys.stderr)
+    problem = tree_problem(runner, root)
+    if problem:
+        print(problem, file=sys.stderr)
         return 2
     tier = tier_of(changed)
     started = utc_now()
@@ -422,7 +428,7 @@ def commit_command(args, root, runner, gates=None, tracker=default_tracker, cloc
     return record_and_commit(args, root, runner, tracker, tier, changed, results, started, clock() - began)
 
 
-def record_and_commit(args, root, runner, tracker, tier, changed, results, started, seconds_total):
+def record_and_commit(args, root, runner, tracker, tier, changed, results, started, seconds_total, extra=None):
     stat = diff_stat(runner, root)  # Before the record is staged.
     parent = git_out(runner, root, "rev-parse", "HEAD")[1].strip()
     finished = utc_now()
@@ -446,6 +452,7 @@ def record_and_commit(args, root, runner, tracker, tier, changed, results, start
         "cost": cost_block(root, parent_time(runner, root), iso(finished)),
         "review": next((r.detail for n, r in results if n == "review" and r.detail), None),
     }
+    record.update(extra or {})
     relative = f"results/gates/{started.strftime('%Y%m%dT%H%M%SZ')}-task{args.task}.json"
     path = Path(root) / relative
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -463,11 +470,161 @@ def record_and_commit(args, root, runner, tracker, tier, changed, results, start
     lines = [f"Commit {sha}", f"Tier: {tier}"]
     lines += [f"- {n}: {r.status} ({r.seconds:.1f} s)" for n, r in results]
     lines.append(f"Total: {seconds_total:.1f} s")
+    if "batch" in record:
+        lines.append(f"Batch: tasks {record['batch']['tasks']}, position {record['batch']['position']}")
     try:
         tracker(args.task, "\n".join(lines))
     except Exception as error:  # noqa: BLE001 - a tracker failure must not undo the commit.
         print(f"warning: tracker comment on task {args.task} failed: {error}", file=sys.stderr)
     return 0
+
+
+BATCH_MAX = 4
+BATCH_KEYS = {"task", "branch", "message"}
+
+
+def load_plan(path):
+    """The plan as a list of items, or (None, reason). Refuses a bad shape before git is touched."""
+    try:
+        plan = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        return None, f"cannot read the plan {path}: {error}"
+    shaped = (
+        isinstance(plan, list)
+        and all(isinstance(i, dict) and set(i) == BATCH_KEYS for i in plan)
+        and all(type(i["task"]) is int and isinstance(i["branch"], str) and isinstance(i["message"], str)
+                for i in plan)
+    )
+    if not shaped or not plan:
+        return None, 'the plan is a list of {"task": int, "branch": str, "message": str}'
+    if len(plan) > BATCH_MAX:
+        return None, f"a batch holds at most {BATCH_MAX} changes"
+    if any("\n" in i["message"] for i in plan):
+        return None, "each message must be one line"
+    if len({i["task"] for i in plan}) < len(plan) or len({i["branch"] for i in plan}) < len(plan):
+        return None, "a task or branch appears twice"
+    return plan, None
+
+
+def restore(runner, root, start):
+    """Back to the start commit with a clean index. Untracked results/droid files may remain."""
+    runner(["git", "reset", "--hard", start], timeout=120, cwd=root)
+
+
+def staged_paths(runner, root):
+    return git_out(runner, root, "diff", "--cached", "--name-only")[1].split()
+
+
+def batch_rehearse(root, runner, gates, plan, start):
+    """Phase 1: squash each branch onto the one before it, review it, and commit it provisionally.
+
+    Returns ([(changed, tier, review_result_or_None)], exit_code). The exit code is None on success.
+    """
+    review_gate = next((g for g in gates if g.name == "review"), None)
+    items = []
+    for item in plan:
+        task, branch = item["task"], item["branch"]
+        merged = runner(["git", "merge", "--squash", branch], timeout=300, cwd=root)
+        if merged.code != 0:
+            restore(runner, root, start)
+            print(f"BATCH FAILED: merge of {branch} (task {task})")
+            print(tail_of(merged.output))
+            return items, 1
+        changed = staged_paths(runner, root)
+        if not changed:
+            restore(runner, root, start)
+            print(f"nothing is staged after the merge of {branch} (task {task})", file=sys.stderr)
+            return items, 2
+        tier, reviewed = tier_of(changed), None
+        if review_gate and tier == "code" and review_gate.applies(changed, tier):
+            reviewed = review_gate.run(Context(root, runner, changed, tier, task=task))
+            if reviewed.status == FAIL:
+                restore(runner, root, start)
+                print(f"BATCH FAILED: review (task {task})")
+                print(reviewed.output_tail)
+                return items, 1
+        done = runner(["git", "commit", "-m", f"batch rehearsal: task {task}"], timeout=300, cwd=root,
+                      env={"IDB_GATE_COMMIT": "1"})
+        if done.code != 0:
+            restore(runner, root, start)
+            print(f"git commit failed (task {task}):\n" + tail_of(done.output), file=sys.stderr)
+            return items, 2
+        items.append((changed, tier, reviewed))
+    return items, None
+
+
+def batch_land(args, root, runner, tracker, plan, items, shared, started, shared_seconds, tested_tree, start):
+    """Phase 3: replay each branch from the start commit and commit it with its own record."""
+    tasks = [i["task"] for i in plan]
+    for position, (item, (changed, tier, reviewed)) in enumerate(zip(plan, items), start=1):
+        task, branch = item["task"], item["branch"]
+        merged = runner(["git", "merge", "--squash", branch], timeout=300, cwd=root)
+        if merged.code != 0 or staged_paths(runner, root) != changed:
+            print(f"BATCH FAILED: replay of {branch} (task {task}) did not match the rehearsal", file=sys.stderr)
+            return 2
+        mine = argparse.Namespace(task=task, message=item["message"])
+        results = ([("review", reviewed)] if reviewed else []) + shared
+        seconds = (reviewed.seconds if reviewed else 0.0) + shared_seconds
+        batch = {"tasks": tasks, "tested_tree": tested_tree, "position": position}
+        code = record_and_commit(mine, root, runner, tracker, tier, changed, results, started, seconds,
+                                 extra={"batch": batch})
+        if code != 0:
+            print(f"BATCH FAILED: commit of {branch} (task {task})", file=sys.stderr)
+            return 2
+    return 0
+
+
+def batch_command(args, root, runner, gates=None, tracker=default_tracker, clock=time.monotonic):
+    """Run the slow gates once for up to four independent changes; each lands as its own commit.
+
+    NOTE: the cost window of every item after the first starts at its parent commit, which is
+    seconds old, so the batch's cost lands mostly in the first record.
+    """
+    gates = GATES if gates is None else gates
+    plan, problem = load_plan(args.plan)
+    problem = problem or ("something is staged; a batch starts from a clean index"
+                          if staged_paths(runner, root) else tree_problem(runner, root))
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    start = git_out(runner, root, "rev-parse", "HEAD")[1].strip()
+    started = utc_now()
+    items, code = batch_rehearse(root, runner, gates, plan, start)
+    if code:
+        return code
+    # One staged change for the shared gates, as if the whole batch were a single change.
+    runner(["git", "reset", "--soft", start], timeout=120, cwd=root)
+    changed = staged_paths(runner, root)
+    if not changed:
+        restore(runner, root, start)
+        print("the batch changes nothing", file=sys.stderr)
+        return 2
+    tier, results, began = tier_of(changed), [], clock()
+    failed = run_gates(Context(root, runner, changed, tier, clock, None),
+                       [g for g in gates if g.name != "review"], results)
+    print_summary(results, tier)
+    if failed:
+        restore(runner, root, start)
+        print(f"BATCH FAILED: {failed[0]}")
+        print(failed[1].output_tail)
+        return 1
+    shared_seconds = clock() - began
+    if args.dry_run:
+        restore(runner, root, start)
+        return 0
+    tested_tree = git_out(runner, root, "write-tree")[1].strip()
+    runner(["git", "reset", "--hard", start], timeout=120, cwd=root)
+    code = batch_land(args, root, runner, tracker, plan, items, results, started, shared_seconds,
+                      tested_tree, start)
+    # Records live under results/, which the tested tree never had.
+    same = runner(["git", "diff", "--quiet", tested_tree, "HEAD", "--", ".", ":(exclude)results"],
+                  timeout=120, cwd=root).code == 0
+    if code == 0 and not same:
+        print("BATCH FAILED: the committed tree differs from the tested tree", file=sys.stderr)
+        code = 2
+    if code != 0:
+        restore(runner, root, start)
+    return code
 
 
 def main(argv=None, runner=default_runner, root=None, gates=None, tracker=default_tracker):
@@ -478,6 +635,9 @@ def main(argv=None, runner=default_runner, root=None, gates=None, tracker=defaul
     commit.add_argument("-m", "--message", required=True)
     commit.add_argument("--dry-run", action="store_true")
     commit.add_argument("--only")
+    batch = sub.add_parser("batch")
+    batch.add_argument("--plan", required=True)
+    batch.add_argument("--dry-run", action="store_true")
     sub.add_parser("install-hook")
     try:
         args = parser.parse_args(argv)
@@ -492,6 +652,8 @@ def main(argv=None, runner=default_runner, root=None, gates=None, tracker=defaul
     if args.command == "install-hook":
         done = runner(["git", "config", "core.hooksPath", "scripts/factory/hooks"], timeout=60, cwd=root)
         return 0 if done.code == 0 else 2
+    if args.command == "batch":
+        return batch_command(args, root, runner, gates, tracker)
     if "\n" in args.message:
         print("the message must be one line", file=sys.stderr)
         return 2

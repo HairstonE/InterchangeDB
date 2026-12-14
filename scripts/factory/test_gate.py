@@ -12,6 +12,14 @@
 # test_tracker_failure    a tracker error does not fail or undo the commit.
 # test_dry_run            a dry run writes no record and makes no commit.
 # test_docs_runs_no_cargo a docs change runs no commands besides git.
+# test_batch_two_items    two items: two commits in plan order, batch blocks, review per item, other gates once.
+# test_batch_review_block a review block on item 2 restores the start commit and names the task.
+# test_batch_slow_gate_failure  a shared-gate failure restores the start commit.
+# test_batch_conflict     a squash conflict on item 2 restores the start commit and names branch and task.
+# test_batch_tree_differs a committed tree that differs from the tested tree exits 2 and restores.
+# test_batch_refuse_*     bad plans, a staged change, and a dirty tree exit 2 and change nothing.
+# test_batch_dry_run      a batch dry run runs the gates and commits nothing.
+# test_batch_docs_item    a docs item beside a code item gets no review and no review entry.
 import contextlib
 import io
 import json
@@ -396,6 +404,187 @@ class DriverTest(unittest.TestCase):
         outcome = gate.run_teeth(gate.Context(self.root, runner, ["crates/idb-storage/src/b.rs"], "code"))
         self.assertEqual(outcome.status, gate.FAIL)
         self.assertIn("Q-1: exit 1", outcome.output_tail)
+
+
+class BatchTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp, self.root = make_repo()
+        self.addCleanup(self.tmp.cleanup)
+        self.start = self.head()
+        self.plan_path = str(Path(self.root, ".git", "plan.json"))
+        self.calls = []
+
+    def head(self):
+        return sh(self.root, "git", "rev-parse", "HEAD")
+
+    def branch(self, name, path, text="x\n"):
+        sh(self.root, "git", "checkout", "-q", "-b", name, self.start)
+        Path(self.root, path).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.root, path).write_text(text)
+        sh(self.root, "git", "add", path)
+        sh(self.root, "git", "commit", "-qm", name)
+        sh(self.root, "git", "checkout", "-q", "main")
+
+    def plan(self, items):
+        Path(self.plan_path).write_text(json.dumps(items))
+
+    def item(self, task, branch, message=None):
+        return {"task": task, "branch": branch, "message": message or f"land {task}"}
+
+    def gates(self, review_fails_for=None, slow=gate.PASS):
+        def review(ctx):
+            self.calls.append(("review", ctx.task))
+            return result(gate.FAIL if ctx.task == review_fails_for else gate.PASS)
+
+        def slow_run(ctx):
+            self.calls.append(("test-debug", ctx.task))
+            return result(slow)
+
+        return [data_gate("fmt", gate.PASS, calls=self.calls),
+                gate.Gate("review", lambda changed, tier: tier == "code", review),
+                gate.Gate("test-debug", lambda changed, tier: tier == "code", slow_run)]
+
+    def names(self):
+        return [c if isinstance(c, str) else c[0] for c in self.calls]
+
+    def run_batch(self, extra=None, runner=None, **kw):
+        seen = []
+        out = run_main(["batch", "--plan", self.plan_path] + (extra or []), self.root, runner or FakeRunner(),
+                       self.gates(**kw), tracker=lambda t, b: seen.append((t, b)))
+        return out + (seen,)
+
+    def assert_restored(self):
+        self.assertEqual(self.head(), self.start)
+        self.assertEqual(sh(self.root, "git", "status", "--porcelain"), "")
+
+    def two_branches(self):
+        self.branch("b1", "src/a.rs")
+        self.branch("b2", "src/b.rs")
+        self.plan([self.item(1, "b1"), self.item(2, "b2")])
+
+    def test_batch_two_items(self):
+        self.two_branches()
+        code, out, err, seen = self.run_batch()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(sh(self.root, "git", "log", "--format=%s", f"{self.start}..HEAD").splitlines(),
+                         ["land 2", "land 1"])
+        self.assertEqual(out.count("committed "), 2)
+        self.assertEqual(self.calls.count(("review", 1)), 1)
+        self.assertEqual(self.calls.count(("review", 2)), 1)
+        self.assertEqual(sorted(self.names()), ["fmt", "review", "review", "test-debug"])
+        records = [json.loads(p.read_text()) for p in sorted(Path(self.root, "results/gates").glob("*.json"))]
+        by_task = {r["task"]: r for r in records}
+        self.assertEqual(sorted(by_task), [1, 2])
+        self.assertEqual(by_task[1]["changed_paths"], ["src/a.rs"])
+        self.assertEqual(by_task[2]["changed_paths"], ["src/b.rs"])
+        self.assertEqual([by_task[t]["batch"]["position"] for t in (1, 2)], [1, 2])
+        self.assertEqual(by_task[1]["batch"]["tasks"], [1, 2])
+        self.assertEqual(by_task[1]["batch"]["tested_tree"], by_task[2]["batch"]["tested_tree"])
+        self.assertEqual([g["name"] for g in by_task[1]["gates"]], ["review", "fmt", "test-debug"])
+        self.assertEqual(sorted(t for t, _ in seen), [1, 2])
+        self.assertIn("Batch: tasks [1, 2], position 2", dict(seen)[2])
+        self.assertEqual(sh(self.root, "git", "status", "--porcelain"), "")
+
+    def test_batch_review_block(self):
+        self.two_branches()
+        code, out, _, _ = self.run_batch(review_fails_for=2)
+        self.assertEqual(code, 1)
+        self.assertIn("BATCH FAILED: review (task 2)", out)
+        self.assert_restored()
+        self.assertFalse(Path(self.root, "results").exists())
+
+    def test_batch_slow_gate_failure(self):
+        self.two_branches()
+        code, out, _, _ = self.run_batch(slow=gate.FAIL)
+        self.assertEqual(code, 1)
+        self.assertIn("BATCH FAILED: test-debug", out)
+        self.assert_restored()
+
+    def test_batch_conflict(self):
+        self.branch("b1", "base.txt", "one\n")
+        self.branch("b2", "base.txt", "two\n")
+        self.plan([self.item(1, "b1"), self.item(2, "b2")])
+        code, out, _, _ = self.run_batch()
+        self.assertEqual(code, 1)
+        self.assertIn("BATCH FAILED: merge of b2 (task 2)", out)
+        self.assert_restored()
+
+    def test_batch_tree_differs(self):
+        # A runner that stages one more file just before item 2 commits, so the landed tree
+        # differs from the tested one. No seam in gate.py is needed.
+        root = self.root
+
+        class Sneaky(FakeRunner):
+            def __call__(self, argv, timeout=None, cwd=None, env=None):
+                if argv[:4] == ["git", "commit", "-m", "land 2"]:
+                    stage(root, "src/sneak.rs")
+                return super().__call__(argv, timeout, cwd, env)
+
+        self.two_branches()
+        code, _, err, _ = self.run_batch(runner=Sneaky())
+        self.assertEqual(code, 2)
+        self.assertIn("the committed tree differs from the tested tree", err)
+        self.assert_restored()
+
+    def refused(self, expect):
+        code, out, err, _ = self.run_batch()
+        self.assertEqual(code, 2, out)
+        self.assertIn(expect, err)
+        self.assertEqual(self.head(), self.start)
+        self.assertEqual(self.calls, [])
+
+    def test_batch_refuse_bad_plans(self):
+        for name in "bcdef":
+            self.branch(name, f"src/{name}.rs")
+        self.plan([self.item(i, n) for i, n in enumerate("bcdef")])
+        self.refused("at most 4")
+        self.plan([self.item(1, "b"), self.item(1, "c")])
+        self.refused("twice")
+        self.plan([self.item(1, "b"), self.item(2, "b")])
+        self.refused("twice")
+        self.plan([self.item(1, "b", "a\nb")])
+        self.refused("one line")
+        self.plan([])
+        self.refused("list of")
+        Path(self.plan_path).write_text("{")
+        self.refused("cannot read")
+        Path(self.plan_path).unlink()
+        self.refused("cannot read")
+
+    def test_batch_refuse_dirty_tree(self):
+        self.branch("b1", "src/a.rs")
+        self.plan([self.item(1, "b1")])
+        stage(self.root, "src/staged.rs")
+        self.refused("staged")
+        sh(self.root, "git", "reset", "-q")
+        Path(self.root, "src/staged.rs").unlink()
+        Path(self.root, "base.txt").write_text("changed\n")
+        self.refused("unstaged")
+        sh(self.root, "git", "checkout", "base.txt")
+        Path(self.root, "loose.txt").write_text("x")
+        self.refused("untracked")
+
+    def test_batch_dry_run(self):
+        self.two_branches()
+        code, out, _, seen = self.run_batch(["--dry-run"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(self.names()), ["fmt", "review", "review", "test-debug"])
+        self.assert_restored()
+        self.assertEqual((seen, Path(self.root, "results").exists()), ([], False))
+
+    def test_batch_docs_item(self):
+        self.branch("b1", "docs/a.md")
+        self.branch("b2", "src/b.rs")
+        self.plan([self.item(1, "b1"), self.item(2, "b2")])
+        code, out, _, _ = self.run_batch()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls.count(("review", 1)), 0)
+        self.assertEqual(self.calls.count(("review", 2)), 1)
+        records = {json.loads(p.read_text())["task"]: json.loads(p.read_text())
+                   for p in Path(self.root, "results/gates").glob("*.json")}
+        self.assertEqual(records[1]["tier"], "docs")
+        self.assertNotIn("review", [g["name"] for g in records[1]["gates"]])
+        self.assertIn("review", [g["name"] for g in records[2]["gates"]])
 
 
 class ReviewGateTest(unittest.TestCase):

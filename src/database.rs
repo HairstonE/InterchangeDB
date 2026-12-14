@@ -62,6 +62,36 @@ pub type LsmDatabase = Database<LsmEngine>;
 // Generic API (all engines)
 // ---------------------------------------------------------------------------
 
+/// Take the exclusive lock on `<data_dir>/LOCK`, before recovery reads the
+/// log. A second opener (this process or another) gets an error naming the
+/// directory. The OS drops the lock if the process dies, so a crash leaves
+/// no stale lock.
+fn lock_directory(data_dir: &Path) -> Result<std::fs::File> {
+    // Every failure names the directory, whatever step failed.
+    let named = |what: &str, error: std::io::Error| {
+        Error::from(std::io::Error::new(
+            error.kind(),
+            format!("data directory {}: {what}: {error}", data_dir.display()),
+        ))
+    };
+    std::fs::create_dir_all(data_dir).map_err(|e| named("create", e))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join("LOCK"))
+        .map_err(|e| named("open LOCK file", e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("data directory {} is already open", data_dir.display()),
+        )
+        .into()),
+        Err(std::fs::TryLockError::Error(error)) => Err(named("lock", error)),
+    }
+}
+
 impl<E: StorageEngine> Database<E> {
     /// Create a database wrapping the given storage engine (no WAL).
     ///
@@ -125,8 +155,10 @@ impl<E: StorageEngine> Database<E> {
         policy: Arc<dyn IsolationPolicy>,
         sync_mode: crate::wal::SyncMode,
     ) -> Result<Self> {
+        let directory_lock = lock_directory(data_dir)?;
         let wal_dir = data_dir.join("wal");
-        let wal = Wal::open_with_sync_mode(&wal_dir, sync_mode)?;
+        let mut wal = Wal::open_with_sync_mode(&wal_dir, sync_mode)?;
+        wal.hold_directory_lock(directory_lock);
 
         // Run recovery: replay WAL records into the engine.
         let reader = wal.reader()?;

@@ -75,6 +75,7 @@ mod mvcc_isolation_test;
 mod mvcc_si_conflict_test;
 mod near_limit_sizes_test;
 mod nested_loop_join_test;
+mod open_lock_test;
 mod operator_tree_test;
 mod planner_comparison_test;
 mod planner_determinism_test;

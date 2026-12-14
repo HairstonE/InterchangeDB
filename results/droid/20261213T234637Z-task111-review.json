@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-13T23:46:37Z",
+  "finished_at": "2026-12-13T23:47:54Z",
+  "model": "gpt-6.2-sol",
+  "task": 111,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 75123,
+    "num_turns": 42,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"minor\",\n      \"file\": \"src/database.rs\",\n      \"line\": 88,\n      \"summary\": \"The contention error omits the directory name when the caller passes an empty path.\",\n      \"failure_scenario\": \"From a writable current directory, open a database with `Path::new(\\\"\\\")` and keep it alive, then call `Database::open` again with the same path. Both calls resolve `LOCK` in the current directory, but the second reports `data directory  is already open` without naming that directory.\"\n    }\n  ]\n}",
+    "session_id": "0bb3c3a4-2613-499b-a2fc-c667b469cf47",
+    "usage": {
+      "input_tokens": 160,
+      "output_tokens": 5054,
+      "cache_read_input_tokens": 271461,
+      "cache_creation_input_tokens": 60225,
+      "factory_credits": 91431,
+      "thinking_tokens": 3170,
+      "ttft_ms": 5897.125
+    }
+  }
+}

@@ -1,0 +1,158 @@
+{
+  "task": 111,
+  "message": "Q-63: a data directory is locked by the process that opens it",
+  "parent": "25d73b9c954df742442665244efe41cd78f244f1",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-wal/src/wal/mod.rs",
+    "src/database.rs",
+    "teeth/guards.tsv",
+    "teeth/patches/Q-63.patch",
+    "tests/it/main.rs",
+    "tests/it/open_lock_test.rs"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.8,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 11.2,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 77.2,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 412.2,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 475.2,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 865.1,
+      "command": "teeth/run.sh Q-54; teeth/run.sh Q-55; teeth/run.sh Q-53; teeth/run.sh Q-63"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 1842.8,
+  "started_at": "2026-12-13T23:46:24Z",
+  "finished_at": "2026-12-14T00:17:23Z",
+  "diff_stat": {
+    "files": 6,
+    "insertions": 259,
+    "deletions": 1
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-13T23:45:30+00:00",
+      "to": "2026-12-14T00:17:23+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 68,
+          "output": 28918,
+          "cache_write_5m": 0,
+          "cache_write_1h": 58707,
+          "cache_read": 5412738,
+          "responses": 28,
+          "usd": 3.1791236
+        },
+        "claude-sonnet-5-5": {
+          "input": 94,
+          "output": 34586,
+          "cache_write_5m": 260383,
+          "cache_write_1h": 0,
+          "cache_read": 3093927,
+          "responses": 47,
+          "usd": 1.3063981999999998
+        }
+      },
+      "usd": 4.4855218
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 160,
+          "output": 5054,
+          "cache_write_5m": 60225,
+          "cache_write_1h": 0,
+          "cache_read": 271461,
+          "runs": 1,
+          "factory_credits": 91431,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 91431
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 4.4855218,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "src/database.rs",
+        "line": 88,
+        "summary": "The contention error omits the directory name when the caller passes an empty path.",
+        "failure_scenario": "From a writable current directory, open a database with `Path::new(\"\")` and keep it alive, then call `Database::open` again with the same path. Both calls resolve `LOCK` in the current directory, but the second reports `data directory  is already open` without naming that directory."
+      }
+    ],
+    "droid_file": "results/droid/20261213T234637Z-task111-review.json",
+    "factory_credits": 91431
+  }
+}

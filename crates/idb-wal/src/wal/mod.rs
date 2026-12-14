@@ -99,6 +99,11 @@ pub struct Wal {
     /// effect unless armed.
     fail_next_sync: AtomicBool,
     fail_next_append: AtomicBool,
+    /// Q-63: the data directory's exclusive lock file. It lives here, not in
+    /// `Database`, because transaction handles share the `Arc<Wal>` and can
+    /// append after the `Database` drops; the lock must outlive every holder
+    /// that can write the log.
+    directory_lock: Option<std::fs::File>,
 }
 
 impl Wal {
@@ -129,7 +134,15 @@ impl Wal {
             sync_mode,
             fail_next_sync: AtomicBool::new(false),
             fail_next_append: AtomicBool::new(false),
+            directory_lock: None,
         })
+    }
+
+    /// Hand the data directory's lock file to the WAL, so it is released
+    /// when the last `Arc<Wal>` drops. Called once, before the WAL is shared.
+    pub fn hold_directory_lock(&mut self, lock: std::fs::File) {
+        assert!(self.directory_lock.is_none(), "directory lock set twice");
+        self.directory_lock = Some(lock);
     }
 
     /// Arm a one-shot failpoint (test support).

@@ -1,0 +1,13 @@
+diff --git a/src/database.rs b/src/database.rs
+index ed745d6..a56b7d7 100644
+--- a/src/database.rs
++++ b/src/database.rs
+@@ -512,7 +512,7 @@
+             // (see `Wal::sync_to`/`Wal::append`), so these calls return only
+             // on success: `sync_to` returns after the record is durable.
+             let commit_lsn = wal.append(&mut record)?;
+-            wal.sync_to(commit_lsn)?;
++            let _ = commit_lsn;
+         }
+ 
+         txn_mgr.lock_manager().release_all(txn_id);

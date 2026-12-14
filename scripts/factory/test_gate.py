@@ -134,8 +134,8 @@ class TierTest(unittest.TestCase):
 
     def test_shuttle_trigger(self):
         yes = ["crates/idb-storage/src/buffer/pool.rs", "crates/idb-storage/src/engines/btree/tree.rs",
-               "crates/idb-core/src/sync.rs", "tests/it/bpm_delete_shuttle.rs"]
-        no = ["crates/idb-storage/src/engines/lsm/a.rs", "tests/it/other.rs", "crates/idb-core/src/lib.rs"]
+               "crates/idb-core/src/sync.rs", "tests/it/bpm_delete_shuttle.rs", "src/database.rs"]
+        no = ["crates/idb-storage/src/engines/lsm/a.rs", "tests/it/other.rs", "crates/idb-core/src/lib.rs", "src/session.rs"]
         for path in yes:
             self.assertTrue(gate.touches_shuttle([path]), path)
         for path in no:

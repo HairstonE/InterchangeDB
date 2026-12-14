@@ -1,0 +1,28 @@
+diff --git a/crates/idb-txn/src/txn/lock_manager.rs b/crates/idb-txn/src/txn/lock_manager.rs
+index 2e3a3f5..a4655c8 100644
+--- a/crates/idb-txn/src/txn/lock_manager.rs
++++ b/crates/idb-txn/src/txn/lock_manager.rs
+@@ -231,11 +231,6 @@ impl LockManager {
+         // Block until granted or timeout.
+         let deadline = Instant::now() + self.lock_timeout;
+         loop {
+-            if granted_flag.load(Ordering::Acquire) {
+-                // Lock was granted by a releasing thread.
+-                return Ok(());
+-            }
+-
+             let now = Instant::now();
+             if now >= deadline {
+                 // Timeout — remove our request from the wait queue.
+@@ -250,6 +245,11 @@ impl LockManager {
+                 return Err(Error::LockTimeout);
+             }
+ 
++            if granted_flag.load(Ordering::Acquire) {
++                // Lock was granted by a releasing thread.
++                return Ok(());
++            }
++
+             // Release mutex and sleep until notified or deadline.
+             self.condvar.wait_until(&mut state, deadline);
+         }

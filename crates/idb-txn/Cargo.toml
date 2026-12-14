@@ -8,6 +8,12 @@ idb-core = { path = "../idb-core" }
 idb-storage = { path = "../idb-storage" }
 idb-wal = { path = "../idb-wal" }
 parking_lot = "0.12"
+# Q-44: sync_trace!'s shuttle arm expands `::shuttle::` paths at this crate's
+# call sites, so the dep must exist HERE, not just in idb-core.
+shuttle = { version = "0.9.1", optional = true }
+
+[features]
+shuttle = ["dep:shuttle", "idb-core/shuttle", "idb-storage/shuttle"]
 
 [dev-dependencies]
 tempfile = "3.10"

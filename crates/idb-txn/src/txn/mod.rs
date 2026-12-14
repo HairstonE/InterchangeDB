@@ -32,10 +32,10 @@ use std::fmt;
 use crate::common::{Error, Result};
 use crate::txn::isolation::{IsolationPolicy, SnapshotIsolation};
 use crate::wal::Lsn;
+use idb_core::sync::{AtomicU64, Ordering};
+use idb_core::sync::{Mutex, RwLock};
 pub use lock_manager::{LockManager, LockMode};
-use parking_lot::{Mutex, RwLock};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -461,7 +461,7 @@ impl TransactionManager {
     /// checkpoint time (T16.1).
     pub fn committed_txns_read(
         &self,
-    ) -> parking_lot::RwLockReadGuard<'_, HashMap<TxnId, Timestamp>> {
+    ) -> idb_core::sync::RwLockReadGuard<'_, HashMap<TxnId, Timestamp>> {
         self.committed_txns.read()
     }
 

@@ -35,10 +35,10 @@ pub use reader::WalReader;
 pub use record::{LogPayload, LogRecord, LogRecordType};
 pub use writer::{arm_open_dir_sync_failure, WalWriter};
 
+use idb_core::sync::{AtomicBool, AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use parking_lot::{Condvar, Mutex};
+use idb_core::sync::{Condvar, Mutex};
 
 use crate::common::Result;
 

@@ -1,0 +1,180 @@
+{
+  "task": 137,
+  "message": "T-4: the transaction layer and the log use the sync shim, with the first shuttle models",
+  "parent": "9b5f85e9dba5b0409bae405a8b5cb77689e9c90f",
+  "tier": "code",
+  "changed_paths": [
+    "Cargo.toml",
+    "crates/idb-core/src/sync.rs",
+    "crates/idb-txn/Cargo.toml",
+    "crates/idb-txn/src/txn/lock_manager.rs",
+    "crates/idb-txn/src/txn/mod.rs",
+    "crates/idb-wal/Cargo.toml",
+    "crates/idb-wal/src/wal/mod.rs",
+    "scripts/factory/gate.py",
+    "scripts/factory/test_gate.py",
+    "teeth/guards.tsv",
+    "teeth/patches/T-4.patch",
+    "teeth/patches/T-4b.patch",
+    "tests/it/main.rs",
+    "tests/it/txn_checkpoint_shuttle.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 176.1,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 23.0,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 24.4,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 386.6,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 554.7,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "pass",
+      "seconds": 359.9,
+      "command": "cargo test --release --features shuttle --test it shuttle -j 2"
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1186.7,
+      "command": "teeth/run.sh Q-54; teeth/run.sh Q-55; teeth/run.sh Q-53; teeth/run.sh T-4; teeth/run.sh T-4b"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 2713.1,
+  "started_at": "2026-12-14T04:07:31Z",
+  "finished_at": "2026-12-14T04:53:09Z",
+  "diff_stat": {
+    "files": 14,
+    "insertions": 739,
+    "deletions": 14
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-14T03:14:48+00:00",
+      "to": "2026-12-14T04:53:09+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 84,
+          "output": 33945,
+          "cache_write_5m": 0,
+          "cache_write_1h": 61810,
+          "cache_read": 6977378,
+          "responses": 32,
+          "usd": 3.7429076
+        },
+        "claude-sonnet-5-5": {
+          "input": 334,
+          "output": 114846,
+          "cache_write_5m": 460904,
+          "cache_write_1h": 0,
+          "cache_read": 26062204,
+          "responses": 162,
+          "usd": 4.9076084
+        }
+      },
+      "usd": 8.650516
+    },
+    "droid": {
+      "runs": 6,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 1460,
+          "output": 46053,
+          "cache_write_5m": 544829,
+          "cache_write_1h": 0,
+          "cache_read": 3838245,
+          "runs": 6,
+          "factory_credits": 883771,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 883771
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 8.650516,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "major",
+        "file": "tests/it/txn_checkpoint_shuttle.rs",
+        "line": 326,
+        "summary": "The release-versus-timeout model counts uncontended grants, so it can pass without a queued waiter ever winning the race.",
+        "failure_scenario": "If the model clock were changed to treat durations below one second as zero, a contended 5 ms request would time out before waiting. Executions where the releaser runs before the waiter acquires the lock-manager mutex would still count as grants. Both outcome assertions and the lock-ownership checks could pass even though no queued 5 ms request can be granted."
+      },
+      {
+        "severity": "minor",
+        "file": "tests/it/txn_checkpoint_shuttle.rs",
+        "line": 488,
+        "summary": "The seam test checks that `wait_for` advances the clock, but not that it releases the mutex.",
+        "failure_scenario": "If `wait_for` yielded and advanced the epoch without dropping its guard, these assertions would still pass. The two-committer control would not expose the missing unlock either: it has at most one follower, and the leader never takes the follower mutex."
+      }
+    ],
+    "droid_file": "results/droid/20261214T040731Z-task137-review.json",
+    "factory_credits": 182415
+  },
+  "batch": {
+    "tasks": [
+      137
+    ],
+    "tested_tree": "4b3ec4911cb16ec6ea98b9d7e7997f230c7a518f",
+    "position": 1
+  }
+}

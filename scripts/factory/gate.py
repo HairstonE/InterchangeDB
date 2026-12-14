@@ -32,6 +32,11 @@ SHUTTLE_PREFIXES = (
     "crates/idb-storage/src/buffer/",
     "crates/idb-storage/src/engines/btree/",
     "crates/idb-core/src/sync.rs",
+    # The transaction layer and the log use the shim since T-4 (owner decision 2026-12-13).
+    "crates/idb-txn/",
+    "crates/idb-wal/",
+    # The crash-recovery models drive `commit_txn` and `checkpoint`, which live here.
+    "src/database.rs",
 )
 DOC_PATTERNS = ("*.md", "docs/*", "specs/*")  # fnmatch `*` crosses `/`, so these are recursive.
 SCRIPT_PATTERNS = ("scripts/*", ".claude/*")

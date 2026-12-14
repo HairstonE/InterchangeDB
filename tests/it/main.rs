@@ -15,6 +15,8 @@ mod bpm_flush_shuttle;
 mod bpm_swap_shuttle;
 #[cfg(feature = "shuttle")]
 mod btree_scan_shuttle;
+#[cfg(feature = "shuttle")]
+mod txn_checkpoint_shuttle;
 
 mod acid_test;
 mod analyze_table_test;

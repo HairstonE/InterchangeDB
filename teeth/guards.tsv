@@ -33,3 +33,5 @@ Q-70b	cargo test --release --test it q70_open_refuses_a -j 2	600
 Q-70c	cargo test --release --test it q70_open_refuses -j 2	600
 Q-70d	cargo test --release --test it q70_overlapping_compaction -j 2	600
 Q-70e	cargo test --release --test it q70_compaction_output -j 2	600
+T-4	cargo test --release --features shuttle --test it txn_checkpoint_shuttle -j 2	900
+T-4b	cargo test --release --features shuttle --test it txn_checkpoint_shuttle -j 2	900

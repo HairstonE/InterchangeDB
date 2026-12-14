@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-14T04:07:31Z",
+  "finished_at": "2026-12-14T04:10:30Z",
+  "model": "gpt-6.2-sol",
+  "task": 137,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 176096,
+    "num_turns": 78,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"major\",\n      \"file\": \"tests/it/txn_checkpoint_shuttle.rs\",\n      \"line\": 326,\n      \"summary\": \"The release-versus-timeout model counts uncontended grants, so it can pass without a queued waiter ever winning the race.\",\n      \"failure_scenario\": \"If the model clock were changed to treat durations below one second as zero, a contended 5 ms request would time out before waiting. Executions where the releaser runs before the waiter acquires the lock-manager mutex would still count as grants. Both outcome assertions and the lock-ownership checks could pass even though no queued 5 ms request can be granted.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"file\": \"tests/it/txn_checkpoint_shuttle.rs\",\n      \"line\": 488,\n      \"summary\": \"The seam test checks that `wait_for` advances the clock, but not that it releases the mutex.\",\n      \"failure_scenario\": \"If `wait_for` yielded and advanced the epoch without dropping its guard, these assertions would still pass. The two-committer control would not expose the missing unlock either: it has at most one follower, and the leader never takes the follower mutex.\"\n    }\n  ]\n}",
+    "session_id": "62ad5bfd-4da2-44c1-b283-dd136e060020",
+    "usage": {
+      "input_tokens": 280,
+      "output_tokens": 9625,
+      "cache_read_input_tokens": 877035,
+      "cache_creation_input_tokens": 108604,
+      "factory_credits": 182415,
+      "thinking_tokens": 5444,
+      "ttft_ms": 3350.785714285714
+    }
+  }
+}

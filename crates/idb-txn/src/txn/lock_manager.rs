@@ -18,12 +18,12 @@
 //! waiters ahead of them. This prevents starvation of exclusive requests
 //! by a continuous stream of shared requests.
 
+use idb_core::sync::{AtomicBool, Ordering};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use parking_lot::{Condvar, Mutex};
+use idb_core::sync::{Condvar, Instant, Mutex};
 
 use super::TxnId;
 use crate::common::{Error, Result};

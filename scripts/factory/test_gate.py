@@ -2,6 +2,7 @@
 #
 # test_tier_*             tier selection for docs, scripts, code, and mixed changes.
 # test_shuttle_trigger    which changed paths switch the shuttle gate on.
+# test_patch_files*       patch headers with any one-letter prefix (a/ b/ or i/ w/) give the patched files.
 # test_teeth_rows*        guards.tsv rows are chosen by shared area (storage crate: by module), by a changed own patch, or by a new/changed line.
 # test_stops_at_first_fail  the driver stops at the first failing gate, names it, exits 1, no commit, no record.
 # test_not_built_*        a not_built gate does not block and is listed in the record.
@@ -160,6 +161,13 @@ class TierTest(unittest.TestCase):
         # Outside crates/, the top-level directory is the area.
         Path(root, "teeth/patches/Q-3.patch").write_text(PATCH.format(p="src/engines/a.rs"))
         self.assertEqual(gate.teeth_rows(root, ["src/lib.rs"]), [("Q-3", 300)])
+
+    def test_patch_files_any_prefix(self):
+        # git writes i/ and w/ under diff.mnemonicPrefix; a row with such a patch must still be selected.
+        mnemonic = "diff --git i/src/a.rs w/src/a.rs\n--- i/src/a.rs\n+++ w/src/a.rs\n@@ -1 +1 @@\n-x\n+y\n"
+        self.assertEqual(gate.patch_files(mnemonic), {"src/a.rs"})
+        self.assertEqual(gate.patch_files(PATCH.format(p="src/b.rs")), {"src/b.rs"})
+        self.assertEqual(gate.patch_files("--- /dev/null\n+++ w/src/new.rs\n"), {"src/new.rs"})
 
     def test_teeth_rows_storage_modules(self):
         # The storage crate is split by module: an LSM change does not run a B+Tree or buffer row,

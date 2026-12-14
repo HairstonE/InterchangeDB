@@ -124,8 +124,11 @@ def areas_touch(left, right):
 
 
 def patch_files(patch_text):
-    return set(re.findall(r"^\+\+\+ b/(\S+)", patch_text, re.M)) | set(
-        re.findall(r"^--- a/(\S+)", patch_text, re.M)
+    # Any one-letter prefix: git writes `i/` and `w/` (not `a/` and `b/`) when
+    # diff.mnemonicPrefix is set, and 17 patches on main carry those. With the old `a/`, `b/`
+    # match their rows had no files, so the area rule never selected them.
+    return set(re.findall(r"^\+\+\+ [a-z]/(\S+)", patch_text, re.M)) | set(
+        re.findall(r"^--- [a-z]/(\S+)", patch_text, re.M)
     )
 
 

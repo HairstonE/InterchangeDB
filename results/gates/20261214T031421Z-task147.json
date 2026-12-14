@@ -1,0 +1,87 @@
+{
+  "task": 147,
+  "message": "F-16: the gate reads planted-bug patch headers with any one-letter prefix",
+  "parent": "0ef1f50ae42119871d95d141babf84d2f3da8b6b",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/gate.py",
+    "scripts/factory/test_gate.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 24.9,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 24.9,
+  "started_at": "2026-12-14T03:14:21Z",
+  "finished_at": "2026-12-14T03:14:46Z",
+  "diff_stat": {
+    "files": 2,
+    "insertions": 13,
+    "deletions": 2
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-14T01:41:29+00:00",
+      "to": "2026-12-14T03:14:46+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 172,
+          "output": 68715,
+          "cache_write_5m": 0,
+          "cache_write_1h": 240427,
+          "cache_read": 18020929,
+          "responses": 69,
+          "usd": 10.200993800000001
+        },
+        "claude-sonnet-5-5": {
+          "input": 480,
+          "output": 130245,
+          "cache_write_5m": 683428,
+          "cache_write_1h": 0,
+          "cache_read": 22523285,
+          "responses": 220,
+          "usd": 5.2643085
+        }
+      },
+      "usd": 15.465302300000001
+    },
+    "droid": {
+      "runs": 11,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 2460,
+          "output": 76061,
+          "cache_write_5m": 893744,
+          "cache_write_1h": 0,
+          "cache_read": 5703376,
+          "runs": 11,
+          "factory_credits": 1428150,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1428150
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 15.465302300000001,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "batch": {
+    "tasks": [
+      147
+    ],
+    "tested_tree": "dad27629d8c9a683dc856a1949a3cff7f6deb030",
+    "position": 1
+  }
+}

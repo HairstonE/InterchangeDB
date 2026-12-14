@@ -83,6 +83,8 @@ Batches (added 2026-12-13): `gate.py batch --plan FILE` runs the slow gates once
 
 Scope of the review (changed 2026-12-13, owner decision): a finding blocks only if the change adds the defect or makes it worse. A defect that the code already had before the change is a note, and the coordinator files each note as a tracker task of its own. The reason is the record of task 120 (Q-69): 16 review rounds for one landing, because every old defect near the change blocked it.
 
+Normal use bar (owner decision 2026-12-14): "All fixes and tests should be only slightly beyond the realm of normal use or heavy use or agentic heavy use. Guarding against any possibility in extreme tail cases is too much." A finding blocks, a fix is built, and a test is written only for a scenario made of: use through the public entry points at any load, also by many automated agents at once; a crash or a power loss at any moment; an I/O error or a full disk. Any other scenario is a note and becomes a tracker task. When the same question returns in review, the coordinator asks "does this occur in normal use, also heavy use?" and, if not, logs it and lands the change.
+
 Review round cap (owner decision 2026-12-14). The coordinator writes `Review round: N` into the task text before each review. From round 4 on, a finding blocks only if it loses or corrupts data, or gives a wrong answer, in normal use or after a crash. Other findings become tracker tasks. A task can state what its component does not defend against; findings that need what the task excludes are notes in every round.
 
 **Nightly.** Elle with several repeats (its random histories differ per run), long soak tests, and long random-query runs (Additions 1 and 2). The nightly job uses no model.

@@ -1,0 +1,81 @@
+{
+  "task": 163,
+  "message": "F-21: the review, the fixes, and the tests hold to the normal use bar",
+  "parent": "5aabcb3ae94a918f8f52a404efb5a9357ceb298a",
+  "tier": "docs",
+  "changed_paths": [
+    ".claude/skills/fanout/SKILL.md",
+    "scripts/factory/review_prompt.md",
+    "specs/01-software-factory-additions.md"
+  ],
+  "gates": [],
+  "seconds_total": 0.0,
+  "started_at": "2026-12-14T20:41:22Z",
+  "finished_at": "2026-12-14T20:41:22Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 8,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-14T18:21:16+00:00",
+      "to": "2026-12-14T20:41:22+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 178,
+          "output": 54224,
+          "cache_write_5m": 0,
+          "cache_write_1h": 176027,
+          "cache_read": 13192999,
+          "responses": 72,
+          "usd": 7.625415800000001
+        },
+        "claude-sonnet-5-5": {
+          "input": 244,
+          "output": 88500,
+          "cache_write_5m": 284909,
+          "cache_write_1h": 0,
+          "cache_read": 13117362,
+          "responses": 122,
+          "usd": 2.9094967
+        }
+      },
+      "usd": 10.5349125
+    },
+    "droid": {
+      "runs": 7,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 1600,
+          "output": 68967,
+          "cache_write_5m": 655241,
+          "cache_write_1h": 0,
+          "cache_read": 4963896,
+          "runs": 7,
+          "factory_credits": 1130983,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1130983
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 10.5349125,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "batch": {
+    "tasks": [
+      163
+    ],
+    "tested_tree": "b7a0362eb67118836982699318e3421e69307de6",
+    "position": 1
+  }
+}

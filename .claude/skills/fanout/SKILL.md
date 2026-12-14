@@ -109,3 +109,7 @@ Final report:
   axis is involved.
 - Each unit must be small enough to review as one sitting; "done" means
   verified, not written.
+
+## The normal use bar (owner rule, 2026-12-14)
+
+Every brief carries this line: "Build fixes and tests only for normal use, heavy use, heavy use by many automated agents, and a crash, power loss, or I/O error during such use, plus a small margin. Do not build a guard or a test for an extreme tail case (a file edited by hand, another program in the data directory, sizes no setup reaches): report it, and the coordinator files a task."

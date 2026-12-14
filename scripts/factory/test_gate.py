@@ -2,7 +2,7 @@
 #
 # test_tier_*             tier selection for docs, scripts, code, and mixed changes.
 # test_shuttle_trigger    which changed paths switch the shuttle gate on.
-# test_teeth_rows*        guards.tsv rows are chosen by shared area, by a changed own patch, or by a new/changed line.
+# test_teeth_rows*        guards.tsv rows are chosen by shared area (storage crate: by module), by a changed own patch, or by a new/changed line.
 # test_stops_at_first_fail  the driver stops at the first failing gate, names it, exits 1, no commit, no record.
 # test_not_built_*        a not_built gate does not block and is listed in the record.
 # test_timeout            a timeout is a failure.
@@ -160,6 +160,28 @@ class TierTest(unittest.TestCase):
         # Outside crates/, the top-level directory is the area.
         Path(root, "teeth/patches/Q-3.patch").write_text(PATCH.format(p="src/engines/a.rs"))
         self.assertEqual(gate.teeth_rows(root, ["src/lib.rs"]), [("Q-3", 300)])
+
+    def test_teeth_rows_storage_modules(self):
+        # The storage crate is split by module: an LSM change does not run a B+Tree or buffer row,
+        # and a file outside every module (lib.rs, engines/mod.rs, Cargo.toml) runs them all.
+        tmp, root = make_repo()
+        self.addCleanup(tmp.cleanup)
+        Path(root, "teeth/patches").mkdir(parents=True)
+        Path(root, "teeth/guards.tsv").write_text(GUARDS)
+        Path(root, "teeth/patches/Q-1.patch").write_text(PATCH.format(p="crates/idb-storage/src/engines/lsm/a.rs"))
+        Path(root, "teeth/patches/Q-2.patch").write_text(PATCH.format(p="crates/idb-storage/src/engines/btree/b.rs"))
+        Path(root, "teeth/patches/Q-3.patch").write_text(PATCH.format(p="crates/idb-storage/src/buffer/c.rs"))
+        sh(root, "git", "add", "-A")
+        sh(root, "git", "commit", "-q", "-m", "teeth")
+        storage = "crates/idb-storage/"
+        self.assertEqual(gate.teeth_rows(root, [storage + "src/engines/lsm/mod.rs"]), [("Q-1", 300)])
+        self.assertEqual(gate.teeth_rows(root, [storage + "src/engines/btree/tree.rs"]), [("Q-2", 400)])
+        self.assertEqual(gate.teeth_rows(root, [storage + "src/buffer/pool.rs"]), [("Q-3", 300)])
+        self.assertEqual(gate.teeth_rows(root, [storage + "src/storage/disk.rs"]), [])
+        everything = [("Q-1", 300), ("Q-2", 400), ("Q-3", 300)]
+        for path in ("src/lib.rs", "src/engines/mod.rs", "Cargo.toml"):
+            self.assertEqual(gate.teeth_rows(root, [storage + path]), everything, path)
+        self.assertEqual(gate.area_of("crates/idb-txn/src/txn/mvcc.rs"), "crates/idb-txn/")
 
 
     def teeth_repo(self):

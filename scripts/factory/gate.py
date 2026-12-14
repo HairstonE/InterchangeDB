@@ -100,11 +100,27 @@ def touches_shuttle(changed):
 
 
 def area_of(path):
-    """`crates/<name>/` for crate paths, else the top-level directory (or file)."""
+    """`crates/<name>/` for crate paths, else the top-level directory (or file).
+
+    NOTE: the storage crate is split by module (owner decision 2026-12-13): `src/engines/<engine>/`
+    and `src/<module>/` are areas of their own, because most planted bugs live in that crate and a
+    change to one engine ran every row of the others (1,818 s of teeth on task 121). A file that
+    belongs to no module (`src/lib.rs`, `src/engines/mod.rs`, `Cargo.toml`) keeps the crate area,
+    which `areas_touch` matches against every module. The nightly job runs every row.
+    """
     parts = path.split("/")
     if parts[0] == "crates" and len(parts) > 2:
+        if parts[1] == "idb-storage" and parts[2] == "src":
+            depth = 5 if parts[3] == "engines" else 4
+            if len(parts) > depth:
+                return "/".join(parts[:depth]) + "/"
         return "/".join(parts[:2]) + "/"
     return parts[0] + ("/" if len(parts) > 1 else "")
+
+
+def areas_touch(left, right):
+    """True when an area of one set is, or contains, an area of the other."""
+    return any(a.startswith(b) or b.startswith(a) for a in left for b in right)
 
 
 def patch_files(patch_text):
@@ -135,7 +151,7 @@ def teeth_rows(root, changed):
         if (
             own_patch_changed
             or line not in old_lines
-            or {area_of(f) for f in patch_files(patch.read_text())} & areas
+            or areas_touch({area_of(f) for f in patch_files(patch.read_text())}, areas)
         ):
             limit = int(cols[2]) if len(cols) > 2 and cols[2].strip() else TEETH_LIMIT_DEFAULT_S
             rows.append((cols[0], limit))

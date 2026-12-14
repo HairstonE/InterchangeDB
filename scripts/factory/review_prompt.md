@@ -19,6 +19,8 @@ Severity:
 
 Scope. A finding blocks only if the diff adds the defect or makes it worse. Ask of every finding: does the code before the diff fail in the same scenario? If it does, the defect is old. Report an old defect with severity `note` and the same fields, also when the diff edits the same function or the same lines, and also when the diff fixes a similar defect nearby. Two exceptions make an old defect block: the task's "Done when" line requires the fix, or the diff removes a guard so that the scenario becomes reachable or does more damage than before. A note never justifies the verdict "block". Tests are judged the same way: a weak test that the diff adds or changes can block, and a weak test that the diff did not touch is a note.
 
+Round cap. Look in the task text for a line that starts with `Review round:` followed by a number. If the number is greater than 3, a finding blocks only if it loses or corrupts data, or gives a wrong answer, in normal use or after a crash of the process or the machine. A finding that needs another process to rename, relink, replace, or edit files of the data directory, a file damaged by hand in a way that no crash produces, or a build for another platform, is a `note` in such a round. The task text can also state what a component does not defend against; a finding that needs what the task excludes is a `note` in every round. Report every note with the same fields, so that it can become its own task.
+
 Set `verdict` to "block" if you report any blocker. Otherwise set it to "pass". A "block" verdict needs at least one blocker or major finding.
 
 Your final answer MUST be one JSON object and nothing else (no prose before or after it, no code fence):

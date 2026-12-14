@@ -83,6 +83,8 @@ Batches (added 2026-12-13): `gate.py batch --plan FILE` runs the slow gates once
 
 Scope of the review (changed 2026-12-13, owner decision): a finding blocks only if the change adds the defect or makes it worse. A defect that the code already had before the change is a note, and the coordinator files each note as a tracker task of its own. The reason is the record of task 120 (Q-69): 16 review rounds for one landing, because every old defect near the change blocked it.
 
+Review round cap (owner decision 2026-12-14). The coordinator writes `Review round: N` into the task text before each review. From round 4 on, a finding blocks only if it loses or corrupts data, or gives a wrong answer, in normal use or after a crash. Other findings become tracker tasks. A task can state what its component does not defend against; findings that need what the task excludes are notes in every round.
+
 **Nightly.** Elle with several repeats (its random histories differ per run), long soak tests, and long random-query runs (Additions 1 and 2). The nightly job uses no model.
 
 **Periodic.** An audit for tests that no longer catch anything. A test that kills no mutant is a candidate for removal. Removing a test is a design decision and goes to Erich.

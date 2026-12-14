@@ -1,0 +1,80 @@
+{
+  "task": 158,
+  "message": "F-19: the review has a round cap",
+  "parent": "989326e1e9b17fe7067165a718ad49340ae12ead",
+  "tier": "docs",
+  "changed_paths": [
+    "scripts/factory/review_prompt.md",
+    "specs/01-software-factory-additions.md"
+  ],
+  "gates": [],
+  "seconds_total": 0.0,
+  "started_at": "2026-12-14T18:21:07Z",
+  "finished_at": "2026-12-14T18:21:07Z",
+  "diff_stat": {
+    "files": 2,
+    "insertions": 4,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-14T04:53:12+00:00",
+      "to": "2026-12-14T18:21:07+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 82,
+          "output": 49793,
+          "cache_write_5m": 0,
+          "cache_write_1h": 372200,
+          "cache_read": 9340357,
+          "responses": 33,
+          "usd": 9.8156474
+        },
+        "claude-sonnet-5-5": {
+          "input": 398,
+          "output": 151540,
+          "cache_write_5m": 827181,
+          "cache_write_1h": 0,
+          "cache_read": 30237459,
+          "responses": 194,
+          "usd": 6.6078944
+        }
+      },
+      "usd": 16.4235418
+    },
+    "droid": {
+      "runs": 4,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 740,
+          "output": 29405,
+          "cache_write_5m": 317272,
+          "cache_write_1h": 0,
+          "cache_read": 1979580,
+          "runs": 4,
+          "factory_credits": 514686,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 514686
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 16.4235418,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "batch": {
+    "tasks": [
+      158
+    ],
+    "tested_tree": "0f7e4b54178960396db854edf9da1a24be19b3c0",
+    "position": 1
+  }
+}

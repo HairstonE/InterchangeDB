@@ -43,6 +43,13 @@ pub trait DiskManager: Send {
 
     /// Total backing-storage size in bytes (`page_count * PAGE_SIZE`).
     fn file_size(&self) -> u64;
+
+    /// Commit point: make every write so far durable as one unit. Called at
+    /// the end of a pool flush-all. Default no-op (backends that are already
+    /// durable per write, or not durable at all).
+    fn sync(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

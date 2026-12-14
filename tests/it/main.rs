@@ -105,6 +105,12 @@ mod txn_engine_test;
 mod txn_isolation_test;
 // Unix only: the tests assert death by SIGABRT.
 #[cfg(unix)]
+mod page_journal_test;
+// Unix only: the tests assert death by SIGABRT (`ExitStatusExt::signal`).
+#[cfg(unix)]
+mod page_journal_wal_rule_test;
+// Unix only: the tests assert death by SIGABRT.
+#[cfg(unix)]
 mod wal_commit_failure_test;
 mod wal_group_commit_test;
 mod wal_test;

@@ -304,7 +304,16 @@ impl BufferPoolManager {
         for page_id in page_ids {
             self.flush_page(page_id)?;
         }
-        Ok(())
+        // Commit point for backends that journal their writes (Q-74).
+        // Lock order: the loop above takes and releases page_table, replacer
+        // and disk_manager one at a time and holds none of them here, so this
+        // is the only lock held. Eviction takes pt -> replacer and releases
+        // them, then holds a page latch (try_flush_frame) and takes disk_manager for
+        // its write (write_back_if_dirty): latch -> disk_manager. sync takes
+        // disk_manager and no latch, and no path takes another lock while
+        // holding disk_manager, so the two cannot form a cycle. Callers (engine.rs flush, benches, tests) go
+        // through the pool and never hold disk_manager, which is private.
+        self.disk_manager.lock().sync()
     }
 
     /// Get buffer pool statistics.

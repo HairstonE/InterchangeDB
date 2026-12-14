@@ -1,0 +1,23 @@
+diff --git a/crates/idb-storage/src/storage/journaled_disk_manager.rs b/crates/idb-storage/src/storage/journaled_disk_manager.rs
+index 8a87fe0..d18efe9 100644
+--- a/crates/idb-storage/src/storage/journaled_disk_manager.rs
++++ b/crates/idb-storage/src/storage/journaled_disk_manager.rs
+@@ -511,15 +511,9 @@ impl DiskManager for JournaledDiskManager {
+         let record_crc = crc(&record);
+         record.extend_from_slice(&record_crc.to_le_bytes());
+         assert_eq!(record.len(), RECORD_BYTES);
+-        // An I/O error may have written part of the record, so it poisons.
+-        let appended = self
+-            .ensure_header()
+-            .and_then(|()| Ok(self.journal.write_all_at(&record, record_offset(seq))?));
+-        appended.inspect_err(|_| self.poisoned = true)?;
+-        self.journal_len = record_offset(seq + 1);
+-        self.journal_len_peak = self.journal_len_peak.max(self.journal_len);
+-        self.latest.insert(page_id.0, seq);
+-        self.entries.push((page_id.0, record_crc));
++        // PLANTED: write in place again, as before Q-74.
++        self.data
++            .write_all_at(page.as_slice(), page_id.0 as u64 * PAGE_SIZE as u64)?;
+         Ok(())
+     }
+ 

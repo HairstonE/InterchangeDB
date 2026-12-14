@@ -35,3 +35,7 @@ Q-70d	cargo test --release --test it q70_overlapping_compaction -j 2	600
 Q-70e	cargo test --release --test it q70_compaction_output -j 2	600
 T-4	cargo test --release --features shuttle --test it txn_checkpoint_shuttle -j 2	900
 T-4b	cargo test --release --features shuttle --test it txn_checkpoint_shuttle -j 2	900
+Q-74	cargo test --release --test it q74_ -j 2	600
+Q-74b	cargo test --release --test it q74_swapped_records -j 2	600
+Q-74c	cargo test --release --test it q74_damaged_record_before_sync -j 2	600
+Q-74d	cargo test --release --test it q74_foreign_file -j 2	600

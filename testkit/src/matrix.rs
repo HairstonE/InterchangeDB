@@ -32,6 +32,8 @@ macro_rules! for_each_disk {
     ($cb:ident) => {
         $cb!(memory, $crate::disk::memory);
         $cb!(file, $crate::disk::file);
+        #[cfg(unix)]
+        $cb!(journaled, $crate::disk::journaled);
         $cb!(fault_passthrough, $crate::disk::fault);
     };
 }

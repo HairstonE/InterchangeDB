@@ -1,4 +1,4 @@
-//! `DiskManager` axis: the three implementations (the registry's leaves) and
+//! `DiskManager` axis: the implementations (the registry's leaves) and
 //! [`assert_contract`] — the in-session storage contract every backend must
 //! satisfy. Driven from [`crate::for_each_disk`].
 //!
@@ -7,6 +7,8 @@
 //! pass-through. (File-specific *persistence across reopen* is not a universal
 //! contract and stays in a File-only test.)
 
+#[cfg(unix)]
+use interchangedb::storage::JournaledDiskManager;
 use interchangedb::storage::{DiskManager, FileDiskManager, MemoryDiskManager};
 use interchangedb::{Page, PAGE_SIZE};
 
@@ -20,6 +22,13 @@ pub fn memory() -> Built<MemoryDiskManager> {
 pub fn file() -> Built<FileDiskManager> {
     let dir = tempfile::tempdir().unwrap();
     let dm = FileDiskManager::create(dir.path().join("disk.db")).unwrap();
+    Built::with_dir(dm, dir)
+}
+
+#[cfg(unix)]
+pub fn journaled() -> Built<JournaledDiskManager> {
+    let dir = tempfile::tempdir().unwrap();
+    let dm = JournaledDiskManager::open_or_create(dir.path().join("disk.db")).unwrap();
     Built::with_dir(dm, dir)
 }
 

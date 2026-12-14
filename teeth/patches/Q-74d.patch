@@ -1,0 +1,14 @@
+diff --git a/crates/idb-storage/src/storage/journaled_disk_manager.rs b/crates/idb-storage/src/storage/journaled_disk_manager.rs
+index b069617..3cb9744 100644
+--- a/crates/idb-storage/src/storage/journaled_disk_manager.rs
++++ b/crates/idb-storage/src/storage/journaled_disk_manager.rs
+@@ -364,7 +364,8 @@ impl JournaledDiskManager {
+             return Err(not_a_journal(journal_path));
+         }
+         if header[..MAGIC.len()] != MAGIC[..] {
+-            return Err(not_a_journal(journal_path));
++            // PLANTED: a foreign file is treated as an uncommitted journal.
++            return self.empty_journal();
+         }
+         let Some(commit) = parse_header(&header)? else {
+             return self.empty_journal();

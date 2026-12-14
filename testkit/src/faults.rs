@@ -161,12 +161,20 @@ impl<D: DiskManager> DiskManager for FaultInjectionDiskManager<D> {
     fn file_size(&self) -> u64 {
         self.inner.file_size()
     }
+
+    // Without this forward the trait default (a no-op) would swallow the commit
+    // point of a journaling inner disk, and a crash sweep would pass for the
+    // wrong reason.
+    fn sync(&mut self) -> Result<()> {
+        self.inner.sync()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use interchangedb::storage::MemoryDiskManager;
+    use std::sync::Arc;
 
     #[test]
     fn no_injection_is_pass_through() {
@@ -275,6 +283,51 @@ mod tests {
                 .iter()
                 .all(|&b| b == 0xCD),
             "non-node page is written intact"
+        );
+    }
+
+    /// Counts `sync` calls through a shared counter; everything else is a
+    /// pass-through to memory.
+    struct SyncCounting {
+        inner: MemoryDiskManager,
+        syncs: Arc<AtomicUsize>,
+    }
+
+    impl DiskManager for SyncCounting {
+        fn read_page(&mut self, page_id: PageId) -> Result<Page> {
+            self.inner.read_page(page_id)
+        }
+        fn write_page(&mut self, page_id: PageId, page: &Page) -> Result<()> {
+            self.inner.write_page(page_id, page)
+        }
+        fn allocate_page(&mut self) -> Result<PageId> {
+            self.inner.allocate_page()
+        }
+        fn page_count(&self) -> u32 {
+            self.inner.page_count()
+        }
+        fn file_size(&self) -> u64 {
+            self.inner.file_size()
+        }
+        fn sync(&mut self) -> Result<()> {
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sync_is_forwarded_to_the_inner_disk() {
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let mut dm = FaultInjectionDiskManager::new(SyncCounting {
+            inner: MemoryDiskManager::new(),
+            syncs: Arc::clone(&syncs),
+        });
+        dm.sync().unwrap();
+        dm.sync().unwrap();
+        assert_eq!(
+            syncs.load(Ordering::SeqCst),
+            2,
+            "sync must reach the inner disk"
         );
     }
 }

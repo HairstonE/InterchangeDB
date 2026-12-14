@@ -1,0 +1,204 @@
+{
+  "task": 127,
+  "message": "Q-74: a page journal disk manager keeps a B+Tree data file equal to its last flush",
+  "parent": "1f2a32bdd9ec6e4c72bfb5aba3f5ae437b9534d8",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-storage/src/buffer/buffer_pool_manager.rs",
+    "crates/idb-storage/src/storage/disk_manager.rs",
+    "crates/idb-storage/src/storage/journaled_disk_manager.rs",
+    "crates/idb-storage/src/storage/mod.rs",
+    "src/lib.rs",
+    "teeth/guards.tsv",
+    "teeth/patches/Q-74.patch",
+    "teeth/patches/Q-74b.patch",
+    "teeth/patches/Q-74c.patch",
+    "teeth/patches/Q-74d.patch",
+    "testkit/src/disk.rs",
+    "testkit/src/faults.rs",
+    "testkit/src/matrix.rs",
+    "tests/it/dst_recovery_test.rs",
+    "tests/it/main.rs",
+    "tests/it/page_journal_test.rs",
+    "tests/it/page_journal_wal_rule_test.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 196.6,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.6,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 31.4,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 587.3,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 617.3,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "pass",
+      "seconds": 378.3,
+      "command": "cargo test --release --features shuttle --test it shuttle -j 2"
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1631.6,
+      "command": "teeth/run.sh Q-30; teeth/run.sh Q-35; teeth/run.sh Q-46; teeth/run.sh Q-47; teeth/run.sh Q-48; teeth/run.sh Q-51; teeth/run.sh Q-49; teeth/run.sh Q-50; teeth/run.sh Q-63; teeth/run.sh T-4; teeth/run.sh Q-74; teeth/run.sh Q-74b; teeth/run.sh Q-74c; teeth/run.sh Q-74d"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 3445.1,
+  "started_at": "2026-12-14T22:17:25Z",
+  "finished_at": "2026-12-14T23:14:50Z",
+  "diff_stat": {
+    "files": 17,
+    "insertions": 2141,
+    "deletions": 9
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-14T20:41:25+00:00",
+      "to": "2026-12-14T23:14:50+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 116,
+          "output": 43175,
+          "cache_write_5m": 0,
+          "cache_write_1h": 280003,
+          "cache_read": 9802903,
+          "responses": 45,
+          "usd": 8.1685566
+        },
+        "claude-sonnet-5-5": {
+          "input": 364,
+          "output": 137334,
+          "cache_write_5m": 681457,
+          "cache_write_1h": 0,
+          "cache_read": 24012165,
+          "responses": 177,
+          "usd": 5.478927
+        }
+      },
+      "usd": 13.647483600000001
+    },
+    "droid": {
+      "runs": 6,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 1700,
+          "output": 58675,
+          "cache_write_5m": 624246,
+          "cache_write_1h": 0,
+          "cache_read": 5679454,
+          "runs": 6,
+          "factory_credits": 1087523,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1087523
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 13.647483600000001,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "crates/idb-storage/src/storage/journaled_disk_manager.rs",
+        "line": 321,
+        "summary": "The journal opener follows symbolic links at the sidecar path.",
+        "failure_scenario": "If someone places a symlink from store B's journal path to store A's pending committed journal, opening B can replay A's pages into B and truncate the journal A still needs, provided B's page count matches the batch."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-storage/src/storage/journaled_disk_manager.rs",
+        "line": 488,
+        "summary": "Recovery panics instead of reporting corruption when the data file is longer than the committed journal allows.",
+        "failure_scenario": "After a process dies with a committed journal, someone appends a page to the data file. Reopening passes the base-page check but panics in the copy pass because the file now exceeds the committed page count."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-storage/src/storage/journaled_disk_manager.rs",
+        "line": 321,
+        "summary": "The new journal's directory entry is not synced, as tracked by Q-90.",
+        "failure_scenario": "On a filesystem where syncing the journal file does not persist its new directory entry, power loss after the first checkpoint starts copying pages can leave a partly updated data file and no journal to finish the copy."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-storage/src/engines/btree/engine.rs",
+        "line": 81,
+        "summary": "The existing B+Tree opener treats a header read error as an uninitialized tree.",
+        "failure_scenario": "If the OS reports an I/O error reading page 0 of a checkpointed database but subsequent allocation succeeds, the opener builds an empty tree. WAL replay starts at the checkpoint, so reads can report pre-checkpoint keys missing instead of surfacing the I/O error."
+      },
+      {
+        "severity": "note",
+        "file": "tests/it/dst_recovery_test.rs",
+        "line": 432,
+        "summary": "The checkpoint sweep documents the pre-existing stale read tracked by Q-92.",
+        "failure_scenario": "Reopening crash image 38, immediately after the first checkpoint, returns `v98` for `k12` instead of the committed `v284`. The plain-file control also returns the stale value after a clean reopen."
+      }
+    ],
+    "droid_file": "results/droid/20261214T221725Z-task127-review.json",
+    "factory_credits": 155708
+  },
+  "batch": {
+    "tasks": [
+      127
+    ],
+    "tested_tree": "b47db1a2a84882738321f62800b2d06c1465430e",
+    "position": 1
+  }
+}

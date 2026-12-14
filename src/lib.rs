@@ -89,6 +89,8 @@ pub use database::{BTreeDatabase, Database, LsmDatabase};
 pub use engines::btree::BTreeEngine;
 pub use engines::lsm::LsmEngine;
 pub use storage::page::{Page, PageHeader, PageType};
+#[cfg(unix)]
+pub use storage::JournaledDiskManager;
 pub use storage::{DiskManager, FileDiskManager, MemoryDiskManager};
 pub use storage::{ScanIterator, StorageEngine, StorageStatus};
 pub use txn::{LockManager, LockMode, TransactionManager, TxnId, TxnMode, TxnState};

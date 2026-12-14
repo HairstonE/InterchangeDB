@@ -1,0 +1,14 @@
+diff --git a/crates/idb-storage/src/storage/journaled_disk_manager.rs b/crates/idb-storage/src/storage/journaled_disk_manager.rs
+index 8e13c72..ab9c92e 100644
+--- a/crates/idb-storage/src/storage/journaled_disk_manager.rs
++++ b/crates/idb-storage/src/storage/journaled_disk_manager.rs
+@@ -482,7 +482,8 @@ impl JournaledDiskManager {
+         self.journal.sync_all()?;
+         let records = self.entries.len() as u32;
+         let expected = batch_checksum(self.entries.iter().copied());
+-        let found = batch_checksum(self.read_back(records, self.page_count)?.into_iter());
++        // PLANTED: no read-back check before the commit.
++        let found = expected;
+         if found != expected {
+             return Err(corrupted(
+                 "journal batch checksum does not match".to_string(),

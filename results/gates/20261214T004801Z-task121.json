@@ -1,0 +1,184 @@
+{
+  "task": 121,
+  "message": "Q-70: LSM levels below L0 are sorted and checked at open and before a compaction swap",
+  "parent": "d5681e2be6b2b93df705092b5de5cf0719573a23",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-storage/src/engines/lsm/compaction.rs",
+    "crates/idb-storage/src/engines/lsm/manifest.rs",
+    "teeth/guards.tsv",
+    "teeth/patches/Q-69h.patch",
+    "teeth/patches/Q-69j.patch",
+    "teeth/patches/Q-70.patch",
+    "teeth/patches/Q-70b.patch",
+    "teeth/patches/Q-70c.patch",
+    "teeth/patches/Q-70d.patch",
+    "teeth/patches/Q-70e.patch",
+    "tests/it/lsm_atomic_flush_test.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 104.5,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.4,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 16.6,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 370.3,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 532.5,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1818.3,
+      "command": "teeth/run.sh Q-40; teeth/run.sh Q-37; teeth/run.sh Q-30; teeth/run.sh Q-35; teeth/run.sh Q-36; teeth/run.sh Q-46; teeth/run.sh Q-47; teeth/run.sh Q-48; teeth/run.sh Q-51; teeth/run.sh Q-49; teeth/run.sh Q-50; teeth/run.sh Q-69; teeth/run.sh Q-69c; teeth/run.sh Q-69h; teeth/run.sh Q-69j; teeth/run.sh Q-70; teeth/run.sh Q-70b; teeth/run.sh Q-70c; teeth/run.sh Q-70d; teeth/run.sh Q-70e"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 2843.6,
+  "started_at": "2026-12-14T00:48:01Z",
+  "finished_at": "2026-12-14T01:35:50Z",
+  "diff_stat": {
+    "files": 11,
+    "insertions": 515,
+    "deletions": 26
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-14T00:20:47+00:00",
+      "to": "2026-12-14T01:35:50+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 54,
+          "output": 16972,
+          "cache_write_5m": 0,
+          "cache_write_1h": 31870,
+          "cache_read": 5360027,
+          "responses": 21,
+          "usd": 2.2612374
+        },
+        "claude-sonnet-5-5": {
+          "input": 188,
+          "output": 57907,
+          "cache_write_5m": 153824,
+          "cache_write_1h": 0,
+          "cache_read": 9570991,
+          "responses": 92,
+          "usd": 1.9211051000000001
+        }
+      },
+      "usd": 4.182342500000001
+    },
+    "droid": {
+      "runs": 3,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 820,
+          "output": 17559,
+          "cache_write_5m": 215815,
+          "cache_write_1h": 0,
+          "cache_read": 1816959,
+          "runs": 3,
+          "factory_credits": 359403,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 359403
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 4.182342500000001,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-storage/src/engines/lsm/manifest.rs",
+        "line": 959,
+        "summary": "The revised grammar fixture no longer isolates uppercase hex in the first-key field.",
+        "failure_scenario": "If replay starts accepting uppercase hex only in the first-key field, it would accept the validly ordered range `6A 6b`. The revised fixture `6A 6B` still gets rejected at the last-key field, so the test misses a regression that the old first-key-only fixture would catch."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-storage/src/engines/lsm/mod.rs",
+        "line": 109,
+        "summary": "Open still accepts inverted bounds in the SSTable itself when the manifest bounds are valid.",
+        "failure_scenario": "Flush an SSTable containing `m` and `n`, then change the last key in its data block from `n` to `a` without changing the manifest. Reopen succeeds, but `get(m)` returns `None` because the reader uses the physical bounds `m` through `a`. This also happened before the diff."
+      },
+      {
+        "severity": "note",
+        "file": "tests/it/engine_conformance.rs",
+        "line": 12,
+        "summary": "The shared engine conformance contract has no reopen step; reopen coverage is in the separate LSM tests.",
+        "failure_scenario": "An engine that serves all keys correctly until it is closed, then loses a key on reopen, can still pass the shared contract because it only tests the original instance."
+      }
+    ],
+    "droid_file": "results/droid/20261214T004802Z-task121-review.json",
+    "factory_credits": 108790
+  },
+  "batch": {
+    "tasks": [
+      121
+    ],
+    "tested_tree": "aa9f42e7cb3e73c98d50d4118725658a4b2d3fa4",
+    "position": 1
+  }
+}

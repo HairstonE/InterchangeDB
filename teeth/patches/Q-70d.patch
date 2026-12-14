@@ -1,0 +1,12 @@
+diff --git i/crates/idb-storage/src/engines/lsm/compaction.rs w/crates/idb-storage/src/engines/lsm/compaction.rs
+index 8b8324d..3d8f92a 100644
+--- i/crates/idb-storage/src/engines/lsm/compaction.rs
++++ w/crates/idb-storage/src/engines/lsm/compaction.rs
+@@ -140,7 +140,6 @@ fn compact_l0(
+     // are unlisted orphans.
+     let mut new_l1 = l1_remaining;
+     insert_sorted(&mut new_l1, &new_metas);
+-    check_level_ordered(1, &new_l1)?;
+ 
+     // One durable record swaps inputs for outputs; inputs are unlinked only
+     // after it is synced.

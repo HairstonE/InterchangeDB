@@ -108,6 +108,35 @@ impl LevelState {
     }
 }
 
+/// The L1+ invariant (Q-70), both rules in one place: each file has first key
+/// <= last key, and within one level the files are in key order and their
+/// ranges do not overlap. `get` binary-searches these levels, so a violation
+/// makes committed keys read as absent. The writer side (compaction, before
+/// its SWAP line) runs the same function as the reader side (open), so
+/// nothing is written that open would refuse. A damaged manifest or table is
+/// input, not a programmer error, so this returns `StorageCorrupted`.
+pub(super) fn check_level_ordered(level: usize, files: &[SSTableMeta]) -> Result<()> {
+    assert!(level >= 1, "L0 may overlap; only L1+ is checked");
+    for file in files {
+        if file.first_key > file.last_key {
+            return Err(Error::StorageCorrupted(format!(
+                "L{level} SSTable {} has first key above last key",
+                file.path.display()
+            )));
+        }
+    }
+    for pair in files.windows(2) {
+        if pair[0].last_key >= pair[1].first_key {
+            return Err(Error::StorageCorrupted(format!(
+                "L{level} SSTables {} and {} overlap or are out of key order",
+                pair[0].path.display(),
+                pair[1].path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Bytes read per step when `complete_line_end` scans backward for a newline.
 const TAIL_SCAN_CHUNK_BYTES: u64 = 64 * 1024;
 
@@ -311,6 +340,14 @@ impl Manifest {
         } else {
             None
         };
+
+        // Replay appends in log order, but L1+ must be in key order (Q-70).
+        // Sorted here so the readers and `apply` see the final layout, then
+        // checked: overlap is refused with nothing changed on disk.
+        for (level, files) in state.levels.iter_mut().enumerate().skip(1) {
+            files.sort_by(|a, b| a.first_key.cmp(&b.first_key));
+            check_level_ordered(level, files)?;
+        }
 
         // A listed table must be a regular file: a symlink could point at a
         // `.tmp` that the sweep in `apply` deletes. NotFound is "missing" (the
@@ -674,6 +711,14 @@ fn replay_line(line: &str, state: &mut LevelState, sst_dir: &Path) -> Result<()>
                 )));
             }
 
+            // Refused where the ADD is parsed: a later DEL of the entry must
+            // not hide an inverted range from the level check (Q-70).
+            if first_key > last_key {
+                return Err(Error::StorageCorrupted(format!(
+                    "first key above last key: {line}"
+                )));
+            }
+
             let path = sst_dir.join(format!("{sst_id:06}.sst"));
             let meta = SSTableMeta {
                 id: sst_id,
@@ -911,7 +956,7 @@ mod tests {
             "DEL\u{a0}1\n",
             "DEL +1\n",
             "ADD 0 1 +f 61 100 1\n",
-            "ADD 0 1 6A 61 100 1\n",
+            "ADD 0 1 6A 6B 100 1\n",
             "\n",
             "SWAP DEL\u{a0}1;END\n",
             "SWAP DEL\t1;END\n",
@@ -1178,8 +1223,9 @@ mod tests {
         let meta = |id: u64| SSTableMeta {
             id,
             path: sst_dir.join(format!("{id:06}.sst")),
-            first_key: b"a".to_vec(),
-            last_key: b"b".to_vec(),
+            // One distinct key per id: two L1 files may not overlap (Q-70).
+            first_key: vec![b'a' + id as u8],
+            last_key: vec![b'a' + id as u8],
             file_size: 1,
             entry_count: 1,
         };

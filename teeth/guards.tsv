@@ -28,3 +28,8 @@ Q-69i	cargo test --release --test it q69_failed_compaction_after_a_flush -j 2	60
 Q-69j	cargo test --release --test it q69_failed_output_reader_open -j 2	600
 Q-69k	cargo test --release --test it q69_failed_flush_reader_open -j 2	600
 Q-63	cargo test --release --test it q63_ -j 2	600
+Q-70	cargo test --release --test it q70_every_key_reads -j 2	600
+Q-70b	cargo test --release --test it q70_open_refuses_a -j 2	600
+Q-70c	cargo test --release --test it q70_open_refuses -j 2	600
+Q-70d	cargo test --release --test it q70_overlapping_compaction -j 2	600
+Q-70e	cargo test --release --test it q70_compaction_output -j 2	600

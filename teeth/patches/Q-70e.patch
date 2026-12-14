@@ -1,0 +1,13 @@
+diff --git i/crates/idb-storage/src/engines/lsm/manifest.rs w/crates/idb-storage/src/engines/lsm/manifest.rs
+index da4f63e..0b26459 100644
+--- i/crates/idb-storage/src/engines/lsm/manifest.rs
++++ w/crates/idb-storage/src/engines/lsm/manifest.rs
+@@ -118,7 +118,7 @@ impl LevelState {
+ pub(super) fn check_level_ordered(level: usize, files: &[SSTableMeta]) -> Result<()> {
+     assert!(level >= 1, "L0 may overlap; only L1+ is checked");
+     for file in files {
+-        if file.first_key > file.last_key {
++        if false && file.first_key > file.last_key {
+             return Err(Error::StorageCorrupted(format!(
+                 "L{level} SSTable {} has first key above last key",
+                 file.path.display()

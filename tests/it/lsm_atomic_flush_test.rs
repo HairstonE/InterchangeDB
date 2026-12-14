@@ -1133,3 +1133,366 @@ fn q69_failed_manifest_open_sync_aborts_then_reopens() {
         );
     }
 }
+
+/// Q-70, verification path 5 (crash recovery / reopen). Manifest replay used
+/// to rebuild L1 in append order, but `LsmTree::get` binary-searches L1 by key
+/// order. How: an explicit flush after every put (a memtable limit of 1 would
+/// also cascade L1 into L2); every fourth L0 file compacts into one L1 file.
+/// Each batch is one L1 file, compacted in the given order, so the log order
+/// of the L1 files differs from their key order. Every key must read before
+/// and after a reopen, and a full scan must return them all in order.
+fn assert_batches_read_after_reopen(batches: &[&[&str]]) {
+    let dir = tempfile::tempdir().unwrap();
+    let keys: Vec<&str> = batches.concat();
+    {
+        let tree = LsmTree::open(dir.path()).unwrap();
+        for key in &keys {
+            tree.put(key.as_bytes().to_vec(), key.as_bytes().to_vec())
+                .unwrap();
+            tree.flush_memtable().unwrap();
+        }
+        let state = tree.level_state();
+        assert_eq!(state.levels[0].len(), 0, "every batch was compacted");
+        assert_eq!(
+            state.levels[1].len(),
+            batches.len(),
+            "one L1 file per batch"
+        );
+        for key in &keys {
+            assert_eq!(
+                tree.get(key.as_bytes()).unwrap(),
+                Some(key.as_bytes().to_vec())
+            );
+        }
+    }
+    let tree = LsmTree::open(dir.path()).unwrap();
+    let missing: Vec<_> = keys
+        .iter()
+        .filter(|k| tree.get(k.as_bytes()).unwrap().is_none())
+        .collect();
+    assert!(missing.is_empty(), "keys absent after reopen: {missing:?}");
+    let mut sorted: Vec<Vec<u8>> = keys.iter().map(|k| k.as_bytes().to_vec()).collect();
+    sorted.sort();
+    let scanned: Vec<Vec<u8>> = tree.scan(..).unwrap().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(scanned, sorted, "scan after reopen");
+}
+
+#[test]
+fn q70_every_key_reads_after_reopen_with_two_l1_ranges() {
+    assert_batches_read_after_reopen(&[&["m", "n", "o", "p"], &["a", "b", "c", "d"]]);
+}
+
+#[test]
+fn q70_every_key_reads_after_reopen_with_two_l1_ranges_in_key_order() {
+    assert_batches_read_after_reopen(&[&["a", "b", "c", "d"], &["m", "n", "o", "p"]]);
+}
+
+#[test]
+fn q70_every_key_reads_after_reopen_with_three_l1_ranges() {
+    assert_batches_read_after_reopen(&[
+        &["m", "n", "o", "p"],
+        &["w", "x", "y", "z"],
+        &["a", "b", "c", "d"],
+    ]);
+}
+
+/// Q-70, path 5. A hand-written MANIFEST that `LsmTree::open` must refuse
+/// with `StorageCorrupted` while leaving the directory identical (the refusal
+/// is in `plan`, before any change). Returns the error text.
+fn refused_manifest_text(manifest: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("sst")).unwrap();
+    fs::write(dir.path().join("MANIFEST"), manifest).unwrap();
+    let before = snapshot(dir.path());
+    let err = LsmTree::open(dir.path())
+        .err()
+        .expect("the manifest must be refused");
+    assert!(
+        matches!(err, interchangedb::Error::StorageCorrupted(_)),
+        "{err:?}"
+    );
+    assert_eq!(snapshot(dir.path()), before, "disk changed");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("MANIFEST")).unwrap(),
+        manifest
+    );
+    err.to_string()
+}
+
+/// Q-70, path 5. Two overlapping L1 files (`m`..`p` and `n`..`q`) are
+/// damage: the error names the level and both files.
+#[test]
+fn q70_open_refuses_a_manifest_with_overlapping_l1_files() {
+    let text = refused_manifest_text("ADD 1 1 6d 70 100 4\nADD 1 2 6e 71 100 4\n");
+    assert!(
+        text.contains("L1") && text.contains("000001.sst") && text.contains("000002.sst"),
+        "{text}"
+    );
+}
+
+/// Q-70, path 5. The overlap is found after the sort, so it is refused when
+/// the log order is the reverse of the key order too.
+#[test]
+fn q70_open_refuses_overlapping_l2_files_logged_out_of_order() {
+    let text = refused_manifest_text("ADD 2 1 6e 71 100 4\nADD 2 2 6d 70 100 4\n");
+    assert!(text.contains("L2"), "{text}");
+}
+
+/// Q-70, path 5. An entry whose first key is above its last key is damage in
+/// any level (here L0, which the L1+ check never touches). `70` = `p`, `6d` = `m`.
+#[test]
+fn q70_open_refuses_a_manifest_entry_with_an_inverted_range() {
+    let text = refused_manifest_text("ADD 0 1 70 6d 100 4\n");
+    assert!(
+        text.contains("line 1") && text.contains("first key above last key"),
+        "{text}"
+    );
+}
+
+/// Q-70, path 5. The inverted range is refused where the ADD is parsed, even
+/// when a later DEL removes the entry before any level check could see it.
+#[test]
+fn q70_open_refuses_an_inverted_range_that_a_later_del_removes() {
+    let text = refused_manifest_text("ADD 1 1 70 6d 100 4\nDEL 1\n");
+    assert!(
+        text.contains("line 1") && text.contains("first key above last key"),
+        "{text}"
+    );
+}
+
+/// Q-70 through `Database` with a WAL, path 5. Each key is written and
+/// checkpointed (a checkpoint flushes the engine), so every fourth key
+/// compacts into one L1 file; the `m`..`p` file is logged before the `a`..`d`
+/// file. After closing and reopening the database every key must read.
+#[test]
+fn q70_database_with_wal_reads_every_key_after_reopen_with_two_l1_files() {
+    use interchangedb::database::Database;
+    use interchangedb::engines::lsm::LsmEngine;
+    let dir = tempfile::tempdir().unwrap();
+    let lsm_dir = dir.path().join("lsm");
+    let keys = ["m", "n", "o", "p", "a", "b", "c", "d"];
+    {
+        let db = Database::open(dir.path(), LsmEngine::new(&lsm_dir).unwrap()).unwrap();
+        for key in keys {
+            db.put(key.as_bytes(), key.as_bytes()).unwrap();
+            db.checkpoint().unwrap();
+        }
+    }
+    let manifest = fs::read_to_string(lsm_dir.join("MANIFEST")).unwrap();
+    assert_eq!(
+        manifest.matches("ADD 1 ").count(),
+        2,
+        "two L1 files were logged"
+    );
+
+    let db = Database::open(dir.path(), LsmEngine::new(&lsm_dir).unwrap()).unwrap();
+    for key in keys {
+        assert_eq!(
+            db.get(key.as_bytes()).unwrap(),
+            Some(key.as_bytes().to_vec()),
+            "key {key}"
+        );
+    }
+}
+
+/// Q-70, path 5, automatic flushes and compactions only. A 512-byte memtable
+/// with 480-byte values flushes on every put; compactions cascade the files
+/// down, so the `m`..`p` files move deeper before the `a`..`d` files follow.
+/// NOTE: the cascade depth is not known in advance; the test asserts that
+/// SOME level below L1 holds two or more files, whose ranges the compaction
+/// layout check has then kept disjoint and in key order. Every key must read
+/// before and after a reopen, and a scan must return all eight keys in order.
+#[test]
+fn q70_small_memtable_cascade_reads_every_key_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = ["m", "n", "o", "p", "a", "b", "c", "d"];
+    let value = vec![7u8; 480];
+    let check = |tree: &LsmTree| {
+        for key in &keys {
+            assert_eq!(
+                tree.get(key.as_bytes()).unwrap(),
+                Some(value.clone()),
+                "key {key}"
+            );
+        }
+        let scanned: Vec<Vec<u8>> = tree.scan(..).unwrap().into_iter().map(|(k, _)| k).collect();
+        let mut sorted: Vec<Vec<u8>> = keys.iter().map(|k| k.as_bytes().to_vec()).collect();
+        sorted.sort();
+        assert_eq!(scanned, sorted, "scan");
+    };
+    {
+        let tree = LsmTree::open_with_memtable_size(dir.path(), 512).unwrap();
+        for key in &keys {
+            tree.put(key.as_bytes().to_vec(), value.clone()).unwrap();
+        }
+        let state = tree.level_state();
+        let sizes: Vec<usize> = state.levels.iter().map(Vec::len).collect();
+        assert!(
+            state.levels.iter().skip(2).any(|files| files.len() >= 2),
+            "no level below L1 holds two files; files per level: {sizes:?}"
+        );
+        check(&tree);
+    }
+    check(&LsmTree::open_with_memtable_size(dir.path(), 512).unwrap());
+}
+
+/// Q-70, path 5. A compaction whose output would overlap an L1 file is
+/// refused BEFORE its SWAP line: the call returns an error, nothing durable
+/// changes, and the tree keeps serving every key.
+///
+/// How, with no hook: build an L1 file `R` (`x`..`y1`) and an L0 file `Q`
+/// that really holds `d` and `xa`, edit the manifest so `Q` logs the narrower
+/// range `d`..`d`, and flush `b`. Flushing `c` is then the fourth L0 file:
+/// compaction skips `R` by the logged ranges, merges `Q`, and its output
+/// (`a`..`xa`) overlaps `R`. Expected: the flush returns the layout error,
+/// the MANIFEST gained only the ADD of `c`'s L0 file, in memory L1 is still
+/// `R`, every key reads, and after a reopen every key still reads.
+#[test]
+fn q70_overlapping_compaction_output_is_refused_before_the_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let put_flush = |tree: &LsmTree, keys: &[&str]| {
+        for key in keys {
+            tree.put(key.as_bytes().to_vec(), key.as_bytes().to_vec())
+                .unwrap();
+        }
+        tree.flush_memtable().unwrap();
+    };
+    let all_keys = ["x", "x1", "y", "y1", "a", "d", "xa", "b", "c"];
+    {
+        let tree = LsmTree::open(dir.path()).unwrap();
+        for key in ["x", "x1", "y", "y1"] {
+            put_flush(&tree, &[key]);
+        }
+        assert_eq!(tree.level_state().levels[1].len(), 1, "R is in L1");
+        put_flush(&tree, &["a"]);
+        put_flush(&tree, &["d", "xa"]);
+    }
+    let manifest_path = dir.path().join("MANIFEST");
+    let text = fs::read_to_string(&manifest_path).unwrap();
+    // `xa` is hex 7861, `d` is 64: Q's logged last key becomes `d`.
+    assert_eq!(text.matches(" 64 7861 ").count(), 1, "Q's ADD line");
+    fs::write(&manifest_path, text.replace(" 64 7861 ", " 64 64 ")).unwrap();
+    let tree = LsmTree::open(dir.path()).unwrap();
+    put_flush(&tree, &["b"]);
+    let before = fs::read_to_string(&manifest_path).unwrap();
+
+    tree.put(b"c".to_vec(), b"c".to_vec()).unwrap();
+    let err = tree.flush_memtable().expect_err("overlap must be refused");
+    assert!(
+        matches!(err, interchangedb::Error::StorageCorrupted(_)) && err.to_string().contains("L1"),
+        "{err:?}"
+    );
+
+    let after = fs::read_to_string(&manifest_path).unwrap();
+    assert!(after.starts_with(&before));
+    let added: Vec<&str> = after[before.len()..].lines().collect();
+    assert_eq!(added.len(), 1, "only the new L0 file's ADD: {added:?}");
+    assert!(added[0].starts_with("ADD 0 "), "{added:?}");
+    assert_eq!(tree.level_state().levels[1].len(), 1, "L1 is still R");
+    for key in all_keys {
+        assert_eq!(
+            tree.get(key.as_bytes()).unwrap(),
+            Some(key.as_bytes().to_vec()),
+            "{key} before reopen"
+        );
+    }
+    drop(tree);
+
+    let tree = LsmTree::open(dir.path()).unwrap();
+    for key in all_keys {
+        assert_eq!(
+            tree.get(key.as_bytes()).unwrap(),
+            Some(key.as_bytes().to_vec()),
+            "{key} after reopen"
+        );
+    }
+    assert_eq!(tree.level_state().levels[1].len(), 1);
+}
+
+/// Q-70, path 5 (I/O faults). The writer side must refuse what open refuses:
+/// a compaction output whose own range is inverted (first key above last key)
+/// must be rejected BEFORE its SWAP line, or the next open refuses the SWAP
+/// and the tree cannot be opened.
+///
+/// How: L1 holds `w`..`z`; three L0 files hold `d`, `e` and `m`,`n`. The data
+/// file of the third changes its last key byte from `n` to `a` (SSTable data
+/// blocks carry no checksum, so the edit is cheap; the manifest still says
+/// `m`..`n`), so a merge emits `m` then `a`. Flushing `f` is the fourth L0
+/// file: the output is `d`,`e`,`f`,`m`,`a` with first key `d` above last key
+/// `a`, in no overlap with `w`..`z`, so only the per-file rule can catch it.
+/// Expected: the flush returns `StorageCorrupted`, the MANIFEST gained only
+/// the ADD of `f`, every input file still exists, every key that read before
+/// still reads, and a reopen works.
+#[test]
+fn q70_compaction_output_with_an_inverted_range_is_refused_before_the_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let put_flush = |tree: &LsmTree, keys: &[&str]| {
+        for key in keys {
+            tree.put(key.as_bytes().to_vec(), key.as_bytes().to_vec())
+                .unwrap();
+        }
+        tree.flush_memtable().unwrap();
+    };
+    {
+        let tree = LsmTree::open(dir.path()).unwrap();
+        for key in ["w", "x", "y", "z"] {
+            put_flush(&tree, &[key]);
+        }
+        assert_eq!(tree.level_state().levels[1].len(), 1, "w..z is in L1");
+        put_flush(&tree, &["d"]);
+        put_flush(&tree, &["e"]);
+        put_flush(&tree, &["m", "n"]);
+    }
+    let third = dir.path().join("sst/000008.sst");
+    let mut bytes = fs::read(&third).unwrap();
+    // Entry `n`: key_len 1, key, value_len 1, value, then (after it) the block's
+    // entry count; match key_len + key + value_len to find the one occurrence.
+    let pattern = [1u8, 0, b'n', 1, 0, b'n'];
+    let at: Vec<usize> = (0..bytes.len() - pattern.len())
+        .filter(|&i| bytes[i..i + pattern.len()] == pattern)
+        .collect();
+    assert_eq!(at.len(), 1, "the `n` entry occurs once");
+    bytes[at[0] + 2] = b'a';
+    fs::write(&third, bytes).unwrap();
+
+    let tree = LsmTree::open(dir.path()).unwrap();
+    let readable = |tree: &LsmTree| -> Vec<&str> {
+        ["w", "x", "y", "z", "d", "e", "m"]
+            .into_iter()
+            .filter(|k| tree.get(k.as_bytes()).unwrap().is_some())
+            .collect()
+    };
+    let readable_before = readable(&tree);
+    // NOTE: the damaged file reads `m` as absent (its block is no longer
+    // sorted); the claim is only that no key readable before is lost.
+    assert!(readable_before.len() >= 6, "{readable_before:?}");
+    let manifest_path = dir.path().join("MANIFEST");
+    let before = fs::read_to_string(&manifest_path).unwrap();
+    let files_before = snapshot(&dir.path().join("sst"));
+
+    tree.put(b"f".to_vec(), b"f".to_vec()).unwrap();
+    let err = tree
+        .flush_memtable()
+        .expect_err("inverted output must be refused");
+    assert!(
+        matches!(err, interchangedb::Error::StorageCorrupted(_))
+            && err.to_string().contains("first key above last key"),
+        "{err:?}"
+    );
+
+    let after = fs::read_to_string(&manifest_path).unwrap();
+    assert!(after.starts_with(&before));
+    let added: Vec<&str> = after[before.len()..].lines().collect();
+    assert_eq!(added.len(), 1, "only f's ADD, no SWAP: {added:?}");
+    assert!(added[0].starts_with("ADD 0 "), "{added:?}");
+    // Inputs still exist (the output is an extra unlisted file, f's table too).
+    for (path, _) in &files_before {
+        assert!(path.exists(), "{} was unlinked", path.display());
+    }
+    assert_eq!(readable(&tree), readable_before);
+    drop(tree);
+
+    let tree = LsmTree::open(dir.path()).unwrap();
+    assert_eq!(readable(&tree), readable_before, "after reopen");
+    assert_eq!(tree.get(b"f").unwrap(), Some(b"f".to_vec()));
+}

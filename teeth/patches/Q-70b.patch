@@ -1,0 +1,13 @@
+diff --git i/crates/idb-storage/src/engines/lsm/manifest.rs w/crates/idb-storage/src/engines/lsm/manifest.rs
+index 590186b..9741f21 100644
+--- i/crates/idb-storage/src/engines/lsm/manifest.rs
++++ w/crates/idb-storage/src/engines/lsm/manifest.rs
+@@ -702,7 +702,7 @@ fn replay_line(line: &str, state: &mut LevelState, sst_dir: &Path) -> Result<()>
+ 
+             // Refused where the ADD is parsed: a later DEL of the entry must
+             // not hide an inverted range from the level check (Q-70).
+-            if first_key > last_key {
++            if false && first_key > last_key {
+                 return Err(Error::StorageCorrupted(format!(
+                     "first key above last key: {line}"
+                 )));

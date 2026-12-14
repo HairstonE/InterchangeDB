@@ -20,7 +20,7 @@ use crate::common::error::Result;
 use crate::engines::lsm::config::{
     LEVEL_SIZE_RATIO, MAX_L0_SSTABLE_COUNT, MAX_LEVEL_COUNT, TARGET_SSTABLE_SIZE_BYTES,
 };
-use crate::engines::lsm::manifest::{LevelState, Manifest};
+use crate::engines::lsm::manifest::{check_level_ordered, LevelState, Manifest};
 use crate::engines::lsm::merge_iterator::MergeIterator;
 use crate::engines::lsm::sstable::{write_sstable_with, DirSync, SSTableMeta, SSTableReader};
 use crate::engines::lsm::Entry;
@@ -134,6 +134,14 @@ fn compact_l0(
     // files are unlisted orphans (nothing sweeps them; they are never read).
     let output_readers = open_output_readers(&new_metas, output_reader_failpoint)?;
 
+    // Check the candidate L1 BEFORE the SWAP line (Q-70): a damaged input can
+    // make an output overlap a file the logged ranges said to skip. Nothing
+    // durable has changed yet, so this is an ordinary error and the outputs
+    // are unlisted orphans.
+    let mut new_l1 = l1_remaining;
+    insert_sorted(&mut new_l1, &new_metas);
+    check_level_ordered(1, &new_l1)?;
+
     // One durable record swaps inputs for outputs; inputs are unlinked only
     // after it is synced.
     manifest.log_swap(1, &input_ids, &new_metas)?;
@@ -141,12 +149,7 @@ fn compact_l0(
     // After the SWAP nothing returns an error: switch the in-memory state.
     switch_readers(readers, &input_ids, output_readers);
     level_state.levels[0].clear();
-    level_state.levels[1] = l1_remaining;
-    // Insert new SSTables into L1 in sorted order.
-    for meta in new_metas {
-        let pos = level_state.levels[1].partition_point(|m| m.first_key < meta.first_key);
-        level_state.levels[1].insert(pos, meta);
-    }
+    level_state.levels[1] = new_l1;
 
     unlink_inputs(sst_dir, &input_ids);
 
@@ -211,21 +214,29 @@ fn compact_level(
     // Every fallible step runs before the SWAP line (Q-69); see `compact_l0`.
     let output_readers = open_output_readers(&new_metas, output_reader_failpoint)?;
 
+    // Check the candidate target level before the SWAP line (see `compact_l0`).
+    let mut new_target = target_remaining;
+    insert_sorted(&mut new_target, &new_metas);
+    check_level_ordered(target_level, &new_target)?;
+
     manifest.log_swap(target_level, &input_ids, &new_metas)?;
 
     // After the SWAP nothing returns an error: switch the in-memory state.
     switch_readers(readers, &input_ids, output_readers);
     level_state.levels[level].retain(|m| m.id != picked.id);
-    level_state.levels[target_level] = target_remaining;
-    for meta in new_metas {
-        let pos =
-            level_state.levels[target_level].partition_point(|m| m.first_key < meta.first_key);
-        level_state.levels[target_level].insert(pos, meta);
-    }
+    level_state.levels[target_level] = new_target;
 
     unlink_inputs(sst_dir, &input_ids);
 
     Ok(())
+}
+
+/// Insert `metas` into `level` at their key-ordered positions.
+fn insert_sorted(level: &mut Vec<SSTableMeta>, metas: &[SSTableMeta]) {
+    for meta in metas {
+        let pos = level.partition_point(|m| m.first_key < meta.first_key);
+        level.insert(pos, meta.clone());
+    }
 }
 
 /// Open the real reader of every flush or compaction output, before its

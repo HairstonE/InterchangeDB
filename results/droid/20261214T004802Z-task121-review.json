@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-14T00:48:02Z",
+  "finished_at": "2026-12-14T00:49:46Z",
+  "model": "gpt-6.2-sol",
+  "task": 121,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 102456,
+    "num_turns": 68,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"minor\",\n      \"file\": \"crates/idb-storage/src/engines/lsm/manifest.rs\",\n      \"line\": 959,\n      \"summary\": \"The revised grammar fixture no longer isolates uppercase hex in the first-key field.\",\n      \"failure_scenario\": \"If replay starts accepting uppercase hex only in the first-key field, it would accept the validly ordered range `6A 6b`. The revised fixture `6A 6B` still gets rejected at the last-key field, so the test misses a regression that the old first-key-only fixture would catch.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-storage/src/engines/lsm/mod.rs\",\n      \"line\": 109,\n      \"summary\": \"Open still accepts inverted bounds in the SSTable itself when the manifest bounds are valid.\",\n      \"failure_scenario\": \"Flush an SSTable containing `m` and `n`, then change the last key in its data block from `n` to `a` without changing the manifest. Reopen succeeds, but `get(m)` returns `None` because the reader uses the physical bounds `m` through `a`. This also happened before the diff.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"tests/it/engine_conformance.rs\",\n      \"line\": 12,\n      \"summary\": \"The shared engine conformance contract has no reopen step; reopen coverage is in the separate LSM tests.\",\n      \"failure_scenario\": \"An engine that serves all keys correctly until it is closed, then loses a key on reopen, can still pass the shared contract because it only tests the original instance.\"\n    }\n  ]\n}",
+    "session_id": "e39dd072-f83c-4706-86ab-e2e9466e6cc5",
+    "usage": {
+      "input_tokens": 200,
+      "output_tokens": 4717,
+      "cache_read_input_tokens": 408728,
+      "cache_creation_input_tokens": 73409,
+      "factory_credits": 108790,
+      "thinking_tokens": 2292,
+      "ttft_ms": 2529.7
+    }
+  }
+}

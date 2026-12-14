@@ -1,14 +1,16 @@
 diff --git i/crates/idb-storage/src/engines/lsm/compaction.rs w/crates/idb-storage/src/engines/lsm/compaction.rs
-index 34a633b..75d8ccb 100644
+index 8b8324d..7f7ee82 100644
 --- i/crates/idb-storage/src/engines/lsm/compaction.rs
 +++ w/crates/idb-storage/src/engines/lsm/compaction.rs
-@@ -132,12 +132,20 @@ fn compact_l0(
+@@ -132,7 +132,6 @@ fn compact_l0(
      // Every fallible step runs before the SWAP line (Q-69): open the real
      // readers of the outputs. On error nothing durable changed; the output
      // files are unlisted orphans (nothing sweeps them; they are never read).
 -    let output_readers = open_output_readers(&new_metas, output_reader_failpoint)?;
  
-     // One durable record swaps inputs for outputs; inputs are unlinked only
+     // Check the candidate L1 BEFORE the SWAP line (Q-70): a damaged input can
+     // make an output overlap a file the logged ranges said to skip. Nothing
+@@ -146,6 +145,15 @@ fn compact_l0(
      // after it is synced.
      manifest.log_swap(1, &input_ids, &new_metas)?;
  

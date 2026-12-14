@@ -1,0 +1,12 @@
+diff --git i/crates/idb-storage/src/engines/lsm/manifest.rs w/crates/idb-storage/src/engines/lsm/manifest.rs
+index 590186b..6406dd3 100644
+--- i/crates/idb-storage/src/engines/lsm/manifest.rs
++++ w/crates/idb-storage/src/engines/lsm/manifest.rs
+@@ -334,7 +334,6 @@ impl Manifest {
+         // Sorted here so the readers and `apply` see the final layout, then
+         // checked: overlap is refused with nothing changed on disk.
+         for (level, files) in state.levels.iter_mut().enumerate().skip(1) {
+-            files.sort_by(|a, b| a.first_key.cmp(&b.first_key));
+             check_level_ordered(level, files)?;
+         }
+ 

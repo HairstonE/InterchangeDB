@@ -17,7 +17,7 @@ Severity:
 - minor: a small risk that does not block the change.
 - note: a defect in code the diff did not touch. It never blocks.
 
-Scope. A finding blocks only if the defect is in lines the diff adds or changes, or if the diff directly causes it. You may find a defect in other code. Report it with severity `note` and the same fields. A note never justifies the verdict "block".
+Scope. A finding blocks only if the diff adds the defect or makes it worse. Ask of every finding: does the code before the diff fail in the same scenario? If it does, the defect is old. Report an old defect with severity `note` and the same fields, also when the diff edits the same function or the same lines, and also when the diff fixes a similar defect nearby. Two exceptions make an old defect block: the task's "Done when" line requires the fix, or the diff removes a guard so that the scenario becomes reachable or does more damage than before. A note never justifies the verdict "block". Tests are judged the same way: a weak test that the diff adds or changes can block, and a weak test that the diff did not touch is a note.
 
 Set `verdict` to "block" if you report any blocker. Otherwise set it to "pass". A "block" verdict needs at least one blocker or major finding.
 

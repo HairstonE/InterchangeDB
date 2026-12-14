@@ -79,6 +79,8 @@ One script, `scripts/factory/gate.sh`, runs the gates, makes the commit, and wri
 
 Order of the run (changed 2026-12-13): gate 1 first, then gate 8, then gates 2 to 7. The review reads the task and the diff. A block then costs minutes and not a full suite run. The numbers above are names, not the order.
 
+Scope of the review (changed 2026-12-13, owner decision): a finding blocks only if the change adds the defect or makes it worse. A defect that the code already had before the change is a note, and the coordinator files each note as a tracker task of its own. The reason is the record of task 120 (Q-69): 16 review rounds for one landing, because every old defect near the change blocked it.
+
 **Nightly.** Elle with several repeats (its random histories differ per run), long soak tests, and long random-query runs (Additions 1 and 2). The nightly job uses no model.
 
 **Periodic.** An audit for tests that no longer catch anything. A test that kills no mutant is a candidate for removal. Removing a test is a design decision and goes to Erich.

@@ -1,0 +1,51 @@
+{
+  "task": 143,
+  "message": "F-13: the review blocks only on what the change adds or makes worse",
+  "parent": "66e4e83cad134e8f9545b2c6dc092e274f077aaf",
+  "tier": "docs",
+  "changed_paths": [
+    "scripts/factory/review_prompt.md",
+    "specs/01-software-factory-additions.md"
+  ],
+  "gates": [],
+  "seconds_total": 0.0,
+  "started_at": "2026-12-14T00:17:37Z",
+  "finished_at": "2026-12-14T00:17:37Z",
+  "diff_stat": {
+    "files": 2,
+    "insertions": 3,
+    "deletions": 1
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-14T00:17:26+00:00",
+      "to": "2026-12-14T00:17:37+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 4,
+          "output": 165,
+          "cache_write_5m": 0,
+          "cache_write_1h": 1173,
+          "cache_read": 229068,
+          "responses": 1,
+          "usd": 0.0712136
+        }
+      },
+      "usd": 0.0712136
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.0712136,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null
+}

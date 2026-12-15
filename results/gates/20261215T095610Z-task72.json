@@ -1,0 +1,174 @@
+{
+  "task": 72,
+  "message": "M-7: recorded DoomBench run of workloads a and b",
+  "parent": "a3f495e86cd9a1dab8779ac53c47c919290335db",
+  "tier": "code",
+  "changed_paths": [
+    "results/doombench/20261215T081024Z-a.json",
+    "results/doombench/20261215T081024Z-a.txt",
+    "results/doombench/20261215T081024Z-b.json",
+    "results/doombench/20261215T081024Z-b.txt",
+    "results/doombench/20261215T081024Z-lsm-b.json"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 82.1,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.0,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 8.1,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1002.0,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 543.9,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 1637.2,
+  "started_at": "2026-12-15T09:56:10Z",
+  "finished_at": "2026-12-15T10:23:27Z",
+  "diff_stat": {
+    "files": 5,
+    "insertions": 6504,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T07:39:55+00:00",
+      "to": "2026-12-15T10:23:27+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 90,
+          "output": 29446,
+          "cache_write_5m": 0,
+          "cache_write_1h": 117786,
+          "cache_read": 4174891,
+          "responses": 40,
+          "usd": 3.8981142
+        },
+        "claude-sonnet-5-5": {
+          "input": 188,
+          "output": 75747,
+          "cache_write_5m": 256394,
+          "cache_write_1h": 0,
+          "cache_read": 9844863,
+          "responses": 94,
+          "usd": 2.3833173
+        },
+        "claude-haiku-5-5": {
+          "input": 42,
+          "output": 54849,
+          "cache_write_5m": 119386,
+          "cache_write_1h": 0,
+          "cache_read": 1205755,
+          "responses": 21,
+          "usd": 0.0544095
+        }
+      },
+      "usd": 6.335841
+    },
+    "droid": {
+      "runs": 2,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 420,
+          "output": 9317,
+          "cache_write_5m": 192274,
+          "cache_write_1h": 0,
+          "cache_read": 1460436,
+          "runs": 2,
+          "factory_credits": 288304,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 288304
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 6.335841,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "src/doombench.rs",
+        "line": 933,
+        "summary": "The benchmark reports workload A's Q-65 timings as the reason for skipping lsm-rows in workload B.",
+        "failure_scenario": "Running `doombench --workload b --preset all` reports that lsm-rows takes about 14 minutes to load and over 30 seconds per frame, even though those figures apply to workload A and the separate workload B run records median frame times of 663 to 707 ms."
+      }
+    ],
+    "droid_file": "results/droid/20261215T095610Z-task72-review.json",
+    "factory_credits": 136858
+  },
+  "perf": null,
+  "batch": {
+    "tasks": [
+      72
+    ],
+    "tested_tree": "dc12e29dcbf00811c3d8c00b0914be76383ecfa3",
+    "position": 1
+  }
+}

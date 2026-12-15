@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-15T09:56:10Z",
+  "finished_at": "2026-12-15T09:57:32Z",
+  "model": "gpt-6.2-sol",
+  "task": 72,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 80268,
+    "num_turns": 47,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"note\",\n      \"file\": \"src/doombench.rs\",\n      \"line\": 933,\n      \"summary\": \"The benchmark reports workload A's Q-65 timings as the reason for skipping lsm-rows in workload B.\",\n      \"failure_scenario\": \"Running `doombench --workload b --preset all` reports that lsm-rows takes about 14 minutes to load and over 30 seconds per frame, even though those figures apply to workload A and the separate workload B run records median frame times of 663 to 707 ms.\"\n    }\n  ]\n}",
+    "session_id": "f6e33133-d85d-4dc7-acde-074d4917cdbc",
+    "usage": {
+      "input_tokens": 200,
+      "output_tokens": 4197,
+      "cache_read_input_tokens": 666429,
+      "cache_creation_input_tokens": 93249,
+      "factory_credits": 136858,
+      "thinking_tokens": 745,
+      "ttft_ms": 1987.7
+    }
+  }
+}

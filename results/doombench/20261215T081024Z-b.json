@@ -1,0 +1,520 @@
+{
+  "commit": "a3f495e86cd9a1dab8779ac53c47c919290335db",
+  "configurations": [
+    {
+      "engine": "btree",
+      "execution_model": "volcano",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "rule-based",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "push",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "rule-based",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "volcano",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "selinger",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "push",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "selinger",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "volcano",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "volcano-memo",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "push",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "volcano-memo",
+      "preset": "default"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "volcano",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "rule-based",
+      "preset": "postgres-like"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "push",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "rule-based",
+      "preset": "postgres-like"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "volcano",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "selinger",
+      "preset": "postgres-like"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "push",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "selinger",
+      "preset": "postgres-like"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "volcano",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "volcano-memo",
+      "preset": "postgres-like"
+    },
+    {
+      "engine": "btree",
+      "execution_model": "push",
+      "explain": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "explain_with_angle_literal": "Sort[0 ASC]\n  HashAggregate[group=(c3), STRING_AGG(CASE(4 branches, else), Varchar(\"\") ORDER BY c0 ASC)]\n    NestedLoopJoin\n      DerivedScan(h)\n        Compute[c0, c1, (32768 / c1)]\n          DerivedScan(x)\n            Compute[c0, (((c1 * 320) * c4) / 1024)]\n              Filter\n                RecursiveUnion(w)\n                  Start\n                    Compute[c1, CAST(1 AS Int32), c2, c3, c4, c10]\n                      NestedLoopJoin\n                        HashJoin(outer_key=0, inner_key=3)\n                          SeqScan(raydirs)\n                          PkLookup(player)\n                        SeqScan(map)\n                  Step\n                    Compute[c0, (c1 + 1), c2, c3, c4, c11]\n                      NestedLoopJoin\n                        NestedLoopJoin\n                          Filter\n                            WorkTableScan(w)\n                          SeqScan(player)\n                        SeqScan(map)\n      SeqScan(rows)\n",
+      "planner": "volcano-memo",
+      "preset": "postgres-like"
+    }
+  ],
+  "cores": 4,
+  "frames": 100,
+  "measurements": [
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 226.19379800000002,
+      "frame_ms_p50": 93.513794,
+      "frame_ms_p99": 215.965403,
+      "frames_per_second": 11.009808714882059,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 1,
+      "seconds": 9.082809937000004
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 234.053401,
+      "frame_ms_p50": 90.846018,
+      "frame_ms_p99": 225.26376000000002,
+      "frames_per_second": 10.844247333486363,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 1,
+      "seconds": 9.221479086999999
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 251.803545,
+      "frame_ms_p50": 107.661411,
+      "frame_ms_p99": 240.855375,
+      "frames_per_second": 10.995137426421687,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 1,
+      "seconds": 9.094929524000001
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 260.872795,
+      "frame_ms_p50": 91.03417599999999,
+      "frame_ms_p99": 246.293224,
+      "frames_per_second": 11.214817100509181,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 1,
+      "seconds": 8.916774933
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 253.24130099999996,
+      "frame_ms_p50": 91.948395,
+      "frame_ms_p99": 251.69551,
+      "frames_per_second": 11.120218744479603,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 1,
+      "seconds": 8.992628858999998
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 221.46166,
+      "frame_ms_p50": 94.050674,
+      "frame_ms_p99": 218.942709,
+      "frames_per_second": 11.125982457768052,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 1,
+      "seconds": 8.987970309999993
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 232.23935400000002,
+      "frame_ms_p50": 91.851559,
+      "frame_ms_p99": 225.828889,
+      "frames_per_second": 10.925181944929253,
+      "planner": "rule-based",
+      "preset": "postgres-like",
+      "round": 1,
+      "seconds": 9.153165641000001
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 241.33540100000002,
+      "frame_ms_p50": 98.487376,
+      "frame_ms_p99": 239.689224,
+      "frames_per_second": 11.008152805842332,
+      "planner": "rule-based",
+      "preset": "postgres-like",
+      "round": 1,
+      "seconds": 9.084176225000004
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 253.43974200000002,
+      "frame_ms_p50": 114.587299,
+      "frame_ms_p99": 246.984811,
+      "frames_per_second": 11.064094041867811,
+      "planner": "selinger",
+      "preset": "postgres-like",
+      "round": 1,
+      "seconds": 9.038245664000002
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 250.854564,
+      "frame_ms_p50": 92.27980500000001,
+      "frame_ms_p99": 235.288926,
+      "frames_per_second": 11.237548264004163,
+      "planner": "selinger",
+      "preset": "postgres-like",
+      "round": 1,
+      "seconds": 8.898738199000002
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 236.91579,
+      "frame_ms_p50": 93.020403,
+      "frame_ms_p99": 236.05346799999998,
+      "frames_per_second": 11.093874768666657,
+      "planner": "volcano-memo",
+      "preset": "postgres-like",
+      "round": 1,
+      "seconds": 9.013983128999998
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 227.06340699999998,
+      "frame_ms_p50": 91.451189,
+      "frame_ms_p99": 208.16871600000002,
+      "frames_per_second": 11.104757672072472,
+      "planner": "volcano-memo",
+      "preset": "postgres-like",
+      "round": 1,
+      "seconds": 9.005149229999999
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 231.85598099999999,
+      "frame_ms_p50": 100.228463,
+      "frame_ms_p99": 226.066752,
+      "frames_per_second": 10.743454616400912,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 2,
+      "seconds": 9.307992966000008
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 246.98612,
+      "frame_ms_p50": 115.769174,
+      "frame_ms_p99": 236.22720999999999,
+      "frames_per_second": 11.051496293574427,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 2,
+      "seconds": 9.048548481
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 266.637222,
+      "frame_ms_p50": 93.374443,
+      "frame_ms_p99": 220.18216099999998,
+      "frames_per_second": 11.059779677655676,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 2,
+      "seconds": 9.041771438000005
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 233.397134,
+      "frame_ms_p50": 92.676097,
+      "frame_ms_p99": 223.327179,
+      "frames_per_second": 11.021680482937219,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 2,
+      "seconds": 9.073026582
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 242.857722,
+      "frame_ms_p50": 99.696052,
+      "frame_ms_p99": 231.001955,
+      "frames_per_second": 10.608789595182886,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 2,
+      "seconds": 9.426146037
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 266.391446,
+      "frame_ms_p50": 116.39348600000001,
+      "frame_ms_p99": 261.461925,
+      "frames_per_second": 10.79659869353059,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 2,
+      "seconds": 9.262176249999994
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 268.436287,
+      "frame_ms_p50": 99.185111,
+      "frame_ms_p99": 250.189363,
+      "frames_per_second": 11.030971411448473,
+      "planner": "rule-based",
+      "preset": "postgres-like",
+      "round": 2,
+      "seconds": 9.065384749000001
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 227.23279,
+      "frame_ms_p50": 89.591497,
+      "frame_ms_p99": 224.07413,
+      "frames_per_second": 11.096956119939383,
+      "planner": "rule-based",
+      "preset": "postgres-like",
+      "round": 2,
+      "seconds": 9.011480168000002
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 233.810285,
+      "frame_ms_p50": 100.026859,
+      "frame_ms_p99": 229.402837,
+      "frames_per_second": 10.576005727406294,
+      "planner": "selinger",
+      "preset": "postgres-like",
+      "round": 2,
+      "seconds": 9.455365529999996
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 257.24744799999996,
+      "frame_ms_p50": 116.211998,
+      "frame_ms_p99": 248.308874,
+      "frames_per_second": 10.939282333852137,
+      "planner": "selinger",
+      "preset": "postgres-like",
+      "round": 2,
+      "seconds": 9.141367499999992
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 258.612244,
+      "frame_ms_p50": 94.471445,
+      "frame_ms_p99": 245.607793,
+      "frames_per_second": 10.741267672801571,
+      "planner": "volcano-memo",
+      "preset": "postgres-like",
+      "round": 2,
+      "seconds": 9.309888092000008
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 226.58261900000002,
+      "frame_ms_p50": 91.446709,
+      "frame_ms_p99": 224.261347,
+      "frames_per_second": 10.699337516611456,
+      "planner": "volcano-memo",
+      "preset": "postgres-like",
+      "round": 2,
+      "seconds": 9.346373067000002
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 244.666857,
+      "frame_ms_p50": 115.370371,
+      "frame_ms_p99": 237.537286,
+      "frames_per_second": 10.452971945159366,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 3,
+      "seconds": 9.566657264999998
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 256.32926299999997,
+      "frame_ms_p50": 93.037875,
+      "frame_ms_p99": 251.53471900000002,
+      "frames_per_second": 10.75940441209282,
+      "planner": "rule-based",
+      "preset": "default",
+      "round": 3,
+      "seconds": 9.294194750000006
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 236.059987,
+      "frame_ms_p50": 93.67624400000001,
+      "frame_ms_p99": 222.52294,
+      "frames_per_second": 10.713544183212353,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 3,
+      "seconds": 9.333979333999999
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 286.728086,
+      "frame_ms_p50": 112.45828800000001,
+      "frame_ms_p99": 281.16125,
+      "frames_per_second": 10.276326340739079,
+      "planner": "selinger",
+      "preset": "default",
+      "round": 3,
+      "seconds": 9.731103965
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 256.085573,
+      "frame_ms_p50": 103.157236,
+      "frame_ms_p99": 255.569274,
+      "frames_per_second": 10.652705017848033,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 3,
+      "seconds": 9.387287062999997
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 241.112864,
+      "frame_ms_p50": 95.826318,
+      "frame_ms_p99": 224.533635,
+      "frames_per_second": 10.594626206599742,
+      "planner": "volcano-memo",
+      "preset": "default",
+      "round": 3,
+      "seconds": 9.438747347000001
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 247.056003,
+      "frame_ms_p50": 106.561428,
+      "frame_ms_p99": 239.18041000000002,
+      "frames_per_second": 10.574054191441089,
+      "planner": "rule-based",
+      "preset": "postgres-like",
+      "round": 3,
+      "seconds": 9.457110601999995
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 267.872758,
+      "frame_ms_p50": 96.743796,
+      "frame_ms_p99": 256.430591,
+      "frames_per_second": 10.87978923205775,
+      "planner": "rule-based",
+      "preset": "postgres-like",
+      "round": 3,
+      "seconds": 9.191354525999994
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 230.474575,
+      "frame_ms_p50": 92.646542,
+      "frame_ms_p99": 227.591488,
+      "frames_per_second": 10.835507643364059,
+      "planner": "selinger",
+      "preset": "postgres-like",
+      "round": 3,
+      "seconds": 9.228916936
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 234.613811,
+      "frame_ms_p50": 102.209052,
+      "frame_ms_p99": 229.494174,
+      "frames_per_second": 10.501635810037994,
+      "planner": "selinger",
+      "preset": "postgres-like",
+      "round": 3,
+      "seconds": 9.522326026999998
+    },
+    {
+      "execution_model": "volcano",
+      "frame_ms_max": 275.600849,
+      "frame_ms_p50": 95.520528,
+      "frame_ms_p99": 239.52912500000002,
+      "frames_per_second": 10.750199788619884,
+      "planner": "volcano-memo",
+      "preset": "postgres-like",
+      "round": 3,
+      "seconds": 9.302152700999992
+    },
+    {
+      "execution_model": "push",
+      "frame_ms_max": 251.84317699999997,
+      "frame_ms_p50": 92.87660100000001,
+      "frame_ms_p99": 243.099839,
+      "frames_per_second": 10.761834221002509,
+      "planner": "volcano-memo",
+      "preset": "postgres-like",
+      "round": 3,
+      "seconds": 9.292096305000003
+    }
+  ],
+  "memory_total_kib": 16264188,
+  "recorded": {
+    "execution_model": "volcano",
+    "planner": "rule-based",
+    "preset": "default",
+    "round": 1
+  },
+  "rounds": 3,
+  "screen_rows": 25,
+  "script": "wwwdwwwdwwaaawwwsd",
+  "skipped": [
+    {
+      "preset": "lsm-rows",
+      "reason": "Q-65: loading the rays table takes about 14 minutes and a frame over 30 seconds"
+    }
+  ],
+  "stamp_utc": "20261215T082202Z",
+  "warmup_frames": 20,
+  "workload": "b"
+}

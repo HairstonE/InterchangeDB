@@ -3,7 +3,7 @@
 # support crate (config registry, matrix macros, fault injection, workloads).
 # `fuzz/` is cargo-fuzz's own nested workspace and must be excluded so Cargo
 # doesn't try to absorb it.
-members = [".", "crates/idb-core", "crates/idb-storage", "crates/idb-wal", "crates/idb-txn", "crates/idb-sql", "testkit"]
+members = [".", "crates/idb-core", "crates/idb-storage", "crates/idb-wal", "crates/idb-txn", "crates/idb-sql", "testkit", "pgserver"]
 exclude = ["fuzz"]
 
 [package]

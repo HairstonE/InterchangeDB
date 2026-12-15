@@ -1,0 +1,221 @@
+{
+  "task": 233,
+  "message": "DB-35: a Postgres protocol server crate on pgwire, first slice",
+  "parent": "db8530c20be9dfad4815f48c340e01f6453a063a",
+  "tier": "code",
+  "changed_paths": [
+    "Cargo.toml",
+    "pgserver/Cargo.toml",
+    "pgserver/src/convert.rs",
+    "pgserver/src/handlers.rs",
+    "pgserver/src/lib.rs",
+    "pgserver/src/main.rs",
+    "pgserver/tests/server.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 282.9,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.9,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 166.6,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1516.4,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1007.7,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 56.0,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 120.1,
+      "command": "python3 scripts/factory/perf.py --base HEAD --head WORKTREE"
+    }
+  ],
+  "seconds_total": 3151.7,
+  "started_at": "2026-12-15T19:00:19Z",
+  "finished_at": "2026-12-15T19:56:06Z",
+  "diff_stat": {
+    "files": 7,
+    "insertions": 1574,
+    "deletions": 1
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T18:38:07+00:00",
+      "to": "2026-12-15T19:56:06+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 102,
+          "output": 28332,
+          "cache_write_5m": 0,
+          "cache_write_1h": 59479,
+          "cache_read": 8279272,
+          "responses": 36,
+          "usd": 3.7416144000000005
+        },
+        "claude-sonnet-5-5": {
+          "input": 98,
+          "output": 33035,
+          "cache_write_5m": 451027,
+          "cache_write_1h": 0,
+          "cache_read": 7650572,
+          "responses": 40,
+          "usd": 2.2231707000000003
+        },
+        "claude-opus-5-5": {
+          "input": 244,
+          "output": 171026,
+          "cache_write_5m": 469002,
+          "cache_write_1h": 0,
+          "cache_read": 24387599,
+          "responses": 121,
+          "usd": 10.644025800000001
+        }
+      },
+      "usd": 16.6088109
+    },
+    "droid": {
+      "runs": 7,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 2340,
+          "output": 65629,
+          "cache_write_5m": 841980,
+          "cache_write_1h": 0,
+          "cache_read": 8417896,
+          "runs": 7,
+          "factory_credits": 1443143,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1443143
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 16.6088109,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "pgserver/src/handlers.rs",
+        "line": 384,
+        "summary": "RowDescription drops declared length, precision, and scale even though the engine schema retains them.",
+        "failure_scenario": "A psycopg client selects VARCHAR(5) and DECIMAL(10,2) columns and reads cursor.description. PostgreSQL reports a display size of 5 and precision and scale of 10 and 2. This server sends a type modifier of -1 for both columns, so psycopg reports None for those fields."
+      },
+      {
+        "severity": "note",
+        "file": "src/session.rs",
+        "line": 603,
+        "summary": "The existing engine creates tables outside the session transaction, so ROLLBACK does not undo CREATE TABLE.",
+        "failure_scenario": "A client sends BEGIN, CREATE TABLE t (id INT PRIMARY KEY), and ROLLBACK as separate queries. Another connection can still select from t. The same sequence through the existing Session API leaves the table behind."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 1263,
+        "summary": "The existing binder silently discards INSERT RETURNING.",
+        "failure_scenario": "A client runs INSERT INTO t VALUES (1) RETURNING id on a table with an integer primary key. The row is inserted, but the client gets only an affected-row count instead of the returned ID. The existing Session API also returns only the count."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 323,
+        "summary": "The existing binder accepts BEGIN READ ONLY but discards READ ONLY, rather than refusing the modifier as the task description states.",
+        "failure_scenario": "Against an existing permanent table, a client sends BEGIN READ ONLY, INSERT, and COMMIT as separate queries. The write commits because the engine opens a read-write transaction. The same behavior exists through the Session API, and transaction modifiers are explicitly outside this slice."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 3931,
+        "summary": "The existing engine erases the distinction between TEXT and unbounded VARCHAR before the wire layer sees the schema.",
+        "failure_scenario": "A client selects a column declared TEXT and inspects its type OID. This server reports VARCHAR (1043), while PostgreSQL reports TEXT (25). The existing Session API already describes that column as Varchar, so the wire adapter cannot distinguish the declarations from the result schema."
+      }
+    ],
+    "droid_file": "results/droid/20261215T190019Z-task233-review.json",
+    "factory_credits": 260376
+  },
+  "perf": {
+    "base_ms": null,
+    "head_ms": null,
+    "percent": null,
+    "pairs": null,
+    "verdict": "busy",
+    "load": 6.93,
+    "waited_seconds": 120
+  },
+  "batch": {
+    "tasks": [
+      233,
+      195
+    ],
+    "tested_tree": "56ae6e4ebffd18acf2f867244306e33957d440b5",
+    "position": 1
+  }
+}

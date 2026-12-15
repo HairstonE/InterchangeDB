@@ -1,0 +1,28 @@
+[package]
+name = "idb-pgserver"
+version = "0.1.0"
+edition = "2021"
+description = "Postgres wire protocol front door for InterchangeDB"
+license = "MIT"
+
+[lib]
+name = "idb_pgserver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "idb-pgserver"
+path = "src/main.rs"
+
+[dependencies]
+interchangedb = { path = ".." }
+# `server-api` only: no TLS backend, so no aws-lc-rs. An SSLRequest is
+# answered with refusal and the client continues in clear text.
+pgwire = { version = "0.43", default-features = false, features = ["server-api"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
+sqlparser = "0.50"
+async-trait = "0.1"
+futures = "0.3"
+
+[dev-dependencies]
+tokio-postgres = "0.7"
+tokio = { version = "1", features = ["time", "io-util", "net"] }

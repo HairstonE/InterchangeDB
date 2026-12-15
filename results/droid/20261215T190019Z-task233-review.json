@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-15T19:00:19Z",
+  "finished_at": "2026-12-15T19:05:02Z",
+  "model": "gpt-6.2-sol",
+  "task": 233,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 280597,
+    "num_turns": 111,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"minor\",\n      \"file\": \"pgserver/src/handlers.rs\",\n      \"line\": 384,\n      \"summary\": \"RowDescription drops declared length, precision, and scale even though the engine schema retains them.\",\n      \"failure_scenario\": \"A psycopg client selects VARCHAR(5) and DECIMAL(10,2) columns and reads cursor.description. PostgreSQL reports a display size of 5 and precision and scale of 10 and 2. This server sends a type modifier of -1 for both columns, so psycopg reports None for those fields.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"src/session.rs\",\n      \"line\": 603,\n      \"summary\": \"The existing engine creates tables outside the session transaction, so ROLLBACK does not undo CREATE TABLE.\",\n      \"failure_scenario\": \"A client sends BEGIN, CREATE TABLE t (id INT PRIMARY KEY), and ROLLBACK as separate queries. Another connection can still select from t. The same sequence through the existing Session API leaves the table behind.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder.rs\",\n      \"line\": 1263,\n      \"summary\": \"The existing binder silently discards INSERT RETURNING.\",\n      \"failure_scenario\": \"A client runs INSERT INTO t VALUES (1) RETURNING id on a table with an integer primary key. The row is inserted, but the client gets only an affected-row count instead of the returned ID. The existing Session API also returns only the count.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder.rs\",\n      \"line\": 323,\n      \"summary\": \"The existing binder accepts BEGIN READ ONLY but discards READ ONLY, rather than refusing the modifier as the task description states.\",\n      \"failure_scenario\": \"Against an existing permanent table, a client sends BEGIN READ ONLY, INSERT, and COMMIT as separate queries. The write commits because the engine opens a read-write transaction. The same behavior exists through the Session API, and transaction modifiers are explicitly outside this slice.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder.rs\",\n      \"line\": 3931,\n      \"summary\": \"The existing engine erases the distinction between TEXT and unbounded VARCHAR before the wire layer sees the schema.\",\n      \"failure_scenario\": \"A client selects a column declared TEXT and inspects its type OID. This server reports VARCHAR (1043), while PostgreSQL reports TEXT (25). The existing Session API already describes that column as Varchar, so the wire adapter cannot distinguish the declarations from the result schema.\"\n    }\n  ]\n}",
+    "session_id": "c0032446-9138-44ed-96a6-9623d2926218",
+    "usage": {
+      "input_tokens": 440,
+      "output_tokens": 12430,
+      "cache_read_input_tokens": 1512221,
+      "cache_creation_input_tokens": 149802,
+      "factory_credits": 260376,
+      "thinking_tokens": 6757,
+      "ttft_ms": 2239.7272727272725
+    }
+  }
+}

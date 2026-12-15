@@ -25,6 +25,7 @@ use crate::catalog::{Catalog, ColumnDef, IndexBackend, Schema, TableId};
 use crate::common::{Error, Result};
 use crate::sql::ir::cast::cast_supported;
 use crate::sql::ir::expr::{BinaryOp, CompareOp, Expression, Predicate};
+use crate::sql::ir::function::bind_call;
 use crate::sql::ir::logical::{
     select_output_schema, AggregateSpec, DerivedTable, JoinKind, LogicalPlan, OrderDir,
 };
@@ -89,6 +90,7 @@ struct OuterColumn {
     qualifier: String,
     name: String,
     outer_index: usize,
+    ty: ColumnType,
     /// 1 = the immediate enclosing query; 2+ = an outer-outer scope.
     level: usize,
 }
@@ -215,6 +217,7 @@ impl Scope {
                     qualifier: qualifier.clone(),
                     name: c.name.clone(),
                     outer_index: t.column_offset + local,
+                    ty: c.ty,
                     level: 1,
                 });
             }
@@ -1823,6 +1826,20 @@ fn bind_output_expr<E: StorageEngine>(
     aggregates: &mut Vec<AggregateSpec>,
     binder: &Binder<E>,
 ) -> Result<Expression> {
+    if let Some((name, args)) = scalar_call_parts(e)? {
+        let bound = args
+            .iter()
+            .map(|a| bind_output_expr(scope, a, projection, aggregates, binder))
+            .collect::<Result<Vec<_>>>()?;
+        // The output row is the group keys, then the aggregates.
+        let input_types = scope_column_types(scope);
+        let mut output_types: Vec<ColumnType> =
+            projection.iter().map(|&col| input_types[col]).collect();
+        for aggregate in aggregates.iter() {
+            output_types.push(aggregate.output_type(&input_types)?);
+        }
+        return bind_call(&name, bound, &output_types, &outer_ref_types(scope));
+    }
     match e {
         AstExpr::Function(func) => {
             let spec = bind_aggregate_function(scope, func, binder)?;
@@ -1929,13 +1946,16 @@ fn bind_output_expr<E: StorageEngine>(
 /// rejected later by binding.
 fn expr_contains_aggregate(e: &AstExpr) -> bool {
     match e {
-        AstExpr::Function(func) => is_aggregate_name(&object_name_to_string(&func.name)),
+        AstExpr::Function(func) if is_aggregate_name(&object_name_to_string(&func.name)) => true,
         AstExpr::BinaryOp { left, right, .. } => {
             expr_contains_aggregate(left) || expr_contains_aggregate(right)
         }
         AstExpr::UnaryOp { expr, .. } | AstExpr::Cast { expr, .. } => expr_contains_aggregate(expr),
         AstExpr::Nested(inner) => expr_contains_aggregate(inner),
-        _ => false,
+        other => match scalar_call_parts(other) {
+            Ok(Some((_, args))) => args.iter().any(expr_contains_aggregate),
+            _ => false,
+        },
     }
 }
 
@@ -2087,7 +2107,9 @@ fn bind_having_operand<E: StorageEngine>(
         // A bare aggregate or key keeps its own errors; any other shape
         // (`CAST(SUM(x) AS INT)`, `SUM(x) + 1`) is an expression over keys
         // and aggregates, bound like a SELECT item.
-        AstExpr::Function(_) | AstExpr::Identifier(_) | AstExpr::CompoundIdentifier(_) => {
+        AstExpr::Function(_) | AstExpr::Identifier(_) | AstExpr::CompoundIdentifier(_)
+            if is_aggregate_call(&e) || is_bare_column_expr(&e) =>
+        {
             Ok(Expression::Column(resolve_aggregate_output_column(
                 scope, &e, projection, aggregates, ctx.binder,
             )?))
@@ -2361,11 +2383,151 @@ fn literal_usize(e: &AstExpr, context: &str) -> Result<usize> {
     }
 }
 
+/// A scalar function call in any of its SQL spellings, as the registry name
+/// and the argument ASTs: `f(a, b)`, `a % b`, `a || b`, `POSITION(a IN b)`,
+/// `TRIM(...)`, and `SUBSTRING` unless it is the literal `FROM n FOR m` form
+/// (that one keeps `Expression::Substring`). `None` for anything else,
+/// including aggregate calls.
+fn scalar_call_parts(e: &AstExpr) -> Result<Option<(String, Vec<AstExpr>)>> {
+    let parts = match e {
+        AstExpr::Function(func) => {
+            let name = object_name_to_string(&func.name);
+            if is_aggregate_name(&name) {
+                return Ok(None);
+            }
+            if func.over.is_some() || func.filter.is_some() {
+                return Err(Error::SqlParse(format!(
+                    "binder: function {name}: OVER and FILTER are not supported"
+                )));
+            }
+            let ast::FunctionArguments::List(list) = &func.args else {
+                return Err(Error::SqlParse(format!(
+                    "binder: function {name} does not exist"
+                )));
+            };
+            if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
+                return Err(Error::SqlParse(format!(
+                    "binder: function {name}: DISTINCT and argument clauses are for aggregates"
+                )));
+            }
+            let mut args = Vec::with_capacity(list.args.len());
+            for arg in &list.args {
+                match arg {
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => {
+                        args.push(x.clone())
+                    }
+                    other => {
+                        return Err(Error::SqlParse(format!(
+                            "binder: function {name}: unsupported argument {other:?}"
+                        )))
+                    }
+                }
+            }
+            (name, args)
+        }
+        AstExpr::BinaryOp { left, op, right } => {
+            // The parser gives `||` the precedence of `*`; Postgres puts it
+            // below `+`. So `'n=' || n + 1` parses here as `('n=' || n) + 1`,
+            // another query than the one Postgres runs. Refuse the mix and
+            // ask for parentheses (a parenthesized operand is `Nested`).
+            let is_concat = |e: &AstExpr| {
+                matches!(
+                    e,
+                    AstExpr::BinaryOp {
+                        op: BinaryOperator::StringConcat,
+                        ..
+                    }
+                )
+            };
+            let is_arithmetic = matches!(
+                op,
+                BinaryOperator::Plus
+                    | BinaryOperator::Minus
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+                    | BinaryOperator::Modulo
+            );
+            if is_arithmetic && (is_concat(left) || is_concat(right)) {
+                return Err(Error::SqlParse(
+                    "binder: || beside an arithmetic operator needs parentheses".into(),
+                ));
+            }
+            let name = match op {
+                BinaryOperator::Modulo => "mod",
+                BinaryOperator::StringConcat => "||",
+                _ => return Ok(None),
+            };
+            (name.to_string(), vec![(**left).clone(), (**right).clone()])
+        }
+        AstExpr::Position { expr, r#in } => (
+            "position".to_string(),
+            vec![(**expr).clone(), (**r#in).clone()],
+        ),
+        AstExpr::Trim {
+            expr,
+            trim_where,
+            trim_what,
+            trim_characters,
+        } => {
+            if trim_characters.is_some() {
+                return Err(Error::SqlParse(
+                    "binder: function trim: the comma form is not supported".into(),
+                ));
+            }
+            let name = match trim_where {
+                None | Some(ast::TrimWhereField::Both) => "btrim",
+                Some(ast::TrimWhereField::Leading) => "ltrim",
+                Some(ast::TrimWhereField::Trailing) => "rtrim",
+            };
+            let mut args = vec![(**expr).clone()];
+            args.extend(trim_what.iter().map(|w| (**w).clone()));
+            (name.to_string(), args)
+        }
+        AstExpr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            let literal_form = matches!((substring_from, substring_for), (Some(from), Some(len))
+                if literal_usize(from, "").is_ok() && literal_usize(len, "").is_ok());
+            // NOTE: the literal `FROM n FOR m` form keeps its older rules (n
+            // must be >= 1: Postgres would count positions before 1 against
+            // the length), so the pinned slt error still holds.
+            if literal_form {
+                return Ok(None);
+            }
+            let Some(from) = substring_from else {
+                return Err(Error::SqlParse(
+                    "binder: function substring: FROM is required".into(),
+                ));
+            };
+            let mut args = vec![(**expr).clone(), (**from).clone()];
+            args.extend(substring_for.iter().map(|l| (**l).clone()));
+            ("substr".to_string(), args)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(parts))
+}
+
 fn bind_expression<E: StorageEngine>(
     scope: &Scope,
     e: AstExpr,
     binder: &Binder<E>,
 ) -> Result<Expression> {
+    if let Some((name, args)) = scalar_call_parts(&e)? {
+        let bound = args
+            .into_iter()
+            .map(|a| bind_expression(scope, a, binder))
+            .collect::<Result<Vec<_>>>()?;
+        return bind_call(
+            &name,
+            bound,
+            &scope_column_types(scope),
+            &outer_ref_types(scope),
+        );
+    }
     // DATE literals and `date_literal ± INTERVAL 'n' DAY|MONTH|YEAR` fold to a
     // plain `Value::Date` here, at bind time — planners and executors then see
     // an ordinary literal, with zero date-arithmetic machinery downstream.
@@ -2621,7 +2783,7 @@ fn align_numeric_literal(
 /// - Div is native max-scale (`Decimal::div`): `price / 2` promotes `2` to a
 ///   scale-0 Decimal and takes scale = max(price_scale, 0) = price_scale with
 ///   the identical value, so it needs NO alignment.
-fn align_target(op: BinaryOp, other: Option<ColumnType>) -> Option<ColumnType> {
+pub(crate) fn align_target(op: BinaryOp, other: Option<ColumnType>) -> Option<ColumnType> {
     match other {
         Some(ty @ ColumnType::Int32) => Some(ty),
         Some(ty @ ColumnType::Decimal { .. }) if matches!(op, BinaryOp::Add | BinaryOp::Sub) => {
@@ -2767,6 +2929,20 @@ fn coerce_integer_literal_to(e: &mut Expression, target: &ColumnType) {
 /// view `Expression::column_type` infers against. Order matches
 /// `column_index`'s tuple-global layout (each table contributes a
 /// contiguous run at its `column_offset`).
+/// The real type of each `OuterRef(k)` slot recorded so far in `scope`.
+fn outer_ref_types(scope: &Scope) -> Vec<Option<ColumnType>> {
+    let refs = scope.outer_refs.borrow();
+    refs.iter()
+        .map(|&index| {
+            scope
+                .correlated_columns
+                .iter()
+                .find(|c| c.level == 1 && c.outer_index == index)
+                .map(|c| c.ty)
+        })
+        .collect()
+}
+
 fn scope_column_types(scope: &Scope) -> Vec<ColumnType> {
     scope
         .tables
@@ -3725,8 +3901,32 @@ fn map_expr(e: &AstExpr, f: &mut dyn FnMut(&AstExpr) -> Option<AstExpr>) -> AstE
         AstExpr::UnaryOp { expr, .. }
         | AstExpr::Cast { expr, .. }
         | AstExpr::Extract { expr, .. }
-        | AstExpr::Substring { expr, .. } => **expr = map_expr(expr, f),
+        | AstExpr::Trim { expr, .. } => **expr = map_expr(expr, f),
+        AstExpr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            **expr = map_expr(expr, f);
+            for part in substring_from.iter_mut().chain(substring_for.iter_mut()) {
+                **part = map_expr(part, f);
+            }
+        }
         AstExpr::Nested(inner) => **inner = map_expr(inner, f),
+        AstExpr::Function(func) => {
+            if let ast::FunctionArguments::List(list) = &mut func.args {
+                for arg in &mut list.args {
+                    if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) = arg {
+                        *x = map_expr(x, f);
+                    }
+                }
+            }
+        }
+        AstExpr::Position { expr, r#in } => {
+            **expr = map_expr(expr, f);
+            **r#in = map_expr(r#in, f);
+        }
         AstExpr::Case {
             operand,
             conditions,
@@ -4076,6 +4276,10 @@ fn group_over_derived(
         let AstExpr::Function(func) = e else {
             return None;
         };
+        // A scalar function is rewritten through its arguments by `map_expr`.
+        if !is_aggregate_name(&object_name_to_string(&func.name)) {
+            return None;
+        }
         let mut func = func.clone();
         if let ast::FunctionArguments::List(list) = &mut func.args {
             for arg in &mut list.args {

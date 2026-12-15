@@ -304,6 +304,11 @@ fn slt_cast() {
 }
 
 #[test]
+fn slt_functions() {
+    run_slt("functions.slt");
+}
+
+#[test]
 fn slt_tpch_q15() {
     run_slt("tpch_q15.slt");
 }

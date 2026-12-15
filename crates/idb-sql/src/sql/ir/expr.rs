@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{Error, Result};
 use crate::sql::ir::cast::{cast_value, record_cast_fault};
+use crate::sql::ir::function::{self, FunctionId};
 use crate::types::Tuple;
 use crate::types::{ColumnType, Decimal, Value};
 
@@ -138,6 +139,13 @@ pub enum Expression {
     Cast {
         input: Box<Expression>,
         to: ColumnType,
+    },
+    /// A call of a registry function (`ir::function`): the id and its
+    /// arguments. The binder checked the count and types. Appended LAST for
+    /// bincode discriminant stability.
+    Function {
+        id: FunctionId,
+        args: Vec<Expression>,
     },
 }
 
@@ -453,6 +461,34 @@ impl Expression {
                     }
                 })
             }
+            Expression::Function { id, args } => {
+                let def = function::def_of(id);
+                let compiled: Vec<ExpressionFn> = args.into_iter().map(|a| a.compile()).collect();
+                if id == FunctionId::Coalesce {
+                    // Lazy, as in Postgres (and CASE): stop at the first
+                    // non-NULL, so a later argument that would fail never
+                    // runs and records no fault. GREATEST, LEAST and CONCAT
+                    // evaluate every argument in Postgres, and so do we.
+                    return Box::new(move |t| {
+                        compiled
+                            .iter()
+                            .map(|f| f(t))
+                            .find(|v| !matches!(v, Value::Null))
+                            .unwrap_or(Value::Null)
+                    });
+                }
+                Box::new(move |t| {
+                    let values: Vec<Value> = compiled.iter().map(|f| f(t)).collect();
+                    match function::call(def, &values) {
+                        Ok(v) => v,
+                        // Same fault channel as CAST.
+                        Err(e) => {
+                            record_cast_fault(e);
+                            Value::Null
+                        }
+                    }
+                })
+            }
             Expression::Case {
                 branches,
                 else_expr,
@@ -542,6 +578,13 @@ impl Expression {
                 input: Box::new(input.substitute_params(params)?),
                 to,
             }),
+            Expression::Function { id, args } => Ok(Expression::Function {
+                id,
+                args: args
+                    .into_iter()
+                    .map(|a| a.substitute_params(params))
+                    .collect::<crate::common::Result<Vec<_>>>()?,
+            }),
             Expression::Case {
                 branches,
                 else_expr,
@@ -620,6 +663,13 @@ impl Expression {
                 input: Box::new(input.substitute_subquery_results(values)?),
                 to,
             }),
+            Expression::Function { id, args } => Ok(Expression::Function {
+                id,
+                args: args
+                    .into_iter()
+                    .map(|a| a.substitute_subquery_results(values))
+                    .collect::<crate::common::Result<Vec<_>>>()?,
+            }),
             Expression::Case {
                 branches,
                 else_expr,
@@ -695,6 +745,13 @@ impl Expression {
             Expression::Cast { input, to } => Ok(Expression::Cast {
                 input: Box::new(input.substitute_outer_refs(values)?),
                 to,
+            }),
+            Expression::Function { id, args } => Ok(Expression::Function {
+                id,
+                args: args
+                    .into_iter()
+                    .map(|a| a.substitute_outer_refs(values))
+                    .collect::<crate::common::Result<Vec<_>>>()?,
             }),
             Expression::Case {
                 branches,
@@ -773,6 +830,13 @@ impl Expression {
             }
             // A cast's type is its target, whatever the input infers to.
             Expression::Cast { to, .. } => Some(*to),
+            Expression::Function { id, args } => {
+                let types: Vec<Option<ColumnType>> =
+                    args.iter().map(|a| a.column_type(column_types)).collect();
+                function::result_type(function::def_of(*id), &types)
+                    .ok()
+                    .flatten()
+            }
             // A CASE has a single well-defined type only if the result
             // branches that CARRY a type (and the ELSE, when present) agree on
             // the SAME type — that type is the CASE's type. A bare NULL-literal
@@ -954,6 +1018,19 @@ impl std::fmt::Display for Expression {
                 length,
             } => write!(f, "SUBSTRING({} FROM {} FOR {})", input, start, length),
             Expression::Cast { input, to } => write!(f, "CAST({} AS {:?})", input, to),
+            Expression::Function { id, args } => {
+                if let (FunctionId::ConcatOp, [l, r]) = (id, args.as_slice()) {
+                    return write!(f, "({} || {})", l, r);
+                }
+                write!(f, "{}(", function::def_of(*id).name())?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                write!(f, ")")
+            }
             // `Predicate` has no `Display`, so we render a compact,
             // deterministic summary rather than the full WHEN/THEN tree:
             // the branch count plus an `, else` marker when an ELSE is
@@ -1156,7 +1233,7 @@ pub(crate) fn contains_correlated(predicate: &Predicate) -> bool {
 /// Does `expr` carry a `CorrelatedScalar` anywhere within it (H4c)? Recurses
 /// through arithmetic, EXTRACT, and BOTH the branch predicates and results of a
 /// CASE — the exhaustive walk `contains_correlated` needs on compare operands.
-fn expr_contains_correlated(expr: &Expression) -> bool {
+pub(crate) fn expr_contains_correlated(expr: &Expression) -> bool {
     match expr {
         Expression::CorrelatedScalar { .. } => true,
         Expression::Literal(_)
@@ -1169,6 +1246,7 @@ fn expr_contains_correlated(expr: &Expression) -> bool {
         }
         Expression::ExtractYear(arg) => expr_contains_correlated(arg),
         Expression::Cast { input, .. } => expr_contains_correlated(input),
+        Expression::Function { args, .. } => args.iter().any(expr_contains_correlated),
         Expression::Substring { input, .. } => expr_contains_correlated(input),
         Expression::Case {
             branches,

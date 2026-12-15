@@ -1,0 +1,244 @@
+{
+  "task": 92,
+  "message": "SQL-3: a scalar function registry with math and string functions",
+  "parent": "00f90b373d2faf30aa44ad548f80c12c3a1497f3",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/ir/expr.rs",
+    "crates/idb-sql/src/sql/ir/function.rs",
+    "crates/idb-sql/src/sql/ir/mod.rs",
+    "crates/idb-sql/src/sql/optimizer/column_map.rs",
+    "crates/idb-sql/src/sql/planner.rs",
+    "tests/it/function_equivalence_test.rs",
+    "tests/it/main.rs",
+    "tests/it/slt.rs",
+    "tests/slt/functions.slt",
+    "tests/slt/scalar.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 310.0,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.1,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 23.3,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 270.4,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 411.0,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 37.4,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "pass",
+      "seconds": 466.6,
+      "command": "python3 scripts/factory/perf.py --base HEAD --head WORKTREE"
+    }
+  ],
+  "seconds_total": 1519.7,
+  "started_at": "2026-12-15T03:35:37Z",
+  "finished_at": "2026-12-15T04:00:57Z",
+  "diff_stat": {
+    "files": 11,
+    "insertions": 2097,
+    "deletions": 12
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T02:57:20+00:00",
+      "to": "2026-12-15T04:00:57+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 72,
+          "output": 17697,
+          "cache_write_5m": 0,
+          "cache_write_1h": 115704,
+          "cache_read": 7140990,
+          "responses": 29,
+          "usd": 3.987918
+        },
+        "claude-sonnet-5-5": {
+          "input": 24,
+          "output": 4130,
+          "cache_write_5m": 6624,
+          "cache_write_1h": 0,
+          "cache_read": 1491224,
+          "responses": 12,
+          "usd": 0.2070304
+        }
+      },
+      "usd": 4.1949484
+    },
+    "droid": {
+      "runs": 6,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 2320,
+          "output": 69158,
+          "cache_write_5m": 787265,
+          "cache_write_1h": 0,
+          "cache_read": 9679000,
+          "runs": 6,
+          "factory_credits": 1452968,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1452968
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 4.1949484,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/ir/function.rs",
+        "line": 509,
+        "summary": "An untyped first argument to NULLIF exposes the existing prepared UPDATE bug that silently stores NULL when arithmetic cannot align an integer literal.",
+        "failure_scenario": "For a nullable DECIMAL(6,2) column, prepare `UPDATE invoices SET amount = NULLIF($1, CAST(0 AS DECIMAL(6,2))) + 1 WHERE id = 1` and bind a decimal value of 7.50 at scale 2. The binder leaves `1` as BIGINT because NULLIF has no known result type at bind time. The update stores NULL instead of 8.50. On main, `SET amount = $1 + 1` has the same failure with the same parameter."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/execution/push.rs",
+        "line": 179,
+        "summary": "Push can evaluate a failing expression before honoring LIMIT 0, whereas Volcano returns no rows without evaluating it.",
+        "failure_scenario": "With a nonempty table `t` whose `id` is INT, run `SELECT mod(id, 0) FROM t LIMIT 0`. Push reports division by zero and Volcano returns no rows. The same divergence already occurs on main with `SELECT CAST(s AS INT) FROM t LIMIT 0` when the first row has `s = 'bad'`."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 2500,
+        "summary": "SUBSTRING still rejects the PostgreSQL form that supplies a length but omits the start.",
+        "failure_scenario": "For a row with `msg = 'abcdef'` and `n = 2`, `SELECT SUBSTRING(msg FOR n) FROM t` should return `ab`. The binder rejects it because FROM is missing, as it did before the change."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 2472,
+        "summary": "The binder rejects PostgreSQL's two-argument comma form of TRIM even though the evaluator supports a trim character set.",
+        "failure_scenario": "`SELECT TRIM('xxhixx', 'x')` returns `hi` in PostgreSQL 18 but fails here with `the comma form is not supported`. This form was also unsupported before the change."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/ir/function.rs",
+        "line": 856,
+        "summary": "The registry unit test checks for duplicate entries but cannot detect a missing entry.",
+        "failure_scenario": "Remove the Lower entry from FUNCTIONS while leaving FunctionId::Lower in the enum. The unit test still passes because it only visits entries that remain."
+      }
+    ],
+    "droid_file": "results/droid/20261215T033537Z-task92-review.json",
+    "factory_credits": 280538
+  },
+  "perf": {
+    "base_ms": 41.458349999999996,
+    "head_ms": 41.749255,
+    "percent": 0.7016801199275953,
+    "pairs": 5,
+    "verdict": "pass",
+    "warn_percent": 5.0,
+    "workloads": {
+      "a": {
+        "frames": 100,
+        "summary": {
+          "base": {
+            "frame_ms_p50": {
+              "median": 41.458349999999996,
+              "run_median_min": 41.202398,
+              "run_median_max": 42.075723
+            },
+            "frames_per_second": {
+              "median": 20.908372235496017,
+              "run_median_min": 20.25788568440224,
+              "run_median_max": 21.338106272809345
+            }
+          },
+          "head": {
+            "frame_ms_p50": {
+              "median": 41.749255,
+              "run_median_min": 41.472440999999996,
+              "run_median_max": 42.660477
+            },
+            "frames_per_second": {
+              "median": 20.98272623060663,
+              "run_median_min": 20.732425237724456,
+              "run_median_max": 21.158801706338203
+            }
+          }
+        },
+        "slowdown_percent": 0.7016801199275953,
+        "verdict": "pass"
+      },
+      "b": {
+        "verdict": "not_measured",
+        "reason": "base does not support --workload"
+      }
+    },
+    "fail_percent": 10.0
+  },
+  "batch": {
+    "tasks": [
+      92
+    ],
+    "tested_tree": "a2d43607a59517b0c3049040e3c3e25ad03f0f83",
+    "position": 1
+  }
+}

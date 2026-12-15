@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-15T03:35:37Z",
+  "finished_at": "2026-12-15T03:40:47Z",
+  "model": "gpt-6.2-sol",
+  "task": 92,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 308041,
+    "num_turns": 93,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/ir/function.rs\",\n      \"line\": 509,\n      \"summary\": \"An untyped first argument to NULLIF exposes the existing prepared UPDATE bug that silently stores NULL when arithmetic cannot align an integer literal.\",\n      \"failure_scenario\": \"For a nullable DECIMAL(6,2) column, prepare `UPDATE invoices SET amount = NULLIF($1, CAST(0 AS DECIMAL(6,2))) + 1 WHERE id = 1` and bind a decimal value of 7.50 at scale 2. The binder leaves `1` as BIGINT because NULLIF has no known result type at bind time. The update stores NULL instead of 8.50. On main, `SET amount = $1 + 1` has the same failure with the same parameter.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/execution/push.rs\",\n      \"line\": 179,\n      \"summary\": \"Push can evaluate a failing expression before honoring LIMIT 0, whereas Volcano returns no rows without evaluating it.\",\n      \"failure_scenario\": \"With a nonempty table `t` whose `id` is INT, run `SELECT mod(id, 0) FROM t LIMIT 0`. Push reports division by zero and Volcano returns no rows. The same divergence already occurs on main with `SELECT CAST(s AS INT) FROM t LIMIT 0` when the first row has `s = 'bad'`.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder.rs\",\n      \"line\": 2500,\n      \"summary\": \"SUBSTRING still rejects the PostgreSQL form that supplies a length but omits the start.\",\n      \"failure_scenario\": \"For a row with `msg = 'abcdef'` and `n = 2`, `SELECT SUBSTRING(msg FOR n) FROM t` should return `ab`. The binder rejects it because FROM is missing, as it did before the change.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder.rs\",\n      \"line\": 2472,\n      \"summary\": \"The binder rejects PostgreSQL's two-argument comma form of TRIM even though the evaluator supports a trim character set.\",\n      \"failure_scenario\": \"`SELECT TRIM('xxhixx', 'x')` returns `hi` in PostgreSQL 18 but fails here with `the comma form is not supported`. This form was also unsupported before the change.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/ir/function.rs\",\n      \"line\": 856,\n      \"summary\": \"The registry unit test checks for duplicate entries but cannot detect a missing entry.\",\n      \"failure_scenario\": \"Remove the Lower entry from FUNCTIONS while leaving FunctionId::Lower in the enum. The unit test still passes because it only visits entries that remain.\"\n    }\n  ]\n}",
+    "session_id": "b17291d2-3b02-4858-9602-afc6cad6390c",
+    "usage": {
+      "input_tokens": 460,
+      "output_tokens": 14698,
+      "cache_read_input_tokens": 1977744,
+      "cache_creation_input_tokens": 142257,
+      "factory_credits": 280538,
+      "thinking_tokens": 10240,
+      "ttft_ms": 3252.478260869565
+    }
+  }
+}

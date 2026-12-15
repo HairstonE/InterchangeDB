@@ -319,13 +319,17 @@ SELECT SUBSTRING(s FROM 1 FOR 0) FROM sub_t WHERE id = 1
 statement error 1-based
 SELECT SUBSTRING(s FROM 0 FOR 2) FROM sub_t
 
-# FROM must be a literal integer (a column has no bind-time value).
-statement error must be a literal integer
-SELECT SUBSTRING(s FROM n FOR 2) FROM sub_t
+# SQL-3: FROM and FOR may be expressions (the substr registry function), and
+# FOR may be left out. Both were errors before. 'apple' from 3 for 2 is 'pl'.
+query T
+SELECT SUBSTRING(s FROM id + 2 FOR 2) FROM sub_t WHERE id = 1
+----
+pl
 
-# FOR is required (Q22 always has both; unbounded-length is a separate shape).
-statement error without FOR not supported
-SELECT SUBSTRING(s FROM 1) FROM sub_t
+query T
+SELECT SUBSTRING(s FROM 3) FROM sub_t WHERE id = 1
+----
+ple
 
 # The input must be a string (VARCHAR/CHAR).
 statement error VARCHAR/CHAR input

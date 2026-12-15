@@ -10,5 +10,6 @@
 
 pub mod cast;
 pub mod expr;
+pub mod function;
 pub mod logical;
 pub mod physical;

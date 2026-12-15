@@ -164,6 +164,10 @@ impl ColumnRemap {
                 input: Box::new(self.apply_expression(*input)),
                 to,
             },
+            Expression::Function { id, args } => Expression::Function {
+                id,
+                args: args.into_iter().map(|a| self.apply_expression(a)).collect(),
+            },
             // Remap columns inside BOTH the branch conditions (via
             // `apply_predicate`) and the branch/else results.
             Expression::Case {

@@ -1,0 +1,576 @@
+# SQL-3: scalar functions: abs, mod and %, sign, power, greatest, least,
+# coalesce, nullif, length, lower, upper, concat and ||, repeat, substr and
+# substring, trim (btrim, ltrim, rtrim), position, version.
+#
+# PROVENANCE: every `query` block below except the version() ones was run as
+# written against PostgreSQL 18.6, on a TEMP table with the same rows as `f`:
+# all 51 match, same rows and same values. Presentation only: this engine's
+# decimal output has a fixed scale, which agrees with PostgreSQL wherever the
+# queries mix a decimal column with a decimal literal of the same scale (the
+# queries are written so). Text order is bytewise, as in PostgreSQL's C
+# collation; the data is ASCII.
+#
+# DELIBERATE DIFFERENCES from PostgreSQL (the float type does not exist yet):
+#   - power(int, int) returns BIGINT and fails with "bigint out of range" past
+#     the BIGINT range (PostgreSQL returns a float); a negative exponent is an
+#     error here (PostgreSQL returns a fraction).
+#   - sign() returns INT for every numeric type (PostgreSQL: float or numeric);
+#     the printed value is the same.
+#   - A function result string is limited to 65535 characters (the longest
+#     VARCHAR); repeat('x', 65536) is an error here, a long string in
+#     PostgreSQL.
+#   - version() returns 'InterchangeDB <crate version>'; PostgreSQL returns its
+#     own banner. Those rows are not compared with PostgreSQL.
+# The statement-error rows were checked against PostgreSQL for the message
+# where PostgreSQL also fails (integer/bigint out of range, division by zero,
+# negative substring length not allowed); PostgreSQL's wording for an unknown
+# function or a wrong argument type differs ("does not exist"), this engine
+# names the function and the reason.
+
+statement ok
+CREATE TABLE f (id INT PRIMARY KEY, i INT, b BIGINT, d DECIMAL(12,2), s VARCHAR(32), t VARCHAR(32))
+
+# Row 1 ordinary, row 2 negative, row 3 all NULL.
+statement ok
+INSERT INTO f VALUES
+  (1, 7, 5000000000, 2.50, 'HeLLo', '  pad  '),
+  (2, -7, -3, -2.50, 'abc', 'xxhixx'),
+  (3, NULL, NULL, NULL, NULL, NULL)
+
+statement ok
+ANALYZE TABLE f
+
+# The smallest values, for the overflow errors.
+statement ok
+CREATE TABLE g (id INT PRIMARY KEY, i INT, b BIGINT)
+
+statement ok
+INSERT INTO g VALUES (1, -2147483648, -9223372036854775808)
+
+statement ok
+ANALYZE TABLE g
+
+
+query IIII
+SELECT id, abs(i), abs(b), abs(d) FROM f ORDER BY id
+----
+1 7 5000000000 2.50
+2 7 3 2.50
+3 NULL NULL NULL
+
+query IIII
+SELECT id, sign(i), sign(b), sign(d) FROM f ORDER BY id
+----
+1 1 1 1
+2 -1 -1 -1
+3 NULL NULL NULL
+
+query IIIII
+SELECT id, mod(i, 3), i % 3, mod(b, 7), mod(d, 2) FROM f ORDER BY id
+----
+1 1 1 2 0.50
+2 -1 -1 -3 -0.50
+3 NULL NULL NULL NULL
+
+query ???
+SELECT mod(7, -3), mod(-7, 3), 7 % 3
+----
+1 -1 1
+
+query III
+SELECT mod(-2147483648, -1), mod(5, 5), 0 % 3
+----
+0 0 0
+
+query I?
+SELECT id, d % 1.5 FROM f ORDER BY id
+----
+1 1.00
+2 -1.00
+3 NULL
+
+query IIIII
+SELECT power(2, 10), power(-2, 3), power(0, 0), power(7, 0), power(-1, 3)
+----
+1024 -8 1 1 -1
+
+query II
+SELECT id, power(i, 2) FROM f ORDER BY id
+----
+1 49
+2 49
+3 NULL
+
+query IIIII
+SELECT id, greatest(i, 3), least(i, 3), greatest(i, b), least(i, NULL, 5) FROM f ORDER BY id
+----
+1 7 3 5000000000 5
+2 3 -7 -3 -7
+3 3 3 NULL 5
+
+query I??
+SELECT id, greatest(d, 1.00), least(d, 1.00) FROM f ORDER BY id
+----
+1 2.50 1.00
+2 1.00 -2.50
+3 1.00 1.00
+
+query TT
+SELECT greatest('a', 'b', 'ab'), least('b', 'ab', 'a')
+----
+b a
+
+query ITT
+SELECT id, greatest(s, 'b'), least(s, 'b') FROM f ORDER BY id
+----
+1 b HeLLo
+2 b abc
+3 b b
+
+query IIII
+SELECT id, coalesce(i, 0), coalesce(NULL, i, 9), coalesce(i, b) FROM f ORDER BY id
+----
+1 7 7 7
+2 -7 -7 -7
+3 0 9 NULL
+
+query I?T
+SELECT id, coalesce(d, 0.00), coalesce(s, 'none') FROM f ORDER BY id
+----
+1 2.50 HeLLo
+2 -2.50 abc
+3 0.00 none
+
+query I
+SELECT coalesce(NULL, NULL, 4)
+----
+4
+
+query IIT
+SELECT id, nullif(i, 7), nullif(s, 'abc') FROM f ORDER BY id
+----
+1 NULL HeLLo
+2 -7 NULL
+3 NULL NULL
+
+query III
+SELECT nullif(5, NULL), nullif(7, 7), nullif(7, 8)
+----
+5 NULL 7
+
+query IIII
+SELECT id, length(s), length(t), length('') FROM f ORDER BY id
+----
+1 5 7 0
+2 3 6 0
+3 NULL NULL 0
+
+query ITT
+SELECT id, lower(s), upper(s) FROM f ORDER BY id
+----
+1 hello HELLO
+2 abc ABC
+3 NULL NULL
+
+query ITT
+SELECT id, s || '-' || i, concat(s, '-', i) FROM f ORDER BY id
+----
+1 HeLLo-7 HeLLo-7
+2 abc--7 abc--7
+3 NULL -
+
+query III
+SELECT id, length(concat(s, i, d)), length(concat(NULL, NULL)) FROM f ORDER BY id
+----
+1 10 0
+2 10 0
+3 0 0
+
+query IT
+SELECT id, concat(s, d) FROM f ORDER BY id
+----
+1 HeLLo2.50
+2 abc-2.50
+3 (empty)
+
+query TT
+SELECT 'a' || 'b', 'x' || 5
+----
+ab x5
+
+query ITI
+SELECT id, repeat(s, 2), length(repeat(s, -2)) FROM f ORDER BY id
+----
+1 HeLLoHeLLo 0
+2 abcabc 0
+3 NULL NULL
+
+query TI
+SELECT repeat('ab', 3), length(repeat('ab', 0))
+----
+ababab 0
+
+query ITTT
+SELECT id, substr(s, 2), substr(s, 2, 3), substr(s, 0, 3) FROM f ORDER BY id
+----
+1 eLLo eLL He
+2 bc bc ab
+3 NULL NULL NULL
+
+query ITTI
+SELECT id, substr(s, -1, 4), substring(s FROM 2), length(substr(s, 9)) FROM f ORDER BY id
+----
+1 He eLLo 0
+2 ab bc 0
+3 NULL NULL NULL
+
+query ITTT
+SELECT id, substring(s FROM 2 FOR 2), substring(s, 3), substring(s FROM 1 FOR 3) FROM f ORDER BY id
+----
+1 eL LLo HeL
+2 bc c abc
+3 NULL NULL NULL
+
+query IT
+SELECT id, substr(s, i - 5, 2) FROM f ORDER BY id
+----
+1 eL
+2 (empty)
+3 NULL
+
+query III
+SELECT id, length(substr(s, i, 2)), length(substr(s, 1, 0)) FROM f ORDER BY id
+----
+1 0 0
+2 0 0
+3 NULL NULL
+
+query ITTT
+SELECT id, '[' || trim(t) || ']', '[' || btrim(t, 'x') || ']', '[' || TRIM(BOTH 'x' FROM t) || ']' FROM f ORDER BY id
+----
+1 [pad] [  pad  ] [  pad  ]
+2 [xxhixx] [hi] [hi]
+3 NULL NULL NULL
+
+query ITT
+SELECT id, '[' || TRIM(LEADING 'x' FROM t) || ']', '[' || TRIM(TRAILING 'x' FROM t) || ']' FROM f ORDER BY id
+----
+1 [  pad  ] [  pad  ]
+2 [hixx] [xxhi]
+3 NULL NULL
+
+query III
+SELECT id, length(ltrim(t)), length(rtrim(t)) FROM f ORDER BY id
+----
+1 5 5
+2 6 6
+3 NULL NULL
+
+query IIIII
+SELECT id, position('L' IN s), position('LL' IN s), position('zz' IN s), position('' IN s) FROM f ORDER BY id
+----
+1 3 3 0 1
+2 0 0 0 1
+3 NULL NULL NULL NULL
+
+query I
+SELECT id FROM f WHERE upper(s) = 'ABC'
+----
+2
+
+query I
+SELECT id FROM f WHERE mod(i, 2) = 1 AND length(s) > 2
+----
+1
+
+query I
+SELECT id FROM f WHERE coalesce(i, 0) < 0
+----
+2
+
+query TI
+SELECT lower(s), count(*) FROM f WHERE s IS NOT NULL GROUP BY lower(s) ORDER BY 1
+----
+abc 1
+hello 1
+
+query II
+SELECT length(s) AS n, count(*) FROM f WHERE s IS NOT NULL GROUP BY length(s) ORDER BY n DESC
+----
+5 1
+3 1
+
+query III
+SELECT mod(i, 2), count(*), sum(abs(i)) FROM f WHERE i IS NOT NULL GROUP BY mod(i, 2) ORDER BY 1
+----
+-1 1 7
+1 1 7
+
+query I
+SELECT mod(abs(sum(i) - 20), 6) FROM f
+----
+2
+
+query II
+SELECT abs(sum(i) - 20), max(length(s)) FROM f
+----
+20 5
+
+query II
+SELECT length(s), count(*) FROM f WHERE s IS NOT NULL GROUP BY s HAVING length(s) > 3 ORDER BY 1
+----
+5 1
+
+query I
+SELECT count(*) FROM f WHERE s IS NOT NULL GROUP BY upper(s) HAVING max(length(s)) > 4 ORDER BY 1
+----
+1
+
+query II
+SELECT id, length(s) FROM f WHERE s IS NOT NULL ORDER BY length(s) DESC, id
+----
+1 5
+2 3
+
+query II
+SELECT id, i FROM f WHERE i IS NOT NULL ORDER BY abs(i), id
+----
+1 7
+2 -7
+
+query IT
+SELECT id, CAST(abs(i) AS VARCHAR(5)) FROM f ORDER BY id
+----
+1 7
+2 7
+3 NULL
+
+query TIT
+SELECT upper('abc'), 7 % 4, 'a' || 'b'
+----
+ABC 3 ab
+
+query III
+SELECT coalesce(NULL, 3), greatest(1, 5, 3), abs(-4)
+----
+3 5 4
+
+query T
+SELECT upper(lower('MiXed'))
+----
+MIXED
+
+query II
+SELECT id, length(upper(s || 'z')) FROM f ORDER BY id
+----
+1 6
+2 4
+3 NULL
+
+# ---- version(): fixed text a driver shows after connecting ----------------
+query TI
+SELECT substr(version(), 1, 13), position('InterchangeDB ' IN version())
+----
+InterchangeDB 1
+
+# ---- long strings: the limit is 65535 characters ----------------------------
+query I
+SELECT length(repeat('x', 65535))
+----
+65535
+
+statement error result is longer than 65535
+SELECT repeat('x', 65536)
+
+statement error result is longer than 65535
+SELECT repeat('x', 2000000000)
+
+statement error result is longer than 65535
+SELECT repeat(s, 20000) FROM f WHERE id = 1
+
+# ---- run-time errors (PostgreSQL fails the same way) ----------------------
+statement error integer out of range
+SELECT abs(i) FROM g
+
+statement error bigint out of range
+SELECT abs(b) FROM g
+
+statement error division by zero
+SELECT mod(i, 0) FROM f WHERE id = 1
+
+statement error division by zero
+SELECT 7 % 0
+
+statement error division by zero
+SELECT mod(d, 0.00) FROM f WHERE id = 1
+
+statement error negative substring length not allowed
+SELECT substr('abc', 1, -1)
+
+# The error comes from data, not a literal: row 3's NULL is skipped, row 1 fails.
+statement error division by zero
+SELECT mod(b, id - 1) FROM f WHERE id < 3
+
+# A function error in an UPDATE writes nothing.
+statement error integer out of range
+UPDATE g SET i = abs(i)
+
+query I
+SELECT i FROM g
+----
+-2147483648
+
+# ---- run-time errors that are engine-only (no float type yet) ---------------
+statement error bigint out of range
+SELECT power(2, 63)
+
+statement error negative exponent
+SELECT power(2, -1)
+
+# ---- bind errors name the function ------------------------------------------
+statement error frobnicate
+SELECT frobnicate(1)
+
+statement error abs
+SELECT abs(1, 2)
+
+statement error abs
+SELECT abs('x')
+
+statement error upper
+SELECT upper(1)
+
+statement error needs a text operand
+SELECT 1 || 2
+
+statement error greatest
+SELECT greatest(1, 'a')
+
+statement error concat
+SELECT concat()
+
+statement error version
+SELECT version(1)
+
+statement error function repeat
+SELECT repeat('a', 'b')
+
+# ---- UPDATE and INSERT ... SELECT use functions like any expression ----------
+statement ok
+CREATE TABLE h (id INT PRIMARY KEY, s VARCHAR(32), n INT)
+
+statement ok
+INSERT INTO h VALUES (1, 'abc', -4), (2, 'xyz', 9)
+
+statement ok
+UPDATE h SET s = upper(s) || '!', n = abs(n) WHERE length(s) = 3 AND mod(id, 2) = 1
+
+query ITI
+SELECT id, s, n FROM h ORDER BY id
+----
+1 ABC! 4
+2 xyz 9
+
+statement ok
+DELETE FROM h WHERE upper(s) = 'ABC!'
+
+query I
+SELECT count(*) FROM h
+----
+1
+
+# Review fixes: a unified result has the bound type when another argument is
+# NULL (row 1 has no NULL i but the sum must not be NULL); concat renders a
+# boolean as t / f, || as true / false. Checked against PostgreSQL 18.
+query IIII
+SELECT id, coalesce(i, b) + 1, greatest(i, b) + 1, least(i, b) + 1 FROM f ORDER BY id
+----
+1 8 5000000001 8
+2 -6 -2 -6
+3 NULL NULL NULL
+
+query TTT
+SELECT concat('status=', true), 'a' || true, concat(false)
+----
+status=t atrue f
+
+# Review round 2: an integer literal beside an INT column keeps the call INT,
+# so the result fits an INT column; a CHAR and a VARCHAR meet in one text type
+# (one DISTINCT row). Checked against PostgreSQL 18.
+statement ok
+CREATE TABLE k (id INT PRIMARY KEY, n INT)
+
+statement ok
+INSERT INTO k VALUES (1, 13), (2, 23), (3, 5)
+
+statement ok
+UPDATE k SET n = n % 10
+
+query II
+SELECT n % 10, COUNT(*) FROM k GROUP BY n % 10 ORDER BY 1
+----
+3 2
+5 1
+
+statement ok
+CREATE TABLE cv (id INT PRIMARY KEY, c CHAR(4), v VARCHAR(4))
+
+statement ok
+INSERT INTO cv VALUES (1, 'x', 'x'), (2, 'x', 'x'), (3, NULL, 'x'), (4, 'x', NULL)
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT coalesce(c, v) FROM cv) q
+----
+1
+
+# A text call is not cut to a column length; a leading NULL does not stop the
+# literal from aligning with the INT column.
+query T
+SELECT coalesce(v, 'abcdefgh') FROM cv WHERE id = 4
+----
+abcdefgh
+
+statement ok
+UPDATE k SET n = coalesce(NULL, n, 0)
+
+# Gate review round 4: a computed argument that the binder cannot type is
+# refused; it is never cast to a type taken from the other arguments (that
+# rounded 7.50 to 8).
+statement ok
+CREATE TABLE rates (id INT PRIMARY KEY, net DECIMAL(6,2), gross DECIMAL(6,3), amount DECIMAL(6,2))
+
+statement ok
+INSERT INTO rates VALUES (1, 7.50, 8.125, 7.50)
+
+statement error an argument has no known type
+UPDATE rates SET amount = CAST(COALESCE(CASE WHEN id = 1 THEN net ELSE gross END, 0) AS DECIMAL(6,2))
+
+statement error no known type
+SELECT id FROM rates WHERE EXISTS (SELECT 1 FROM k WHERE mod(rates.net * 1, 2) = 1.50)
+
+query T
+SELECT amount FROM rates
+----
+7.50
+
+# Gate review round 7: the parser binds || as tightly as *, Postgres binds it
+# below +. The mix is refused, so no query means something else than in
+# Postgres; parentheses make it explicit.
+statement error needs parentheses
+SELECT 'n=' || n + 1 FROM k
+
+statement error needs parentheses
+SELECT n + 1 || 'x' FROM k
+
+statement error needs parentheses
+UPDATE cv SET v = 'n=' || 2 * 3
+
+query T
+SELECT 'n=' || (1 + 2)
+----
+n=3
+
+query T
+SELECT ('a' || 'b') || 'c'
+----
+abc

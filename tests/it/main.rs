@@ -55,6 +55,7 @@ mod elle_history_test;
 mod engine_conformance;
 mod explain_goldens;
 mod fault_injection_test;
+mod function_equivalence_test;
 mod gc_test;
 mod goldenscript_bpm;
 mod goldenscript_btree;

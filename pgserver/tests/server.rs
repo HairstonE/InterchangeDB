@@ -124,7 +124,8 @@ async fn error_keeps_connection_usable() {
         .await
         .expect_err("table does not exist");
     let state = error.code().expect("a SQLSTATE").code().to_owned();
-    assert_eq!(state, "XX000");
+    // Postgres 18 answers 42P01 for a missing table (psycopg, `select * from nosuch`).
+    assert_eq!(state, "42P01");
     let error = client
         .simple_query("SELEC nonsense")
         .await
@@ -253,13 +254,27 @@ async fn read_until_ready(stream: &mut TcpStream) -> Vec<Message> {
 
 /// Send a v3 StartupMessage and return everything up to the first ReadyForQuery.
 async fn raw_startup(stream: &mut TcpStream) -> Vec<Message> {
-    let parameters = b"user\0postgres\0database\0postgres\0\0";
+    raw_startup_with(stream, "user\0postgres\0database\0postgres\0\0").await
+}
+
+/// Startup with the given NUL-separated parameter block (ending in `\0\0`).
+/// Reads up to ReadyForQuery, or up to the ErrorResponse that ends a refused startup.
+async fn raw_startup_with(stream: &mut TcpStream, parameters: &str) -> Vec<Message> {
+    let parameters = parameters.as_bytes();
     let mut packet = Vec::new();
     packet.extend(((parameters.len() + 8) as i32).to_be_bytes());
     packet.extend(196_608i32.to_be_bytes());
     packet.extend(parameters);
     stream.write_all(&packet).await.expect("startup");
-    read_until_ready(stream).await
+    let mut messages = Vec::new();
+    loop {
+        let message = read_message(stream).await;
+        let done = message.0 == b'Z' || message.0 == b'E';
+        messages.push(message);
+        if done {
+            return messages;
+        }
+    }
 }
 
 async fn raw_connect(address: SocketAddr) -> (TcpStream, Vec<Message>) {
@@ -321,7 +336,10 @@ fn status(messages: &[Message]) -> u8 {
     body[0]
 }
 
-/// Covers: the ParameterStatus values sent at startup (all seven), plus
+/// Covers: the ParameterStatus values sent at startup (the seven fixed ones,
+/// the empty application_name, the user as session_authorization, and
+/// in_hot_standby and default_transaction_read_only off, as Postgres 18 sends
+/// them; psycopg `conn.info.parameter_status`), plus
 /// AuthenticationOk, BackendKeyData and an idle ReadyForQuery.
 #[tokio::test]
 async fn startup_parameter_status_values() {
@@ -341,6 +359,10 @@ async fn startup_parameter_status_values() {
         ("TimeZone", "UTC"),
         ("integer_datetimes", "on"),
         ("standard_conforming_strings", "on"),
+        ("application_name", ""),
+        ("session_authorization", "postgres"),
+        ("in_hot_standby", "off"),
+        ("default_transaction_read_only", "off"),
     ];
     for (name, value) in expected {
         assert_eq!(
@@ -415,58 +437,6 @@ async fn command_tags_by_statement_kind() {
         assert_eq!(error_code(&messages), None, "{sql:?}");
         assert_eq!(tags(&messages), vec![tag.to_owned()], "{sql:?}");
     }
-}
-
-/// Covers: a message with several statements is refused as a whole with
-/// 0A000, before anything runs and before the failed-transaction rule, in the
-/// idle, in-transaction and failed states. The status byte and the data stay
-/// as they were.
-#[tokio::test]
-async fn several_statements_are_refused_in_every_state() {
-    let (mut stream, _) = raw_connect(start(8).await).await;
-    raw_query(&mut stream, "CREATE TABLE m (id INT PRIMARY KEY)").await;
-    let count = |messages: &[Message]| tags(messages);
-    // Idle.
-    let refused = raw_query(
-        &mut stream,
-        "INSERT INTO m VALUES (1); INSERT INTO m VALUES (2)",
-    )
-    .await;
-    assert_eq!(error_code(&refused).as_deref(), Some("0A000"));
-    assert_eq!(status(&refused), b'I');
-    assert_eq!(
-        count(&raw_query(&mut stream, "SELECT id FROM m").await),
-        vec!["SELECT 0"]
-    );
-    // In a transaction: still 'T', the transaction still open and usable.
-    raw_query(&mut stream, "BEGIN").await;
-    let refused = raw_query(&mut stream, "ROLLBACK; INSERT INTO m VALUES (1)").await;
-    assert_eq!(error_code(&refused).as_deref(), Some("0A000"));
-    assert_eq!(status(&refused), b'T');
-    let inserted = raw_query(&mut stream, "INSERT INTO m VALUES (5)").await;
-    assert_eq!(status(&inserted), b'T');
-    assert_eq!(
-        count(&raw_query(&mut stream, "ROLLBACK").await),
-        vec!["ROLLBACK"]
-    );
-    // Failed: the refusal does not roll back and does not run the INSERT.
-    raw_query(&mut stream, "BEGIN").await;
-    let failed = raw_query(&mut stream, "SELEC nonsense").await;
-    assert_eq!(status(&failed), b'E');
-    let refused = raw_query(&mut stream, "ROLLBACK; INSERT INTO m VALUES (1)").await;
-    assert_eq!(error_code(&refused).as_deref(), Some("0A000"));
-    assert_eq!(tags(&refused), Vec::<String>::new(), "nothing ran");
-    assert_eq!(status(&refused), b'E', "still failed, not rolled back");
-    let still = raw_query(&mut stream, "SELECT id FROM m").await;
-    assert_eq!(error_code(&still).as_deref(), Some("25P02"));
-    assert_eq!(
-        count(&raw_query(&mut stream, "ROLLBACK").await),
-        vec!["ROLLBACK"]
-    );
-    assert_eq!(
-        count(&raw_query(&mut stream, "SELECT id FROM m").await),
-        vec!["SELECT 0"]
-    );
 }
 
 /// Covers: in the failed-transaction state an empty or comment-only query
@@ -718,4 +688,585 @@ async fn row_description_type_sizes() {
             (1082, 4),
         ]
     );
+}
+
+/// The (type OID, typlen, atttypmod) of every column in a reply's RowDescription.
+fn row_description(messages: &[Message]) -> Vec<(i32, i16, i32)> {
+    let (_, body) = messages
+        .iter()
+        .find(|(kind, _)| *kind == b'T')
+        .expect("RowDescription");
+    let count = i16::from_be_bytes([body[0], body[1]]);
+    let mut at = 2;
+    let mut seen = Vec::new();
+    for _ in 0..count {
+        let (_, next) = cstring_at(body, at);
+        let oid = i32::from_be_bytes(body[next + 6..next + 10].try_into().unwrap());
+        let size = i16::from_be_bytes(body[next + 10..next + 12].try_into().unwrap());
+        let modifier = i32::from_be_bytes(body[next + 12..next + 16].try_into().unwrap());
+        seen.push((oid, size, modifier));
+        at = next + 18;
+    }
+    seen
+}
+
+/// The message type bytes of a reply, for ordering checks.
+fn kinds(messages: &[Message]) -> Vec<u8> {
+    messages.iter().map(|(kind, _)| *kind).collect()
+}
+
+/// Covers: three statements in one message give three CommandCompletes in
+/// order (with the RowDescription and DataRow of the SELECT between its
+/// neighbours) and one ReadyForQuery; the implicit transaction commits, so a
+/// later message sees the rows. Postgres 18 (psycopg, `select 1; select 2`)
+/// answers each statement in order, one result each.
+#[tokio::test]
+async fn three_statements_in_one_message() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    let reply = raw_query(
+        &mut stream,
+        "CREATE TABLE a (id INT PRIMARY KEY); INSERT INTO a VALUES (1), (2); SELECT id FROM a",
+    )
+    .await;
+    assert_eq!(error_code(&reply), None);
+    assert_eq!(tags(&reply), vec!["CREATE TABLE", "INSERT 0 2", "SELECT 2"]);
+    assert_eq!(
+        kinds(&reply),
+        vec![b'C', b'C', b'T', b'D', b'D', b'C', b'Z']
+    );
+    assert_eq!(status(&reply), b'I');
+    let later = raw_query(&mut stream, "SELECT id FROM a").await;
+    assert_eq!(tags(&later), vec!["SELECT 2"], "the message committed");
+    // Stray semicolons between statements are not statements.
+    let reply = raw_query(&mut stream, "SELECT 1;; SELECT 2").await;
+    assert_eq!(tags(&reply), vec!["SELECT 1", "SELECT 1"]);
+}
+
+/// Covers: an error in statement 2 of 3 undoes statement 1 and skips
+/// statement 3, and the status stays idle. Postgres 18 (psycopg, temp table):
+/// `insert 3; insert <duplicate>` leaves neither row, SQLSTATE 23505, status IDLE.
+#[tokio::test]
+async fn error_in_middle_undoes_earlier_and_skips_later() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(&mut stream, "CREATE TABLE e (id INT PRIMARY KEY)").await;
+    raw_query(&mut stream, "INSERT INTO e VALUES (1)").await;
+    let reply = raw_query(
+        &mut stream,
+        "INSERT INTO e VALUES (2); INSERT INTO e VALUES (1); INSERT INTO e VALUES (3)",
+    )
+    .await;
+    assert_eq!(error_code(&reply).as_deref(), Some("23505"));
+    assert_eq!(
+        tags(&reply),
+        vec!["INSERT 0 1"],
+        "only statement 1 reported"
+    );
+    assert_eq!(status(&reply), b'I');
+    let rows = raw_query(&mut stream, "SELECT id FROM e").await;
+    assert_eq!(tags(&rows), vec!["SELECT 1"], "rows 2 and 3 do not exist");
+}
+
+/// Covers: a message that holds BEGIN and then fails leaves status 'E' and
+/// keeps the block open until ROLLBACK; a statement before the BEGIN belongs to
+/// the block too. Postgres 18 (psycopg): `insert 5; begin; insert 6; <error>`
+/// answers BEGIN, INSERT 0 1, error, status INERROR, and after ROLLBACK
+/// row 5 is gone as well. `insert 7; begin; insert 8` ends in status INTRANS and
+/// COMMIT keeps both rows.
+#[tokio::test]
+async fn begin_inside_message_follows_block_rules() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(&mut stream, "CREATE TABLE b (id INT PRIMARY KEY)").await;
+    let failed = raw_query(
+        &mut stream,
+        "INSERT INTO b VALUES (5); BEGIN; INSERT INTO b VALUES (6); INSERT INTO b VALUES (6)",
+    )
+    .await;
+    assert_eq!(tags(&failed), vec!["INSERT 0 1", "BEGIN", "INSERT 0 1"]);
+    assert_eq!(error_code(&failed).as_deref(), Some("23505"));
+    assert_eq!(status(&failed), b'E');
+    let refused = raw_query(&mut stream, "SELECT id FROM b").await;
+    assert_eq!(error_code(&refused).as_deref(), Some("25P02"));
+    raw_query(&mut stream, "ROLLBACK").await;
+    let none = raw_query(&mut stream, "SELECT id FROM b").await;
+    assert_eq!(tags(&none), vec!["SELECT 0"], "5 and 6 are both undone");
+    let open = raw_query(
+        &mut stream,
+        "INSERT INTO b VALUES (7); BEGIN; INSERT INTO b VALUES (8)",
+    )
+    .await;
+    assert_eq!(status(&open), b'T');
+    assert_eq!(
+        tags(&raw_query(&mut stream, "COMMIT").await),
+        vec!["COMMIT"]
+    );
+    let both = raw_query(&mut stream, "SELECT id FROM b").await;
+    assert_eq!(tags(&both), vec!["SELECT 2"]);
+}
+
+/// Covers: in a failed block a message acts statement by statement. Postgres
+/// 18 (psycopg): `rollback; select 1; select 2` gives ROLLBACK and two results,
+/// status IDLE; `select 1; rollback` gives 25P02 only and stays INERROR.
+#[tokio::test]
+async fn failed_block_with_several_statements() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(&mut stream, "BEGIN").await;
+    raw_query(&mut stream, "SELECT * FROM missing_table").await;
+    let stuck = raw_query(&mut stream, "SELECT 1; ROLLBACK").await;
+    assert_eq!(error_code(&stuck).as_deref(), Some("25P02"));
+    assert_eq!(tags(&stuck), Vec::<String>::new());
+    assert_eq!(status(&stuck), b'E');
+    let freed = raw_query(&mut stream, "ROLLBACK; SELECT 1; SELECT 2").await;
+    assert_eq!(tags(&freed), vec!["ROLLBACK", "SELECT 1", "SELECT 1"]);
+    assert_eq!(status(&freed), b'I');
+}
+
+/// Covers: a message of only semicolons and spaces is an EmptyQueryResponse.
+/// Pins behavior that existed before DB-36 (pgwire answered it); it passes without DB-36 code.
+/// Postgres 18 (psycopg): `;` and ` ; ; ` give EMPTY_QUERY.
+#[tokio::test]
+async fn semicolon_only_message_is_empty() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    for sql in [";", " ; ; "] {
+        let reply = raw_query(&mut stream, sql).await;
+        assert_eq!(kinds(&reply), vec![b'I', b'Z'], "{sql:?}");
+    }
+}
+
+/// Covers: RowDescription type modifier. Postgres 18 (psycopg, temp table with
+/// the same columns): v varchar(5) 9, c char(3) 7, d numeric(10,2) 655366,
+/// ts timestamp -1, n bigint -1, id int -1.
+#[tokio::test]
+async fn row_description_type_modifiers() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(
+        &mut stream,
+        "CREATE TABLE mo (id INT PRIMARY KEY, v VARCHAR(5), c CHAR(3), d DECIMAL(10,2), \
+         ts TIMESTAMP, n BIGINT)",
+    )
+    .await;
+    let reply = raw_query(&mut stream, "SELECT id, v, c, d, ts, n FROM mo").await;
+    let modifiers: Vec<i32> = row_description(&reply).iter().map(|f| f.2).collect();
+    assert_eq!(modifiers, vec![-1, 9, 7, 655_366, -1, -1]);
+}
+
+/// The SQLSTATE of the error that a single statement raises.
+async fn sqlstate_of(stream: &mut TcpStream, sql: &str) -> Option<String> {
+    error_code(&raw_query(stream, sql).await)
+}
+
+/// Covers: SQLSTATE from the error kind. Postgres 18 (psycopg) gave 42P01 for a
+/// missing table, 42703 for a missing column, 23505 for a duplicate key, 42601
+/// for a syntax error, 25P02 in a failed block. 0A000 is the engine's refusal
+/// of a clause it does not build (no Postgres value: Postgres accepts it).
+#[tokio::test]
+async fn sqlstate_by_error_kind() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(&mut stream, "CREATE TABLE k (id INT PRIMARY KEY, n INT)").await;
+    raw_query(&mut stream, "INSERT INTO k VALUES (1, 1)").await;
+    let cases = [
+        ("SELECT * FROM nosuch", "42P01"),
+        ("SELECT nosuch FROM k", "42703"),
+        ("INSERT INTO k VALUES (1, 2)", "23505"),
+        ("SELEC 1", "42601"),
+        ("EXPLAIN ANALYZE SELECT 1", "0A000"),
+        // A missing column named like the refusal word is still a missing column
+        // (Postgres 18: 42703 for a missing column of any name).
+        ("SELECT unsupported FROM k", "42703"),
+        ("SELECT nosuch_not_supported FROM k", "42703"),
+        // The client's string holds the words of the other mapping: the code
+        // follows the engine's message start or the error kind, not the text.
+        (
+            "CREATE VIEW v AS SELECT 'unknown column' AS status",
+            "0A000",
+        ),
+        (
+            "CREATE VIEW v AS SELECT 'column ''x'' not found' AS status",
+            "0A000",
+        ),
+        ("SELECT 'not supported' FROM nosuch", "42P01"),
+        (
+            "SELECT 'column ''x'' not found' FROM k WHERE nosuch = 1",
+            "42703",
+        ),
+        // DB-35 answered 0A000: the slice keeps its semicolon, which COPY needs.
+        ("COPY k FROM STDIN;", "0A000"),
+    ];
+    for (sql, code) in cases {
+        assert_eq!(
+            sqlstate_of(&mut stream, sql).await.as_deref(),
+            Some(code),
+            "{sql}"
+        );
+    }
+    raw_query(&mut stream, "BEGIN").await;
+    raw_query(&mut stream, "SELECT * FROM nosuch").await;
+    assert_eq!(
+        sqlstate_of(&mut stream, "SELECT 1").await.as_deref(),
+        Some("25P02")
+    );
+}
+
+/// Covers: 40001 for a write conflict. A takes its snapshot, B updates a row
+/// and commits, then A updates the same row. Postgres 18 gives 40001 at
+/// REPEATABLE READ for this; the engine's snapshot isolation raises it.
+#[tokio::test]
+async fn write_conflict_is_serialization_failure() {
+    let address = start(8).await;
+    let (mut first, _) = raw_connect(address).await;
+    let (mut second, _) = raw_connect(address).await;
+    raw_query(&mut first, "CREATE TABLE w (id INT PRIMARY KEY, n INT)").await;
+    raw_query(&mut first, "INSERT INTO w VALUES (1, 0)").await;
+    raw_query(&mut first, "BEGIN").await;
+    raw_query(&mut first, "SELECT n FROM w").await;
+    raw_query(&mut second, "UPDATE w SET n = 1 WHERE id = 1").await;
+    let conflict = raw_query(&mut first, "UPDATE w SET n = 2 WHERE id = 1").await;
+    assert_eq!(error_code(&conflict).as_deref(), Some("40001"));
+    assert_eq!(status(&conflict), b'E');
+}
+
+/// Covers: a parse failure is 42601 whatever its diagnostic says. sqlparser's
+/// own messages hold "Unsupported" for `FLUSH` ("Unsupported statement FLUSH")
+/// and `KILL foo` ("Unsupported type for KILL"); the old text mapping turned
+/// those into 0A000. Postgres 18 (psycopg): `flush` and `kill foo` are 42601.
+#[tokio::test]
+async fn syntax_error_with_word_unsupported_is_42601() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    for sql in ["FLUSH", "KILL foo"] {
+        assert_eq!(
+            sqlstate_of(&mut stream, sql).await.as_deref(),
+            Some("42601"),
+            "{sql}"
+        );
+    }
+}
+
+/// Covers: startup parameters the server does not honor are refused with FATAL
+/// 0A000; the ones psql and psycopg always send are accepted. Postgres 18
+/// honors `options` (`-c default_transaction_read_only=on` shows `on`) and
+/// `client_encoding=LATIN1`, which is why they must not be stored silently here.
+#[tokio::test]
+async fn unhonored_startup_parameters_are_refused() {
+    let address = start(8).await;
+    let refused = [
+        "options\0-c default_transaction_read_only=on\0",
+        "client_encoding\0LATIN1\0",
+        "DateStyle\0German\0",
+        "replication\0true\0",
+        "search_path\0x\0",
+        "TimeZone\0US/Eastern\0",
+        "timezone\0US/Eastern\0",
+    ];
+    for extra in refused {
+        let mut stream = TcpStream::connect(address).await.expect("tcp");
+        let parameters = format!("user\0postgres\0database\0postgres\0{extra}\0");
+        let reply = raw_startup_with(&mut stream, &parameters).await;
+        assert_eq!(error_code(&reply).as_deref(), Some("0A000"), "{extra:?}");
+        let (_, body) = reply.last().expect("error");
+        assert!(
+            String::from_utf8_lossy(body).contains("FATAL"),
+            "{extra:?} is FATAL"
+        );
+        // Postgres closes after the error: no ReadyForQuery follows.
+        let mut rest = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut rest),
+        )
+        .await
+        .expect("the server closes")
+        .expect("clean close");
+        assert!(rest.is_empty(), "{extra:?}: nothing after the error");
+    }
+    let mut stream = TcpStream::connect(address).await.expect("tcp");
+    let parameters = "user\0postgres\0database\0postgres\0application_name\0psql\0\
+        client_encoding\0UTF8\0DateStyle\0ISO\0timezone\0UTC\0TimeZone\0Etc/UTC\0extra_float_digits\x003\0\
+        replication\0false\0\0";
+    let reply = raw_startup_with(&mut stream, parameters).await;
+    assert_eq!(status(&reply), b'I', "the usual client parameters connect");
+}
+
+/// Covers: COMMIT AND CHAIN is not a plain COMMIT. Idle and in a transaction
+/// the engine refuses it (0A000) with no warning shortcut; in a failed block it
+/// is refused too and the block stays failed. (Postgres itself answers
+/// 25P01 idle and rolls back with a new block when failed; this server
+/// refuses chaining instead, per the DB-36 spec.)
+#[tokio::test]
+async fn commit_and_chain_is_refused_in_every_state() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    let idle = raw_query(&mut stream, "COMMIT AND CHAIN").await;
+    assert_eq!(error_code(&idle).as_deref(), Some("0A000"));
+    assert_eq!(notice_code(&idle), None);
+    assert_eq!(status(&idle), b'I');
+    raw_query(&mut stream, "BEGIN").await;
+    let open = raw_query(&mut stream, "COMMIT AND CHAIN").await;
+    assert_eq!(error_code(&open).as_deref(), Some("0A000"));
+    assert_eq!(status(&open), b'E', "the refusal fails the block");
+    let failed = raw_query(&mut stream, "COMMIT AND CHAIN").await;
+    assert_eq!(error_code(&failed).as_deref(), Some("0A000"));
+    assert_eq!(tags(&failed), Vec::<String>::new());
+    assert_eq!(status(&failed), b'E', "still failed, not rolled back");
+    let ended = raw_query(&mut stream, "ROLLBACK").await;
+    assert_eq!(status(&ended), b'I');
+}
+
+/// Covers: BEGIN with a mode inside a transaction is not the plain-BEGIN
+/// warning: it goes to the engine, which refuses the mode (0A000), and the
+/// block fails. (Postgres warns 25001 here; the spec sends modes to the engine.)
+#[tokio::test]
+async fn begin_read_only_in_transaction_is_refused() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(&mut stream, "BEGIN").await;
+    let reply = raw_query(&mut stream, "BEGIN READ ONLY").await;
+    assert_eq!(error_code(&reply).as_deref(), Some("0A000"));
+    assert_eq!(notice_code(&reply), None);
+    assert_eq!(status(&reply), b'E');
+    // In the failed state every statement but the ROLLBACK/COMMIT forms is
+    // 25P02, a mode included (Postgres 18 does the same).
+    let failed = raw_query(&mut stream, "BEGIN READ ONLY").await;
+    assert_eq!(error_code(&failed).as_deref(), Some("25P02"));
+    assert_eq!(status(&failed), b'E');
+}
+
+/// Pins behavior that existed before DB-36 (the tags came from the parsed kind);
+/// it passes without DB-36 code.
+/// Covers: the plain spellings that take the transaction shortcuts and their
+/// tags. Postgres 18 (psycopg): END is COMMIT, BEGIN WORK
+/// is BEGIN, COMMIT TRANSACTION is COMMIT, ROLLBACK WORK is ROLLBACK. (ABORT is Postgres's too, but sqlparser 0.50 does
+/// not parse it, so it is a 42601 here.)
+#[tokio::test]
+async fn plain_transaction_spellings() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    for (sql, tag) in [
+        ("BEGIN WORK", "BEGIN"),
+        ("END", "COMMIT"),
+        ("BEGIN", "BEGIN"),
+        ("ROLLBACK", "ROLLBACK"),
+        ("BEGIN", "BEGIN"),
+        ("COMMIT TRANSACTION", "COMMIT"),
+        ("BEGIN", "BEGIN"),
+        ("ROLLBACK WORK", "ROLLBACK"),
+    ] {
+        let reply = raw_query(&mut stream, sql).await;
+        assert_eq!(tags(&reply), vec![tag], "{sql}");
+        assert_eq!(error_code(&reply), None, "{sql}");
+    }
+}
+
+/// The text of the first column of the first DataRow in a reply.
+fn first_cell(messages: &[Message]) -> String {
+    let (_, body) = messages
+        .iter()
+        .find(|(kind, _)| *kind == b'D')
+        .expect("a DataRow");
+    let length = usize::try_from(i32::from_be_bytes(body[2..6].try_into().unwrap())).unwrap();
+    String::from_utf8(body[6..6 + length].to_vec()).expect("UTF-8 cell")
+}
+
+/// Covers: a statement that parses but the engine does not build (`DROP TABLE`)
+/// is answered with an ErrorResponse 0A000 and ReadyForQuery, and the
+/// connection keeps working. A PIN against DB-35, which only looked the tag up
+/// after the engine accepted a statement; it guards the first DB-36 commit
+/// (257897d), which looked the tag up before the engine and panicked here. No
+/// statement kind that the binder accepts lacks a `command_name` arm. (Postgres
+/// runs DROP TABLE; 0A000 is this server's refusal.)
+#[tokio::test]
+async fn unsupported_statement_kind_is_refused_not_fatal() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(&mut stream, "CREATE TABLE d (id INT PRIMARY KEY)").await;
+    let reply = raw_query(&mut stream, "DROP TABLE d").await;
+    assert_eq!(error_code(&reply).as_deref(), Some("0A000"));
+    assert_eq!(status(&reply), b'I');
+    let again = raw_query(&mut stream, "SELECT id FROM d").await;
+    assert_eq!(tags(&again), vec!["SELECT 0"]);
+}
+
+/// Covers: extended-protocol messages with no Parse before them. Each of
+/// Describe, Bind and Execute of a statement that does not exist is sent on its
+/// own, followed by Sync (pgwire discards everything after an error until
+/// Sync, so one packet would never reach Bind or Execute). Each gets an error
+/// and ReadyForQuery, never a panic; the connection keeps working. A PIN: it
+/// passes without any DB-36 change (pgwire answers these by itself).
+#[tokio::test]
+async fn extended_messages_without_parse_do_not_panic() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    let messages: [&[u8]; 3] = [
+        // Describe statement "".
+        &[b'D', 0, 0, 0, 6, b'S', 0],
+        // Bind portal "" to statement "", no formats, no parameters.
+        &[b'B', 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        // Execute portal "", no row limit.
+        &[b'E', 0, 0, 0, 9, 0, 0, 0, 0, 0],
+    ];
+    for message in messages {
+        let mut packet = message.to_vec();
+        packet.extend([b'S', 0, 0, 0, 4]);
+        stream.write_all(&packet).await.expect("extended message");
+        let reply = read_until_ready(&mut stream).await;
+        assert!(
+            error_code(&reply).is_some(),
+            "{message:?}: an error, not a hangup"
+        );
+    }
+    let after = raw_query(&mut stream, "SELECT 1").await;
+    assert_eq!(tags(&after), vec!["SELECT 1"]);
+}
+
+/// Covers: the engine gets the client's own text of every statement. String
+/// data, a semicolon in a string, in a `--` comment and in a `/* */` comment,
+/// a multi-byte literal before the next statement, a trailing semicolon and
+/// `;;` all keep their bytes and the statement count. (Postgres stores the
+/// literal bytes as written; checked by reading the SQL rules, not by a run.)
+#[tokio::test]
+async fn statement_text_reaches_the_engine_unchanged() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(
+        &mut stream,
+        "CREATE TABLE x (id INT PRIMARY KEY, name VARCHAR(40))",
+    )
+    .await;
+    let cases = [
+        // Four quotes inside the literal are two quote characters: O''Brien.
+        (
+            "INSERT INTO x VALUES (1, 'O''''Brien'); SELECT name FROM x WHERE id = 1",
+            "O''Brien",
+        ),
+        (
+            "INSERT INTO x VALUES (2, 'a;b'); SELECT name FROM x WHERE id = 2",
+            "a;b",
+        ),
+        (
+            "INSERT INTO x VALUES (3, 'c'); -- ; 'x\nSELECT name FROM x WHERE id = 3",
+            "c",
+        ),
+        (
+            "INSERT INTO x VALUES (4, 'd') /* ; */ ; SELECT name FROM x WHERE id = 4",
+            "d",
+        ),
+        (
+            "INSERT INTO x VALUES (5, 'h\u{e9}llo \u{65e5}\u{672c}'); SELECT name FROM x WHERE id = 5",
+            "h\u{e9}llo \u{65e5}\u{672c}",
+        ),
+        (
+            "INSERT INTO x VALUES (6, 'f');; SELECT name FROM x WHERE id = 6;",
+            "f",
+        ),
+    ];
+    for (sql, expected) in cases {
+        let reply = raw_query(&mut stream, sql).await;
+        assert_eq!(error_code(&reply), None, "{sql}");
+        assert_eq!(tags(&reply).len(), 2, "{sql}");
+        assert_eq!(first_cell(&reply), expected, "{sql}");
+    }
+}
+
+/// Covers: COMMIT or ROLLBACK inside the implicit transaction of a message
+/// ends it. Postgres 18 (psycopg, temp table): `insert 1; rollback` gives
+/// INSERT 0 1, ROLLBACK (WARNING 25P01) and no row; `insert 2; commit; insert 3;
+/// <dup of 2>` leaves row 2 only; `insert 4; rollback; insert 5` leaves rows
+/// 2 and 5; every status IDLE.
+#[tokio::test]
+async fn commit_and_rollback_inside_implicit_transaction() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(&mut stream, "CREATE TABLE i (id INT PRIMARY KEY)").await;
+    let reply = raw_query(&mut stream, "INSERT INTO i VALUES (1); ROLLBACK").await;
+    assert_eq!(tags(&reply), vec!["INSERT 0 1", "ROLLBACK"]);
+    assert_eq!(notice_code(&reply).as_deref(), Some("25P01"));
+    assert_eq!(status(&reply), b'I');
+    let rows = raw_query(&mut stream, "SELECT id FROM i").await;
+    assert_eq!(tags(&rows), vec!["SELECT 0"]);
+    let reply = raw_query(
+        &mut stream,
+        "INSERT INTO i VALUES (2); COMMIT; INSERT INTO i VALUES (3); INSERT INTO i VALUES (2)",
+    )
+    .await;
+    assert_eq!(tags(&reply), vec!["INSERT 0 1", "COMMIT", "INSERT 0 1"]);
+    assert_eq!(error_code(&reply).as_deref(), Some("23505"));
+    assert_eq!(status(&reply), b'I');
+    let rows = raw_query(&mut stream, "SELECT id FROM i").await;
+    assert_eq!(tags(&rows), vec!["SELECT 1"], "row 2 only");
+    let reply = raw_query(
+        &mut stream,
+        "INSERT INTO i VALUES (4); ROLLBACK; INSERT INTO i VALUES (5)",
+    )
+    .await;
+    assert_eq!(tags(&reply), vec!["INSERT 0 1", "ROLLBACK", "INSERT 0 1"]);
+    assert_eq!(status(&reply), b'I');
+    let rows = raw_query(&mut stream, "SELECT id FROM i ORDER BY id").await;
+    assert_eq!(tags(&rows), vec!["SELECT 2"], "rows 2 and 5");
+}
+
+/// Covers: after a block ends inside a message, the rest is a new implicit
+/// transaction. Postgres 18 (psycopg, temp table with row 1): after BEGIN, the
+/// message `commit; insert 2; insert 1(dup)` answers COMMIT, INSERT 0 1, 23505,
+/// status IDLE, and row 2 is gone; the same with `rollback`, and from a failed
+/// block.
+#[tokio::test]
+async fn rest_of_message_after_block_end_is_implicit() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(&mut stream, "CREATE TABLE r (id INT PRIMARY KEY)").await;
+    raw_query(&mut stream, "INSERT INTO r VALUES (1)").await;
+    for (n, end) in [(2, "COMMIT"), (3, "ROLLBACK")] {
+        raw_query(&mut stream, "BEGIN").await;
+        let sql = format!("{end}; INSERT INTO r VALUES ({n}); INSERT INTO r VALUES (1)");
+        let reply = raw_query(&mut stream, &sql).await;
+        assert_eq!(tags(&reply), vec![end, "INSERT 0 1"], "{end}");
+        assert_eq!(error_code(&reply).as_deref(), Some("23505"), "{end}");
+        assert_eq!(status(&reply), b'I', "{end}");
+    }
+    raw_query(&mut stream, "BEGIN").await;
+    raw_query(&mut stream, "SELECT * FROM missing_table").await;
+    let reply = raw_query(
+        &mut stream,
+        "ROLLBACK; INSERT INTO r VALUES (5); INSERT INTO r VALUES (1)",
+    )
+    .await;
+    assert_eq!(error_code(&reply).as_deref(), Some("23505"));
+    assert_eq!(status(&reply), b'I');
+    let rows = raw_query(&mut stream, "SELECT id FROM r").await;
+    assert_eq!(tags(&rows), vec!["SELECT 1"], "only row 1 remains");
+}
+
+/// Covers: a startup `application_name` comes back as a ParameterStatus with
+/// the client's value. Postgres 18 (psycopg `conn.info.parameter_status`) sends
+/// `myapp` for `application_name=myapp`.
+#[tokio::test]
+async fn application_name_is_reported() {
+    let mut stream = TcpStream::connect(start(8).await).await.expect("tcp");
+    let messages = raw_startup_with(
+        &mut stream,
+        "user\0postgres\0database\0postgres\0application_name\0myapp\0\0",
+    )
+    .await;
+    let seen = messages.iter().find_map(|(kind, body)| {
+        let (name, next) = cstring_at(body, 0);
+        (*kind == b'S' && name == "application_name").then(|| cstring_at(body, next).0)
+    });
+    assert_eq!(seen.as_deref(), Some("myapp"));
+}
+
+/// Covers: a message that the parser only partly reads runs nothing. sqlparser
+/// stops its statement loop at an `END` keyword that follows a statement and
+/// drops the rest (`COMMIT END` parses as COMMIT). Postgres 18 (psycopg) gives
+/// 42601 for `commit end` and `select 1 garbage garbage`, and runs nothing of
+/// a message that fails to parse. The status stays as it was.
+#[tokio::test]
+async fn partly_parsed_message_runs_nothing() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(&mut stream, "CREATE TABLE pp (id INT PRIMARY KEY)").await;
+    for sql in [
+        "BEGIN; INSERT INTO pp VALUES (1); COMMIT END;",
+        "INSERT INTO pp VALUES (2) END",
+        "COMMIT END",
+        "SELECT 1 garbage garbage",
+        "COMMIT END; SELECT 1",
+        "SELECT 1; COMMIT END",
+        "INSERT INTO pp VALUES (3) END; SELECT 1",
+    ] {
+        let reply = raw_query(&mut stream, sql).await;
+        assert_eq!(error_code(&reply).as_deref(), Some("42601"), "{sql}");
+        assert_eq!(tags(&reply), Vec::<String>::new(), "{sql}");
+        assert_eq!(status(&reply), b'I', "{sql}");
+    }
+    let rows = raw_query(&mut stream, "SELECT id FROM pp").await;
+    assert_eq!(tags(&rows), vec!["SELECT 0"], "nothing ran");
 }

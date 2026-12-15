@@ -1,0 +1,197 @@
+{
+  "task": 234,
+  "message": "DB-36: several statements per message, type modifiers, error codes by kind",
+  "parent": "09e3976dd155ec5448f027d53696ca911cfaa72f",
+  "tier": "code",
+  "changed_paths": [
+    "pgserver/src/convert.rs",
+    "pgserver/src/handlers.rs",
+    "pgserver/tests/server.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 499.9,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.0,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 15.5,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1867.1,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 248.6,
+      "command": "cargo test -p idb-pgserver --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-sql, idb-storage, idb-txn, idb-wal, interchangedb, testkit",
+      "packages": {
+        "ran": [
+          "idb-pgserver"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-sql",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal",
+          "interchangedb",
+          "testkit"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 2633.3,
+  "started_at": "2026-12-15T20:42:35Z",
+  "finished_at": "2026-12-15T21:26:28Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 1179,
+    "deletions": 211
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T20:35:17+00:00",
+      "to": "2026-12-15T21:26:28+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 66,
+          "output": 27058,
+          "cache_write_5m": 0,
+          "cache_write_1h": 42924,
+          "cache_read": 4211024,
+          "responses": 26,
+          "usd": 2.6118368
+        },
+        "claude-opus-5-5": {
+          "input": 174,
+          "output": 82066,
+          "cache_write_5m": 320848,
+          "cache_write_1h": 0,
+          "cache_read": 21453218,
+          "responses": 85,
+          "usd": 7.536899600000001
+        },
+        "claude-sonnet-5-5": {
+          "input": 102,
+          "output": 32083,
+          "cache_write_5m": 394934,
+          "cache_write_1h": 0,
+          "cache_read": 5608877,
+          "responses": 49,
+          "usd": 1.8692567000000002
+        }
+      },
+      "usd": 12.017993100000002
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 90122,
+          "output": 37609,
+          "cache_write_5m": 0,
+          "cache_write_1h": 0,
+          "cache_read": 1550848,
+          "runs": 1,
+          "factory_credits": 519914,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 519914
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 12.017993100000002,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "pgserver/src/handlers.rs",
+        "line": 363,
+        "summary": "If the engine's COMMIT of the message's implicit transaction fails, the handler clears implicit_open before calling fail(), so fail() skips the rollback and the engine session is left inside the open transaction while the wire reports idle; the same ordering exists in the misplaced-End path (line 481) for a failed implicit COMMIT/ROLLBACK.",
+        "failure_scenario": "session.execute(\"COMMIT\") in run_message returns Err (engine commit_txn fails for an active txn). block.implicit_open was set to false one line earlier, so fail() only sends the error and changes nothing; ReadyForQuery reports 'I'. The session still holds current_txn (handle_commit's `?` skips clearing it), so every later autocommit statement on this connection silently runs inside the leftover transaction, gets a success tag, and is rolled back when the connection drops: acknowledged writes are lost. Not reachable from client input today (commit_txn fails only on TxnNotActive/TxnNotSupported; WAL I/O failure aborts the process by design), so it is beyond the normal-use bar."
+      },
+      {
+        "severity": "note",
+        "file": "pgserver/src/handlers.rs",
+        "line": 548,
+        "summary": "fail() only logs (eprintln) a failed ROLLBACK of the message's implicit transaction, leaving the engine transaction open while the handler reports idle.",
+        "failure_scenario": "A statement in a multi-statement message fails and the handler's session.execute(\"ROLLBACK\") of the implicit transaction also fails (txn_abort error). The client sees the statement error and ReadyForQuery 'I', but the engine session stays in the transaction; subsequent single-statement messages run inside it without an implicit wrap, and their results are silently undone on disconnect. Requires an engine-internal abort failure, so beyond the normal-use bar; worth its own task so the session is marked broken or the connection closed instead of continuing."
+      }
+    ],
+    "droid_file": "results/droid/20261215T204235Z-task234-review.json",
+    "factory_credits": 519914
+  },
+  "perf": null,
+  "batch": {
+    "tasks": [
+      234
+    ],
+    "tested_tree": "c24167425e8bd8e963733f7a24c5d6dd422bc54e",
+    "position": 1
+  }
+}

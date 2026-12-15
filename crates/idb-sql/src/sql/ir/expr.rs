@@ -147,6 +147,13 @@ pub enum Expression {
         id: FunctionId,
         args: Vec<Expression>,
     },
+    /// A boolean-valued expression used as a VALUE (`SELECT a > 1`,
+    /// `bool_and(k > 1)`, `CAST(a > 1 AS INT)`): the wrapped predicate is
+    /// evaluated by the one predicate evaluator (`compile_3vl`), TRUE and
+    /// FALSE become `Value::Boolean`, UNKNOWN becomes `Value::Null`. Holds no
+    /// subquery form (the binder refuses one). Appended LAST for bincode
+    /// discriminant stability.
+    Predicate(Box<Predicate>),
 }
 
 /// Arithmetic operator for `Expression::BinaryOp`.
@@ -489,6 +496,14 @@ impl Expression {
                     }
                 })
             }
+            Expression::Predicate(pred) => {
+                // The same subquery-free compile as a CASE condition.
+                let compiled = pred.compile_3vl(&[], &[], &new_correlated_fault());
+                Box::new(move |t| match compiled(t) {
+                    Some(b) => Value::Boolean(b),
+                    None => Value::Null,
+                })
+            }
             Expression::Case {
                 branches,
                 else_expr,
@@ -585,6 +600,9 @@ impl Expression {
                     .map(|a| a.substitute_params(params))
                     .collect::<crate::common::Result<Vec<_>>>()?,
             }),
+            Expression::Predicate(pred) => Ok(Expression::Predicate(Box::new(
+                pred.substitute_params(params)?,
+            ))),
             Expression::Case {
                 branches,
                 else_expr,
@@ -670,6 +688,9 @@ impl Expression {
                     .map(|a| a.substitute_subquery_results(values))
                     .collect::<crate::common::Result<Vec<_>>>()?,
             }),
+            Expression::Predicate(pred) => Ok(Expression::Predicate(Box::new(
+                pred.substitute_subquery_results(values)?,
+            ))),
             Expression::Case {
                 branches,
                 else_expr,
@@ -753,6 +774,9 @@ impl Expression {
                     .map(|a| a.substitute_outer_refs(values))
                     .collect::<crate::common::Result<Vec<_>>>()?,
             }),
+            Expression::Predicate(pred) => Ok(Expression::Predicate(Box::new(
+                pred.substitute_outer_refs(values)?,
+            ))),
             Expression::Case {
                 branches,
                 else_expr,
@@ -850,6 +874,7 @@ impl Expression {
             // `coerce_case_literal_branches`), so TPC-H's
             // `THEN price ELSE 0` unifies here rather than erroring. Predicate
             // conditions do not contribute to the result type.
+            Expression::Predicate(_) => Some(ColumnType::Boolean),
             Expression::Case {
                 branches,
                 else_expr,
@@ -1031,6 +1056,7 @@ impl std::fmt::Display for Expression {
                 }
                 write!(f, ")")
             }
+            Expression::Predicate(_) => write!(f, "BOOLEAN(predicate)"),
             // `Predicate` has no `Display`, so we render a compact,
             // deterministic summary rather than the full WHEN/THEN tree:
             // the branch count plus an `, else` marker when an ELSE is
@@ -1247,6 +1273,7 @@ pub(crate) fn expr_contains_correlated(expr: &Expression) -> bool {
         Expression::ExtractYear(arg) => expr_contains_correlated(arg),
         Expression::Cast { input, .. } => expr_contains_correlated(input),
         Expression::Function { args, .. } => args.iter().any(expr_contains_correlated),
+        Expression::Predicate(pred) => contains_correlated(pred),
         Expression::Substring { input, .. } => expr_contains_correlated(input),
         Expression::Case {
             branches,

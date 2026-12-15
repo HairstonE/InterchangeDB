@@ -110,13 +110,9 @@ fn doombench_frame_lines_come_from_string_agg() {
     assert_lines(&mut session, &lines_sql(FRAME_A_BODY), &want);
 }
 
-/// The same wrap around the REAL `FRAME_SQL`. Blocked by the binder's limit
-/// of 4 nested subquery levels (the frame uses 5 with the wrap), which has
-/// nothing to do with aggregates: the error is "binder: subqueries nested
-/// deeper than 4 levels not supported". Runnable with `--ignored` once the
-/// limit moves.
+/// The same wrap around the REAL `FRAME_SQL` (5 nested levels with the wrap,
+/// which the old bound of 4 rejected; SQL-10 raised it to 16).
 #[test]
-#[ignore = "blocked by the nested subquery limit, not by aggregates"]
 fn doombench_real_frame_lines_come_from_string_agg() {
     let (_db, mut session) = loaded();
     let want = doombench::frame(&mut session).unwrap();

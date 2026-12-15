@@ -21,9 +21,8 @@
 #     ORDER BY ... NULLS FIRST.
 #   - string_agg(DISTINCT ...), FILTER, WITHIN GROUP, NULLS FIRST/LAST inside
 #     string_agg, array_agg and a text-only delimiter/argument are refused.
-#   - bool_and / bool_or take a boolean expression: a BOOLEAN column or a CASE
-#     producing TRUE/FALSE. A bare comparison such as `k > 1` is not an
-#     expression in this engine (see the last error case).
+#   - bool_and / bool_or take a boolean expression: a BOOLEAN column, a CASE
+#     producing TRUE/FALSE, or a comparison (boolean_expressions.slt).
 
 statement ok
 CREATE TABLE sa (id INT PRIMARY KEY, g INT, s VARCHAR(8), k INT, f BOOLEAN, d VARCHAR(4))
@@ -301,11 +300,6 @@ SELECT string_agg(repeat('x', 32768), ',') FROM sa WHERE id <= 2
 # stops while accumulating; Postgres has no such limit
 statement error longer than 65535 characters
 SELECT string_agg(repeat('x', 30000), ',' ORDER BY id) FROM sa WHERE id <= 3
-
-
-# A bare comparison is not an expression in this engine; Postgres accepts it.
-statement error arithmetic op Gt unsupported
-SELECT bool_and(k > 1) FROM sa
 
 # Gate review round 2: an ORDER BY inside bool_and / bool_or is refused, not
 # silently dropped; and rows that tie on every sort key and on the text are

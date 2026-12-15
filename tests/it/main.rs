@@ -23,6 +23,7 @@ mod aggregates_more_equivalence_test;
 mod analyze_table_test;
 mod binder_predicate_coercion_test;
 mod binder_proptest;
+mod boolean_expressions_equivalence_test;
 mod btree_byte_overflow_test;
 mod btree_concurrent_test;
 mod btree_delete_test;

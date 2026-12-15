@@ -322,3 +322,8 @@ fn slt_select_shapes() {
 fn slt_aggregates_more() {
     run_slt("aggregates_more.slt");
 }
+
+#[test]
+fn slt_boolean_expressions() {
+    run_slt("boolean_expressions.slt");
+}

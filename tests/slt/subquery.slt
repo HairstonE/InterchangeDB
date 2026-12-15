@@ -181,9 +181,9 @@ statement error not in FROM scope
 SELECT a FROM t WHERE a IN (SELECT x FROM s WHERE zzz.b = 2)
 
 # ---- depth bound (MAX_DERIVED_DEPTH shared) ------------------------------
-# Five nested scalar subqueries exceed the bound; the fifth is rejected.
-statement error nested deeper
-SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT MIN(a) FROM t)))))
+# Seventeen nested scalar subqueries exceed the bound of 16; the 17th is rejected.
+statement error nested deeper than 16
+SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT a FROM t WHERE a = (SELECT MIN(a) FROM t)))))))))))))))))
 
 # ---- EXPLAIN renders each subquery under a Subquery[i]: header ------------
 # The outer plan keeps the Filter (the InSubquery predicate is not printed);

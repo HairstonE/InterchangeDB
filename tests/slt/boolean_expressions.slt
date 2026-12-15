@@ -1,0 +1,478 @@
+# SQL-10: boolean-valued expressions. Golden path 3.
+#
+# A comparison, AND, OR, NOT, IS [NOT] NULL, BETWEEN, IN-list and LIKE are
+# values: usable in the select list, as a function or aggregate argument, in
+# CASE results and in CAST. The type is BOOLEAN. They run through the one
+# predicate evaluator, so three-valued logic is the predicate's: UNKNOWN
+# becomes NULL in the value. Four contexts are covered: plain select list and
+# WHERE; grouped queries (beside aggregates, HAVING, as an aggregate argument);
+# UPDATE SET; and a `$1` parameter (that one is in
+# boolean_expressions_equivalence_test.rs, the slt format has no parameters).
+#
+# Expected rows were checked against PostgreSQL 18 (psql, TEMP tables only):
+# every `query` below was run there on the same data (39 queries, no
+# differences in the rows). The statements that change data were run there
+# too. The whole file also runs under every planner and both execution models
+# (boolean_expressions_equivalence_test.rs).
+#
+# Notation: the slt runner prints a boolean as `true` / `false` and NULL as
+# `NULL` (psql prints t / f); the expected rows below use the runner's form.
+#
+# Deliberate differences from Postgres:
+#   - A BOOLEAN column or boolean literal as an operand of AND, OR or NOT
+#     (`f AND i > 1`, `i > 1 = TRUE`) is refused; write a comparison.
+#   - Subqueries inside a boolean expression value (`i IN (SELECT ...)`,
+#     EXISTS) are refused. ILIKE is refused as in WHERE.
+#   - In a grouped select list only comparison, AND, OR, NOT and IS [NOT] NULL
+#     over group keys and aggregates are values; BETWEEN, IN-list and LIKE
+#     over them are refused.
+#   - INSERT ... SELECT does not exist in this engine, so that context is not
+#     covered.
+
+statement ok
+CREATE TABLE b (id INT PRIMARY KEY, i INT, j BIGINT, d DECIMAL(10,2), s VARCHAR(8), f BOOLEAN, g INT)
+
+statement ok
+INSERT INTO b VALUES (1, 1, 10, 1.00, 'a', TRUE, 1), (2, 2, 20, 2.50, 'b', FALSE, 1), (3, 3, 30, 3.00, 'abc', TRUE, 2), (4, NULL, 40, 0.50, NULL, NULL, 2), (5, 5, NULL, NULL, 'x', FALSE, NULL), (6, 2, 15, 1.50, 'b', TRUE, 3)
+
+statement ok
+CREATE TABLE u (id INT PRIMARY KEY, f BOOLEAN, k INT)
+
+statement ok
+INSERT INTO u VALUES (1, NULL, 0), (2, NULL, 0), (3, NULL, 0)
+
+# ---- (a) plain select list and WHERE: comparisons, NULL operands, widths ---
+
+query I????
+SELECT id, i > 1, i <= 2, i = 2, i <> 2 FROM b ORDER BY id
+----
+1 false true false true
+2 true true true false
+3 true false false true
+4 NULL NULL NULL NULL
+5 true false false true
+6 true true true false
+
+query I???
+SELECT id, i >= 2, i < 2, i = NULL FROM b ORDER BY id
+----
+1 false true NULL
+2 true false NULL
+3 true false NULL
+4 NULL NULL NULL
+5 true false NULL
+6 true false NULL
+
+
+# int against bigint, int against decimal, bigint against decimal
+
+query I????
+SELECT id, j > i, j = 20, d > 1, d >= i FROM b ORDER BY id
+----
+1 true false false true
+2 true true true true
+3 true false true true
+4 NULL false false NULL
+5 NULL NULL NULL NULL
+6 true false true false
+
+query I??
+SELECT id, j > d, 20 = j FROM b ORDER BY id
+----
+1 true false
+2 true true
+3 true false
+4 true false
+5 NULL NULL
+6 true false
+
+
+# text
+
+query I????
+SELECT id, s = 'b', s <> 'b', s > 'abc', s LIKE 'a%' FROM b ORDER BY id
+----
+1 false true false true
+2 true false true false
+3 false true false true
+4 NULL NULL NULL NULL
+5 false true true false
+6 true false true false
+
+
+# three-valued AND, OR, NOT: UNKNOWN is NULL
+
+query I????
+SELECT id, i > 1 AND j > 15, i > 1 OR j > 15, NOT (i > 1), NOT (i > 1 AND j > 15) FROM b ORDER BY id
+----
+1 false false true true
+2 true true false false
+3 true true false false
+4 NULL true NULL NULL
+5 NULL true false NULL
+6 false true false true
+
+query I???
+SELECT id, i IS NULL, i IS NOT NULL, (i > 1) IS NULL FROM b ORDER BY id
+----
+1 false true false
+2 false true false
+3 false true false
+4 true false true
+5 false true false
+6 false true false
+
+query I???
+SELECT id, (i > 1) IS NOT NULL, i > 1 AND i IS NOT NULL, NOT (i IS NULL) FROM b ORDER BY id
+----
+1 true false true
+2 true true true
+3 true true true
+4 false false false
+5 true true true
+6 true true true
+
+
+# BETWEEN, IN and LIKE come through the same wrapper
+
+query I????
+SELECT id, i BETWEEN 2 AND 3, i NOT BETWEEN 2 AND 3, i IN (1, 5), i NOT IN (1, 5) FROM b ORDER BY id
+----
+1 false true true false
+2 true false false true
+3 true false false true
+4 NULL NULL NULL NULL
+5 false true true false
+6 true false false true
+
+query I??
+SELECT id, i IN (1, NULL), i NOT IN (1, NULL) FROM b ORDER BY id
+----
+1 true false
+2 NULL NULL
+3 NULL NULL
+4 NULL NULL
+5 NULL NULL
+6 NULL NULL
+
+query I?
+SELECT id, s NOT LIKE '%b%' FROM b ORDER BY id
+----
+1 true
+2 false
+3 false
+4 NULL
+5 true
+6 false
+
+
+# WHERE keeps working, and a boolean value can be compared again
+
+query I
+SELECT id FROM b WHERE i > 1 AND NOT (j > 30) ORDER BY id
+----
+2
+3
+6
+
+query I?
+SELECT id, (i > 1) = (j > 15) FROM b ORDER BY id
+----
+1 true
+2 true
+3 true
+4 NULL
+5 NULL
+6 false
+
+
+# no FROM; a NULL literal operand
+
+query ????
+SELECT 1 > 0, 1 > 2, 1 > NULL, NULL = NULL
+----
+true false NULL NULL
+
+query ???
+SELECT 1 = 1 AND 2 > 1, 1 = 2 OR NULL = 1, NOT (1 = 2)
+----
+true NULL true
+
+
+# the output name is a column, an alias works
+
+query I?
+SELECT id, i > 1 AS big FROM b ORDER BY id
+----
+1 false
+2 true
+3 true
+4 NULL
+5 true
+6 true
+
+
+# ---- (b) grouped queries: beside aggregates, in HAVING, as aggregate argument
+
+query I??
+SELECT g, SUM(i) > 3, COUNT(*) = 2 FROM b GROUP BY g ORDER BY g
+----
+1 false true
+2 false true
+3 false false
+NULL true false
+
+query I??
+SELECT g, g > 1, g IS NULL FROM b GROUP BY g ORDER BY g
+----
+1 false false
+2 true false
+3 true false
+NULL NULL true
+
+query I?????
+SELECT g, bool_and(i > 1), bool_or(i > 2), bool_and(i > 1 AND j > 15), bool_or(i IS NULL), bool_and(j > 15) FROM b GROUP BY g ORDER BY g
+----
+1 false false false false false
+2 true true true true true
+3 true false false false false
+NULL true true NULL false NULL
+
+query ???
+SELECT bool_and(i > 0), bool_or(i > 4), bool_and(i > 1) FROM b
+----
+true true false
+
+query ??
+SELECT bool_and(i > 0), bool_or(i > 0) FROM b WHERE id > 100
+----
+NULL NULL
+
+query II
+SELECT g, COUNT(i > 1) FROM b GROUP BY g ORDER BY g
+----
+1 2
+2 1
+3 1
+NULL 1
+
+query II
+SELECT g, COUNT(CASE WHEN i > 1 THEN 1 END) FROM b GROUP BY g ORDER BY g
+----
+1 1
+2 1
+3 1
+NULL 1
+
+query II
+SELECT g, SUM(CAST(i > 1 AS INT)) FROM b GROUP BY g ORDER BY g
+----
+1 1
+2 1
+3 1
+NULL 1
+
+query II
+SELECT g, COUNT(*) FROM b GROUP BY g HAVING MAX(i) IS NOT NULL AND SUM(i) > 3 ORDER BY g
+----
+NULL 1
+
+query II
+SELECT g, COUNT(*) FROM b GROUP BY g HAVING NOT (SUM(i) > 3) ORDER BY g
+----
+1 2
+2 2
+3 1
+
+query I?
+SELECT g, MAX(i) > 2 AND MIN(i) < 3 FROM b GROUP BY g ORDER BY g
+----
+1 false
+2 false
+3 false
+NULL false
+
+query I?
+SELECT g, (g > 1) IS NULL FROM b GROUP BY g ORDER BY g
+----
+1 false
+2 false
+3 false
+NULL true
+
+
+# ---- CASE results, CAST, function arguments --------------------------------
+
+query I?
+SELECT id, CASE WHEN i > 1 THEN j > 20 ELSE i IS NULL END FROM b ORDER BY id
+----
+1 false
+2 false
+3 true
+4 true
+5 NULL
+6 false
+
+query I?
+SELECT id, CASE WHEN i > 2 THEN i > 4 END FROM b ORDER BY id
+----
+1 NULL
+2 NULL
+3 false
+4 NULL
+5 true
+6 NULL
+
+query III
+SELECT id, CAST(i > 1 AS INT), CAST(i IS NULL AS INT) FROM b ORDER BY id
+----
+1 0 0
+2 1 0
+3 1 0
+4 NULL 1
+5 1 0
+6 1 0
+
+query IT
+SELECT id, CAST(i > 1 AS VARCHAR(8)) FROM b ORDER BY id
+----
+1 false
+2 true
+3 true
+4 NULL
+5 true
+6 true
+
+query II
+SELECT id, (i > 1)::INT FROM b ORDER BY id
+----
+1 0
+2 1
+3 1
+4 NULL
+5 1
+6 1
+
+query I?
+SELECT id, coalesce(i > 1, FALSE) FROM b ORDER BY id
+----
+1 false
+2 true
+3 true
+4 false
+5 true
+6 true
+
+query I?
+SELECT id, coalesce(i > 1, j > 25) FROM b ORDER BY id
+----
+1 false
+2 true
+3 true
+4 true
+5 true
+6 true
+
+
+# ---- (d) UPDATE SET -------------------------------------------------------
+
+statement ok
+UPDATE u SET f = id > 1
+
+query I?I
+SELECT id, f, k FROM u ORDER BY id
+----
+1 false 0
+2 true 0
+3 true 0
+
+statement ok
+UPDATE u SET f = NOT (id > 1) OR k IS NULL, k = 7 WHERE id <> 2
+
+query I?I
+SELECT id, f, k FROM u ORDER BY id
+----
+1 true 7
+2 true 0
+3 false 7
+
+statement ok
+UPDATE b SET f = i > 1
+
+query I?
+SELECT id, f FROM b ORDER BY id
+----
+1 false
+2 true
+3 true
+4 NULL
+5 true
+6 true
+
+statement ok
+UPDATE b SET f = j > 15 AND i IS NOT NULL WHERE g = 2
+
+query I?
+SELECT id, f FROM b ORDER BY id
+----
+1 false
+2 true
+3 true
+4 false
+5 true
+6 true
+
+# ---- refusals: a bind error, never a silent NULL ---------------------------
+
+statement error predicate shape unsupported
+SELECT f AND i > 1 FROM b
+
+statement error predicate shape unsupported
+SELECT NOT f FROM b
+
+statement error subqueries in a boolean-valued expression
+SELECT id, i IN (SELECT id FROM b) FROM b
+
+statement error subqueries in a boolean-valued expression
+SELECT id, EXISTS (SELECT 1) FROM b
+
+statement error ILIKE
+SELECT s ILIKE 'a%' FROM b
+
+# arithmetic over a boolean has no type
+statement error
+SELECT (i > 1) + 1 FROM b
+
+statement error cannot cast
+SELECT CAST(i > 1 AS BIGINT) FROM b
+
+# grouped: a non-key column is refused as it is for any select item
+statement error must be a group key
+SELECT g, i > 1 FROM b GROUP BY g
+
+statement error shape unsupported
+SELECT g, MAX(i) BETWEEN 1 AND 3 FROM b GROUP BY g
+
+# INSERT VALUES takes literals only (an expression of any kind is refused)
+statement error
+INSERT INTO u VALUES (9, 1 > 0, 1)
+
+# Gate review round 1: a predicate over an aggregate, grouped by an
+# expression (the grouping rewrite must look inside the predicate).
+statement ok
+CREATE TABLE gp (id INT PRIMARY KEY, g INT, i INT)
+
+statement ok
+INSERT INTO gp VALUES (1, 1, 5), (2, 1, 7), (3, 2, NULL)
+
+query IB rowsort
+SELECT g + 1, SUM(i) IS NULL FROM gp GROUP BY g + 1
+----
+2 false
+3 true
+
+query IB rowsort
+SELECT g + 1, SUM(i) IS NOT NULL FROM gp GROUP BY g + 1
+----
+2 true
+3 false

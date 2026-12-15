@@ -35,9 +35,13 @@ use crate::types::{ColumnType, Decimal, Value};
 /// Maximum nesting depth for derived tables / FROM-subqueries (H4a),
 /// enforced at bind time. A bounded limit on bind recursion — a query
 /// nesting derived tables deeper than this is rejected loudly rather than
-/// risking a stack-deep bind. Four levels covers the TPC-H shapes we target
-/// (Q13/Q7/Q8/Q9 nest one level; Q22's inner shells two).
-const MAX_DERIVED_DEPTH: usize = 4;
+/// risking a stack-deep bind. WHY a bound at all: bind recursion is the only
+/// thing that depends on it (no fixed array or slot space is sized by it; the
+/// plan and executor trees recurse once per level too). NOTE: it was 4, which
+/// the DoomBench frame query wrapped in a string_agg exceeds (five levels);
+/// 16 leaves a wide margin for generated queries and stays far below any
+/// stack limit.
+const MAX_DERIVED_DEPTH: usize = 16;
 
 /// Bound SELECT items: `(projection, aggregates, select_list, output_aliases)`.
 /// The per-item output `AS` aliases (H4a step 1) ride alongside the three
@@ -1864,6 +1868,15 @@ fn bind_output_expr<E: StorageEngine>(
                 ))),
             }
         }
+        // A boolean form over keys and aggregates: the HAVING binder resolves
+        // operands into the aggregate output row.
+        form if is_boolean_form(form) => {
+            let mut ctx = SubqueryCtx::new(binder, 0);
+            let pred =
+                bind_having_predicate(scope, form.clone(), projection, aggregates, &mut ctx)?;
+            reject_unsupported_subqueries(&ctx, "a boolean-valued expression")?;
+            Ok(Expression::Predicate(Box::new(pred)))
+        }
         AstExpr::BinaryOp { left, op, right } => {
             let arith_op = map_arith_op(op)?;
             let l = bind_output_expr(scope, left, projection, aggregates, binder)?;
@@ -1895,6 +1908,8 @@ fn bind_output_expr<E: StorageEngine>(
                 })
             }
         },
+        // A parameter is not a literal: bind it as `bind_expression` does.
+        AstExpr::Value(AstValue::Placeholder(_)) => bind_expression(scope, e.clone(), binder),
         AstExpr::Value(v) => Ok(Expression::Literal(ast_value_to_value_unconstrained(
             v.clone(),
         )?)),
@@ -1951,6 +1966,7 @@ fn expr_contains_aggregate(e: &AstExpr) -> bool {
             expr_contains_aggregate(left) || expr_contains_aggregate(right)
         }
         AstExpr::UnaryOp { expr, .. } | AstExpr::Cast { expr, .. } => expr_contains_aggregate(expr),
+        AstExpr::IsNull(inner) | AstExpr::IsNotNull(inner) => expr_contains_aggregate(inner),
         AstExpr::Nested(inner) => expr_contains_aggregate(inner),
         other => match scalar_call_parts(other) {
             Ok(Some((_, args))) => args.iter().any(expr_contains_aggregate),
@@ -2071,6 +2087,13 @@ fn bind_having_predicate<E: StorageEngine>(
             Ok(Predicate::Not(Box::new(inner)))
         }
         AstExpr::Nested(inner) => bind_having_predicate(scope, *inner, projection, aggregates, ctx),
+        // IS [NOT] NULL over a key or aggregate; total, never UNKNOWN.
+        AstExpr::IsNull(inner) => Ok(Predicate::IsNull(bind_having_operand(
+            scope, *inner, projection, aggregates, ctx,
+        )?)),
+        AstExpr::IsNotNull(inner) => Ok(Predicate::Not(Box::new(Predicate::IsNull(
+            bind_having_operand(scope, *inner, projection, aggregates, ctx)?,
+        )))),
         other => Err(Error::SqlParse(format!(
             "binder: HAVING shape unsupported: {:?}",
             other
@@ -2091,6 +2114,7 @@ fn bind_having_operand<E: StorageEngine>(
     ctx: &mut SubqueryCtx<E>,
 ) -> Result<Expression> {
     match e {
+        AstExpr::Value(AstValue::Placeholder(_)) => bind_expression(scope, e, ctx.binder),
         AstExpr::Value(v) => Ok(Expression::Literal(ast_value_to_value_unconstrained(v)?)),
         AstExpr::Nested(inner) => bind_having_operand(scope, *inner, projection, aggregates, ctx),
         AstExpr::Subquery(q) => {
@@ -2594,6 +2618,38 @@ fn scalar_call_parts(e: &AstExpr) -> Result<Option<(String, Vec<AstExpr>)>> {
     Ok(Some(parts))
 }
 
+/// True for the AST shapes `bind_predicate` accepts that yield a boolean:
+/// comparisons, AND, OR, NOT, IS [NOT] NULL, BETWEEN, IN-list, LIKE. (A
+/// subquery form is bound too, then refused by the caller.)
+fn is_boolean_form(e: &AstExpr) -> bool {
+    match e {
+        AstExpr::BinaryOp { op, .. } => matches!(
+            op,
+            BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+                | BinaryOperator::And
+                | BinaryOperator::Or
+        ),
+        AstExpr::UnaryOp {
+            op: UnaryOperator::Not,
+            ..
+        } => true,
+        AstExpr::IsNull(_)
+        | AstExpr::IsNotNull(_)
+        | AstExpr::Between { .. }
+        | AstExpr::InList { .. }
+        | AstExpr::Like { .. }
+        | AstExpr::ILike { .. }
+        | AstExpr::InSubquery { .. }
+        | AstExpr::Exists { .. } => true,
+        _ => false,
+    }
+}
+
 fn bind_expression<E: StorageEngine>(
     scope: &Scope,
     e: AstExpr,
@@ -2616,6 +2672,15 @@ fn bind_expression<E: StorageEngine>(
     // an ordinary literal, with zero date-arithmetic machinery downstream.
     if let Some(days) = fold_date_expr(&e)? {
         return Ok(Expression::Literal(Value::Date(days)));
+    }
+    // A comparison / AND / OR / NOT / IS [NOT] NULL / BETWEEN / IN-list / LIKE
+    // in value position: bind it with the predicate binder and wrap it, so the
+    // one predicate evaluator (3VL) gives the value.
+    if is_boolean_form(&e) {
+        let mut ctx = SubqueryCtx::new(binder, 0);
+        let pred = bind_predicate(scope, e, &mut ctx)?;
+        reject_unsupported_subqueries(&ctx, "a boolean-valued expression")?;
+        return Ok(Expression::Predicate(Box::new(pred)));
     }
     match e {
         AstExpr::Value(AstValue::Placeholder(s)) => {
@@ -3985,6 +4050,25 @@ fn map_expr(e: &AstExpr, f: &mut dyn FnMut(&AstExpr) -> Option<AstExpr>) -> AstE
         | AstExpr::Cast { expr, .. }
         | AstExpr::Extract { expr, .. }
         | AstExpr::Trim { expr, .. } => **expr = map_expr(expr, f),
+        // Predicates are values (SQL-10), so they appear in select lists.
+        AstExpr::IsNull(expr) | AstExpr::IsNotNull(expr) => **expr = map_expr(expr, f),
+        AstExpr::InList { expr, list, .. } => {
+            **expr = map_expr(expr, f);
+            for item in list {
+                *item = map_expr(item, f);
+            }
+        }
+        AstExpr::Between {
+            expr, low, high, ..
+        } => {
+            **expr = map_expr(expr, f);
+            **low = map_expr(low, f);
+            **high = map_expr(high, f);
+        }
+        AstExpr::Like { expr, pattern, .. } => {
+            **expr = map_expr(expr, f);
+            **pattern = map_expr(pattern, f);
+        }
         AstExpr::Substring {
             expr,
             substring_from,

@@ -214,3 +214,50 @@ fn derived_schema_over_left_outer_join_marks_right_columns_nullable() {
         "LOJ-padded right column must be nullable"
     );
 }
+
+/// SQL-10 (path 2, both execution models): the nesting bound is 16. A chain of
+/// exactly 16 derived tables, and one of exactly 16 scalar subqueries, run and
+/// return the stored row; one level deeper is a bind error naming the limit.
+/// Why: the bound was 4 and rejected the DoomBench frame query wrapped in a
+/// string_agg; the bound must be both usable at its limit and still enforced.
+#[test]
+fn nesting_bound_is_sixteen_under_both_models() {
+    let derived = |levels: usize| {
+        let mut q = "SELECT a FROM t".to_string();
+        for i in 0..levels {
+            q = format!("SELECT a FROM ({q}) AS d{i}");
+        }
+        q
+    };
+    let scalar = |levels: usize| {
+        let mut q = "SELECT MIN(a) FROM t".to_string();
+        for _ in 0..levels {
+            q = format!("SELECT a FROM t WHERE a = ({q})");
+        }
+        q
+    };
+    for model in ["volcano", "push"] {
+        let (mut s, _dir) = session();
+        s.set_execution_model(interchangedb::doombench::exec_model_by_name(model).unwrap());
+        s.execute("CREATE TABLE t (a INT PRIMARY KEY)").unwrap();
+        s.execute("INSERT INTO t VALUES (7)").unwrap();
+        // The top-level SELECT is depth 0, so 16 wrappers nest 16 levels.
+        assert_eq!(
+            rows(&mut s, &derived(16)),
+            vec![vec![Value::Int32(7)]],
+            "{model}"
+        );
+        assert_eq!(
+            rows(&mut s, &scalar(16)),
+            vec![vec![Value::Int32(7)]],
+            "{model}"
+        );
+        for sql in [derived(17), scalar(17)] {
+            let err = s.execute(&sql).unwrap_err().to_string();
+            assert!(
+                err.contains("nested deeper than 16 levels"),
+                "{model}: {err}"
+            );
+        }
+    }
+}

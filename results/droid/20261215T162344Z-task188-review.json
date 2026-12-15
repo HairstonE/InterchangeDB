@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-15T16:23:44Z",
+  "finished_at": "2026-12-15T16:26:21Z",
+  "model": "gpt-6.2-sol",
+  "task": 188,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 155001,
+    "num_turns": 44,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"minor\",\n      \"file\": \"crates/idb-core/src/common/sim_fs.rs\",\n      \"line\": 560,\n      \"summary\": \"The tests check that `sync_all` rejects stale handles but not that it makes changes durable on a live handle.\",\n      \"failure_scenario\": \"If `sync_all` returned success without persisting changes, the seeded WAL test would still pass: the first reopen would see the volatile truncation, and the test never crashes again to see whether the torn bytes return.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-wal/src/wal/writer.rs\",\n      \"line\": 101,\n      \"summary\": \"The WAL inherits the requirement that the data directory's parent already be durable, but `Database::open_in` does not document that requirement.\",\n      \"failure_scenario\": \"On a fresh SimFs, open `/tenant/db` in Durable mode without precreating `/tenant`, commit a key, and crash. The WAL syncs `/tenant`, `/tenant/db`, and the WAL directory, but not `/`, so `/tenant` and the acknowledged commit disappear. The same directory-sync gap existed before the seam.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-wal/src/wal/segment.rs\",\n      \"line\": 50,\n      \"summary\": \"Segment discovery still treats a metadata I/O error as proof that an entry is not a WAL file.\",\n      \"failure_scenario\": \"During reopen, directory enumeration succeeds but the OS reports a metadata I/O error on every lookup of an older segment. `is_file` returns false, so validation and recovery skip the segment and can open without replaying its acknowledged writes. The previous `Path::is_file` check behaved the same way.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-wal/src/wal/writer.rs\",\n      \"line\": 447,\n      \"summary\": \"Segment rotation still calls `sync_data` in `NoSync` mode.\",\n      \"failure_scenario\": \"Open a database in `NoSync` and write enough to rotate the WAL. Rotation issues the sync that `NoSync` is documented to skip, and an OS error from that sync aborts the process. The call was already unconditional before this change.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-core/src/common/sim_fs.rs\",\n      \"line\": 256,\n      \"summary\": \"SimFs can create a directory where an ancestor path is already a regular file.\",\n      \"failure_scenario\": \"Open a database at `/db`, then try to open a separate simulated database at `/db/wal/00000000.wal/nested`. SimFs accepts the second open by treating the first database's segment as both a file and a directory; RealFs rejects the path.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-core/src/common/sim_fs.rs\",\n      \"line\": 356,\n      \"summary\": \"A SimFs read past EOF moves the shared cursor back to EOF.\",\n      \"failure_scenario\": \"Using a read-write seam handle on a three-byte file, seek to offset 10 and read one byte. Both backends return zero bytes, but a subsequent write lands at offset 3 on SimFs and offset 10 on RealFs. The WAL does not use this handle sequence.\"\n    }\n  ]\n}",
+    "session_id": "54dc5fec-6101-407b-a92c-8e0a8df3e48a",
+    "usage": {
+      "input_tokens": 200,
+      "output_tokens": 7481,
+      "cache_read_input_tokens": 529941,
+      "cache_creation_input_tokens": 87434,
+      "factory_credits": 138721,
+      "thinking_tokens": 4977,
+      "ttft_ms": 1819.2
+    }
+  }
+}

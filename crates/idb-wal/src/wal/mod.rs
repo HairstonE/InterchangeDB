@@ -37,9 +37,11 @@ pub use writer::{arm_open_dir_sync_failure, WalWriter};
 
 use idb_core::sync::{AtomicBool, AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use idb_core::sync::{Condvar, Mutex};
 
+use crate::common::fs::{FileSystem, RealFs};
 use crate::common::Result;
 
 /// How the WAL treats the sync syscall when durability is requested.
@@ -63,6 +65,8 @@ pub enum SyncMode {
 /// then a single fsync makes all pending records durable at once.
 /// Waiting threads sleep on a Condvar until the sync leader wakes them.
 pub struct Wal {
+    /// The file system every segment operation goes through (T-3).
+    fs: Arc<dyn FileSystem>,
     writer: Mutex<WalWriter>,
     wal_dir: PathBuf,
     last_checkpoint_lsn_raw: AtomicU64,
@@ -117,12 +121,18 @@ impl Wal {
 
     /// Open or create a WAL with an explicit [`SyncMode`].
     pub fn open_with_sync_mode(wal_dir: &Path, sync_mode: SyncMode) -> Result<Self> {
-        let writer = WalWriter::open_with_sync_mode(wal_dir, sync_mode)?;
+        Self::open_in(Arc::new(RealFs), wal_dir, sync_mode)
+    }
+
+    /// [`Wal::open_with_sync_mode`] on an explicit file system.
+    pub fn open_in(fs: Arc<dyn FileSystem>, wal_dir: &Path, sync_mode: SyncMode) -> Result<Self> {
+        let writer = WalWriter::open_in(Arc::clone(&fs), wal_dir, sync_mode)?;
 
         // Scan for the last checkpoint LSN.
-        let last_checkpoint_lsn = Self::find_last_checkpoint(wal_dir)?;
+        let last_checkpoint_lsn = Self::find_last_checkpoint(&fs, wal_dir)?;
 
         Ok(Self {
+            fs,
             writer: Mutex::new(writer),
             wal_dir: wal_dir.to_path_buf(),
             last_checkpoint_lsn_raw: AtomicU64::new(last_checkpoint_lsn.0),
@@ -332,7 +342,7 @@ impl Wal {
 
     /// Create a reader for this WAL's segments.
     pub fn reader(&self) -> Result<WalReader> {
-        WalReader::open(&self.wal_dir)
+        WalReader::open_in(Arc::clone(&self.fs), &self.wal_dir)
     }
 
     /// The next LSN that will be assigned.
@@ -355,7 +365,7 @@ impl Wal {
     /// Never deletes the active (last) segment. Returns the number of
     /// deleted segments.
     pub fn truncate_before(&self, lsn: Lsn) -> Result<u64> {
-        let segments = segment::list_segments(&self.wal_dir)?;
+        let segments = segment::list_segments_in(self.fs.as_ref(), &self.wal_dir)?;
         if segments.len() <= 1 {
             return Ok(0);
         }
@@ -365,7 +375,7 @@ impl Wal {
         // Never delete the last segment (it's the active one).
         for (_, ref path) in &segments[..segments.len() - 1] {
             // Scan the segment to find its highest LSN.
-            let data = std::fs::read(path)?;
+            let data = self.fs.read(path)?;
             let mut highest_lsn = Lsn::INVALID;
             let mut offset = 0;
             while offset < data.len() {
@@ -380,7 +390,7 @@ impl Wal {
 
             // If all records in this segment are before the checkpoint, delete it.
             if highest_lsn.is_valid() && highest_lsn < lsn {
-                std::fs::remove_file(path)?;
+                self.fs.remove_file(path)?;
                 deleted += 1;
             }
         }
@@ -389,8 +399,8 @@ impl Wal {
     }
 
     /// Scan all segments to find the last checkpoint LSN.
-    fn find_last_checkpoint(wal_dir: &Path) -> Result<Lsn> {
-        let reader = WalReader::open(wal_dir)?;
+    fn find_last_checkpoint(fs: &Arc<dyn FileSystem>, wal_dir: &Path) -> Result<Lsn> {
+        let reader = WalReader::open_in(Arc::clone(fs), wal_dir)?;
         if reader.is_empty() {
             return Ok(Lsn::INVALID);
         }

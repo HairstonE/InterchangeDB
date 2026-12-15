@@ -78,6 +78,24 @@ detected corruption, never as silent acceptance. The durability sweep is
 parametric over both engines — LSM recovery (manifest and SSTables) is a
 genuinely different implementation of the same crash contract.
 
+**Power loss on the log (`SimFs`)**: the WAL talks to the disk through the
+`FileSystem` trait. In tests, `SimFs` replaces the real file system. It
+keeps a volatile and a durable copy of every file and directory entry.
+Only `sync_data`, `sync_all`, and a directory sync make data durable.
+`SimFs::crash` drops the rest, and `crash_seeded` keeps a seeded prefix of
+the unsynced appended bytes (a torn tail). The tests are in
+`tests/it/simfs_power_loss_test.rs`. They commit k transactions, crash,
+reopen, and check every acknowledged commit. They cover each crash point,
+segment rotation, and three data directory layouts. A directory entry that
+was never synced in its parent vanishes with everything below it. Limits of
+the model: no torn overwrite of synced data, no reordering of writes, no injected I/O
+errors, `sync_data` acts as `sync_all`, and no symlinks. Only the WAL uses
+it for now. The LSM files and the page files come in tasks 189 and 190.
+Checkpoint and truncation under power loss are not covered. The test
+engine is in memory and restarts empty, so a test cannot tell a safe
+truncation from a broken one. That waits until the engine files are on the
+seam.
+
 **Isolation proof**: MVCC isolation sits behind the `IsolationPolicy`
 trait (`SnapshotIsolation` default, `ReadCommitted` second). The
 Hermitage anomaly scenarios run as a conformance matrix per level

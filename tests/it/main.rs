@@ -100,6 +100,7 @@ mod replacer_conformance;
 mod select_shapes_equivalence_test;
 mod selinger_reorder_test;
 mod session_planner_test;
+mod simfs_power_loss_test;
 mod slt;
 mod sort_operator_test;
 mod sql_e2e_test;

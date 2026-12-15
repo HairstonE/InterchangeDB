@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::common::fs::{FileSystem, RealFs};
 use crate::common::Result;
 
 /// Default maximum segment size: 16MB.
@@ -35,15 +36,18 @@ fn parse_segment_id(filename: &str) -> Option<u64> {
 /// Returns `(segment_id, path)` pairs. Only files matching the `XXXXXXXX.wal`
 /// pattern are included.
 pub fn list_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
-    if !dir.exists() {
+    list_segments_in(&RealFs, dir)
+}
+
+/// [`list_segments`] on an explicit file system.
+pub fn list_segments_in(fs: &dyn FileSystem, dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    if !fs.exists(dir) {
         return Ok(vec![]);
     }
 
     let mut segments = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
+    for path in fs.read_dir(dir)? {
+        if !fs.is_file(&path) {
             continue;
         }
         if let Some(filename) = path.file_name().and_then(|f| f.to_str()) {

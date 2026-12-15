@@ -149,15 +149,49 @@ impl<E: StorageEngine> Database<E> {
         Self::open_inner(data_dir, engine, policy, sync_mode)
     }
 
+    /// Open on an explicit file system (T-3): the log lives in
+    /// `data_dir/wal` on `fs`, while the exclusive `LOCK` file stays on the
+    /// real file system in `lock_dir`. Snapshot Isolation. The lock directory
+    /// is the exclusion key: callers that share a data directory must share
+    /// it. Production opens use `Database::open`.
+    pub fn open_in(
+        fs: Arc<dyn crate::common::fs::FileSystem>,
+        data_dir: &Path,
+        lock_dir: &Path,
+        engine: E,
+        sync_mode: crate::wal::SyncMode,
+    ) -> Result<Self> {
+        Self::open_on(
+            fs,
+            data_dir,
+            lock_dir,
+            engine,
+            Arc::new(SnapshotIsolation),
+            sync_mode,
+        )
+    }
+
     fn open_inner(
         data_dir: &Path,
         engine: E,
         policy: Arc<dyn IsolationPolicy>,
         sync_mode: crate::wal::SyncMode,
     ) -> Result<Self> {
-        let directory_lock = lock_directory(data_dir)?;
+        let fs = Arc::new(crate::common::fs::RealFs);
+        Self::open_on(fs, data_dir, data_dir, engine, policy, sync_mode)
+    }
+
+    fn open_on(
+        fs: Arc<dyn crate::common::fs::FileSystem>,
+        data_dir: &Path,
+        lock_dir: &Path,
+        engine: E,
+        policy: Arc<dyn IsolationPolicy>,
+        sync_mode: crate::wal::SyncMode,
+    ) -> Result<Self> {
+        let directory_lock = lock_directory(lock_dir)?;
         let wal_dir = data_dir.join("wal");
-        let mut wal = Wal::open_with_sync_mode(&wal_dir, sync_mode)?;
+        let mut wal = Wal::open_in(fs, &wal_dir, sync_mode)?;
         wal.hold_directory_lock(directory_lock);
 
         // Run recovery: replay WAL records into the engine.

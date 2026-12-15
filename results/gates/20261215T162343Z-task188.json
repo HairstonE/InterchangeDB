@@ -1,0 +1,225 @@
+{
+  "task": 188,
+  "message": "T-3a: a file system seam and a power-loss fake under the WAL",
+  "parent": "4b30defa630087e0ef35342fe1b7a56490b98c6a",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-core/src/common/fs.rs",
+    "crates/idb-core/src/common/mod.rs",
+    "crates/idb-core/src/common/sim_fs.rs",
+    "crates/idb-wal/src/wal/mod.rs",
+    "crates/idb-wal/src/wal/reader.rs",
+    "crates/idb-wal/src/wal/segment.rs",
+    "crates/idb-wal/src/wal/writer.rs",
+    "docs/stability.md",
+    "src/database.rs",
+    "teeth/patches/Q-53.patch",
+    "teeth/patches/Q-55.patch",
+    "tests/it/main.rs",
+    "tests/it/simfs_power_loss_test.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 157.2,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 15.1,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1957.4,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1322.0,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "pass",
+      "seconds": 781.6,
+      "command": "cargo test --release --features shuttle --test it shuttle -j 2"
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1459.2,
+      "command": "teeth/run.sh Q-54; teeth/run.sh Q-55; teeth/run.sh Q-53; teeth/run.sh Q-63; teeth/run.sh T-4"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 2295.5,
+      "command": "python3 scripts/factory/perf.py --base HEAD --head WORKTREE"
+    }
+  ],
+  "seconds_total": 7989.6,
+  "started_at": "2026-12-15T16:23:43Z",
+  "finished_at": "2026-12-15T18:36:53Z",
+  "diff_stat": {
+    "files": 13,
+    "insertions": 1294,
+    "deletions": 80
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T10:23:30+00:00",
+      "to": "2026-12-15T18:36:53+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 428,
+          "output": 163888,
+          "cache_write_5m": 0,
+          "cache_write_1h": 512730,
+          "cache_read": 37857151,
+          "responses": 165,
+          "usd": 22.3340542
+        },
+        "claude-sonnet-5-5": {
+          "input": 1602,
+          "output": 503330,
+          "cache_write_5m": 2382320,
+          "cache_write_1h": 0,
+          "cache_read": 110626514,
+          "responses": 786,
+          "usd": 22.054955399999997
+        },
+        "claude-haiku-5-5": {
+          "input": 20,
+          "output": 20192,
+          "cache_write_5m": 115996,
+          "cache_write_1h": 0,
+          "cache_read": 675141,
+          "responses": 10,
+          "usd": 0.03134891
+        }
+      },
+      "usd": 44.42035850999999
+    },
+    "droid": {
+      "runs": 12,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 3060,
+          "output": 99302,
+          "cache_write_5m": 1093669,
+          "cache_write_1h": 0,
+          "cache_read": 9224718,
+          "runs": 12,
+          "factory_credits": 1862376,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1862376
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 44.42035850999999,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-core/src/common/sim_fs.rs",
+        "line": 560,
+        "summary": "The tests check that `sync_all` rejects stale handles but not that it makes changes durable on a live handle.",
+        "failure_scenario": "If `sync_all` returned success without persisting changes, the seeded WAL test would still pass: the first reopen would see the volatile truncation, and the test never crashes again to see whether the torn bytes return."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-wal/src/wal/writer.rs",
+        "line": 101,
+        "summary": "The WAL inherits the requirement that the data directory's parent already be durable, but `Database::open_in` does not document that requirement.",
+        "failure_scenario": "On a fresh SimFs, open `/tenant/db` in Durable mode without precreating `/tenant`, commit a key, and crash. The WAL syncs `/tenant`, `/tenant/db`, and the WAL directory, but not `/`, so `/tenant` and the acknowledged commit disappear. The same directory-sync gap existed before the seam."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-wal/src/wal/segment.rs",
+        "line": 50,
+        "summary": "Segment discovery still treats a metadata I/O error as proof that an entry is not a WAL file.",
+        "failure_scenario": "During reopen, directory enumeration succeeds but the OS reports a metadata I/O error on every lookup of an older segment. `is_file` returns false, so validation and recovery skip the segment and can open without replaying its acknowledged writes. The previous `Path::is_file` check behaved the same way."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-wal/src/wal/writer.rs",
+        "line": 447,
+        "summary": "Segment rotation still calls `sync_data` in `NoSync` mode.",
+        "failure_scenario": "Open a database in `NoSync` and write enough to rotate the WAL. Rotation issues the sync that `NoSync` is documented to skip, and an OS error from that sync aborts the process. The call was already unconditional before this change."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-core/src/common/sim_fs.rs",
+        "line": 256,
+        "summary": "SimFs can create a directory where an ancestor path is already a regular file.",
+        "failure_scenario": "Open a database at `/db`, then try to open a separate simulated database at `/db/wal/00000000.wal/nested`. SimFs accepts the second open by treating the first database's segment as both a file and a directory; RealFs rejects the path."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-core/src/common/sim_fs.rs",
+        "line": 356,
+        "summary": "A SimFs read past EOF moves the shared cursor back to EOF.",
+        "failure_scenario": "Using a read-write seam handle on a three-byte file, seek to offset 10 and read one byte. Both backends return zero bytes, but a subsequent write lands at offset 3 on SimFs and offset 10 on RealFs. The WAL does not use this handle sequence."
+      }
+    ],
+    "droid_file": "results/droid/20261215T162344Z-task188-review.json",
+    "factory_credits": 138721
+  },
+  "perf": {
+    "base_ms": null,
+    "head_ms": null,
+    "percent": null,
+    "pairs": null,
+    "verdict": "busy",
+    "load": 5.94,
+    "waited_seconds": 120
+  },
+  "batch": {
+    "tasks": [
+      188
+    ],
+    "tested_tree": "52e73729dd714ec625430b89726ce5c7602978d1",
+    "position": 1
+  }
+}

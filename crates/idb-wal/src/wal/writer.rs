@@ -4,12 +4,12 @@
 //! `max_segment_size`, it is closed and a new segment is opened.
 //! LSNs are assigned monotonically starting from 0.
 
-use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use crate::common::fs::sync_directory;
+use crate::common::fs::{FileHandle, FileSystem, OpenFlags, RealFs};
 use crate::common::{Error, Result};
 use crate::wal::segment::{self, DEFAULT_MAX_SEGMENT_SIZE, MAX_SEGMENTS};
 use crate::wal::{LogRecord, Lsn, SyncMode, Wal};
@@ -40,8 +40,8 @@ const DIR_SYNCS_REMEMBERED: usize = 64;
 /// injected error REPLACE the real fsync's result. A failure is fatal (see
 /// `fatal_exit`): the entry may not be durable, and a retry could report
 /// success for a file the directory does not yet list.
-fn sync_dir_or_die(dir: &Path, dir_syncs: &mut Vec<PathBuf>, inject: bool) {
-    let real = sync_directory(dir);
+fn sync_dir_or_die(fs: &dyn FileSystem, dir: &Path, dir_syncs: &mut Vec<PathBuf>, inject: bool) {
+    let real = fs.sync_directory(dir).map_err(Error::from);
     let result = if inject {
         Err(std::io::Error::other("injected directory fsync failure").into())
     } else {
@@ -82,19 +82,24 @@ fn take_open_failpoint() -> bool {
 /// NOTE (Q-53): the rule costs four directory fsyncs per process start on
 /// create (three here, one for the first segment's entry) and three on
 /// reopen, a few milliseconds once.
-fn create_wal_dir(wal_dir: &Path, sync_mode: SyncMode, dir_syncs: &mut Vec<PathBuf>) -> Result<()> {
-    std::fs::create_dir_all(wal_dir)?;
+fn create_wal_dir(
+    fs: &dyn FileSystem,
+    wal_dir: &Path,
+    sync_mode: SyncMode,
+    dir_syncs: &mut Vec<PathBuf>,
+) -> Result<()> {
+    fs.create_dir_all(wal_dir)?;
     if sync_mode == SyncMode::Durable {
         let lexical_parent = match wal_dir.parent() {
             Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
             Some(parent) => parent,
             None => wal_dir, // The root: it is its own directory.
         };
-        let holder = std::fs::canonicalize(lexical_parent)?;
+        let holder = fs.canonicalize(lexical_parent)?;
         // The root has no parent and is its own.
         let holder_parent = holder.parent().unwrap_or(&holder);
         for dir in [holder_parent, holder.as_path(), wal_dir] {
-            sync_dir_or_die(dir, dir_syncs, take_open_failpoint());
+            sync_dir_or_die(fs, dir, dir_syncs, take_open_failpoint());
         }
     }
     Ok(())
@@ -110,20 +115,26 @@ fn create_wal_dir(wal_dir: &Path, sync_mode: SyncMode, dir_syncs: &mut Vec<PathB
 /// here, after the sync, so no record can reach a segment whose entry is not
 /// durable. A failed sync is fatal (see `sync_dir_or_die`).
 fn create_segment_file(
+    fs: &dyn FileSystem,
     wal_dir: &Path,
     segment_id: u64,
     sync_mode: SyncMode,
     dir_syncs: &mut Vec<PathBuf>,
     inject: impl FnOnce() -> bool,
-) -> Result<File> {
+) -> Result<Box<dyn FileHandle>> {
     // `create_new`: never truncates an existing file and never follows a
     // link (a dangling link at the name would otherwise be created through).
     // A name that already exists is an error naming the path.
     let path = wal_dir.join(segment::segment_filename(segment_id));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
+    let file = fs
+        .open(
+            &path,
+            &OpenFlags {
+                write: true,
+                create_new: true,
+                ..OpenFlags::default()
+            },
+        )
         .map_err(|e| {
             Error::Io(std::io::Error::new(
                 e.kind(),
@@ -131,16 +142,17 @@ fn create_segment_file(
             ))
         })?;
     if sync_mode == SyncMode::Durable {
-        assert_eq!(file.metadata()?.len(), 0, "a new segment must be empty");
-        sync_dir_or_die(wal_dir, dir_syncs, inject());
+        assert_eq!(file.len()?, 0, "a new segment must be empty");
+        sync_dir_or_die(fs, wal_dir, dir_syncs, inject());
     }
     Ok(file)
 }
 
 /// WAL writer — appends records to the active segment file.
 pub struct WalWriter {
+    fs: Arc<dyn FileSystem>,
     wal_dir: PathBuf,
-    active_writer: BufWriter<File>,
+    active_writer: BufWriter<Box<dyn FileHandle>>,
     active_segment_id: u64,
     active_segment_size: u64,
     next_lsn: Lsn,
@@ -168,21 +180,31 @@ impl WalWriter {
 
     /// [`WalWriter::create`] with an explicit [`SyncMode`].
     pub fn create_with_sync_mode(wal_dir: &std::path::Path, sync_mode: SyncMode) -> Result<Self> {
+        Self::create_in(Arc::new(RealFs), wal_dir, sync_mode)
+    }
+
+    /// [`WalWriter::create_with_sync_mode`] on an explicit file system.
+    pub fn create_in(
+        fs: Arc<dyn FileSystem>,
+        wal_dir: &std::path::Path,
+        sync_mode: SyncMode,
+    ) -> Result<Self> {
         let mut dir_syncs = Vec::new();
-        create_wal_dir(wal_dir, sync_mode, &mut dir_syncs)?;
-        Self::create_first_segment(wal_dir, sync_mode, dir_syncs)
+        create_wal_dir(fs.as_ref(), wal_dir, sync_mode, &mut dir_syncs)?;
+        Self::create_first_segment(fs, wal_dir, sync_mode, dir_syncs)
     }
 
     /// Create segment 0 in the existing, empty WAL directory. `dir_syncs`
     /// carries the directory fsyncs this open already made.
     fn create_first_segment(
+        fs: Arc<dyn FileSystem>,
         wal_dir: &std::path::Path,
         sync_mode: SyncMode,
         dir_syncs: Vec<PathBuf>,
     ) -> Result<Self> {
         // A WAL directory that already holds segments is an error naming the
         // first one, not a panic (and never a second segment 0 beside them).
-        if let Some((_, path)) = segment::list_segments(wal_dir)?.first() {
+        if let Some((_, path)) = segment::list_segments_in(fs.as_ref(), wal_dir)?.first() {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!(
@@ -195,6 +217,7 @@ impl WalWriter {
         let segment_id = 0u64;
         let mut dir_syncs = dir_syncs;
         let file = create_segment_file(
+            fs.as_ref(),
             wal_dir,
             segment_id,
             sync_mode,
@@ -203,6 +226,7 @@ impl WalWriter {
         )?;
 
         Ok(Self {
+            fs,
             wal_dir: wal_dir.to_path_buf(),
             active_writer: BufWriter::new(file),
             active_segment_id: segment_id,
@@ -226,12 +250,21 @@ impl WalWriter {
 
     /// [`WalWriter::open`] with an explicit [`SyncMode`].
     pub fn open_with_sync_mode(wal_dir: &std::path::Path, sync_mode: SyncMode) -> Result<Self> {
-        let mut dir_syncs = Vec::new();
-        create_wal_dir(wal_dir, sync_mode, &mut dir_syncs)?;
+        Self::open_in(Arc::new(RealFs), wal_dir, sync_mode)
+    }
 
-        let segments = segment::list_segments(wal_dir)?;
+    /// [`WalWriter::open_with_sync_mode`] on an explicit file system.
+    pub fn open_in(
+        fs: Arc<dyn FileSystem>,
+        wal_dir: &std::path::Path,
+        sync_mode: SyncMode,
+    ) -> Result<Self> {
+        let mut dir_syncs = Vec::new();
+        create_wal_dir(fs.as_ref(), wal_dir, sync_mode, &mut dir_syncs)?;
+
+        let segments = segment::list_segments_in(fs.as_ref(), wal_dir)?;
         if segments.is_empty() {
-            return Self::create_first_segment(wal_dir, sync_mode, dir_syncs);
+            return Self::create_first_segment(fs, wal_dir, sync_mode, dir_syncs);
         }
         // A previous run may have created the last segment and died before
         // its directory fsync; `create_wal_dir` has just synced the WAL
@@ -248,7 +281,9 @@ impl WalWriter {
         // measured at 2.8 ms for a small clean log and about 110 ms per 64 MB.
         // `Wal::open` then reads the log a second time in checkpoint
         // discovery. Follow-up, not built: share one pass between the two.
-        for record in crate::wal::WalReader::open(wal_dir)?.scan_for_validation() {
+        for record in
+            crate::wal::WalReader::open_in(Arc::clone(&fs), wal_dir)?.scan_for_validation()
+        {
             record?;
         }
 
@@ -258,13 +293,13 @@ impl WalWriter {
         // before anything is cut. The validation pass above reads the files
         // itself and only refuses; nothing the writer acts on comes from it.
         let (last_id, last_path) = segments.last().unwrap();
-        let last_data = std::fs::read(last_path)?;
-        let (offset, next_lsn) =
-            match decide_last_segment(&last_data, *last_id, || highest_lsn_before_last(&segments))?
-            {
-                LastSegment::Clean { next_lsn } => (last_data.len(), next_lsn),
-                LastSegment::Cut { offset, next_lsn } => (offset, next_lsn),
-            };
+        let last_data = fs.read(last_path)?;
+        let (offset, next_lsn) = match decide_last_segment(&last_data, *last_id, || {
+            highest_lsn_before_last(fs.as_ref(), &segments)
+        })? {
+            LastSegment::Clean { next_lsn } => (last_data.len(), next_lsn),
+            LastSegment::Cut { offset, next_lsn } => (offset, next_lsn),
+        };
 
         // NOTE (Q-55): cut a torn tail off before appending. Otherwise new
         // commits land behind the torn bytes and the reader never replays
@@ -280,19 +315,32 @@ impl WalWriter {
                 offset,
                 last_data.len() - offset
             );
-            let file = OpenOptions::new().write(true).open(last_path)?;
+            let file = fs.open(
+                last_path,
+                &OpenFlags {
+                    write: true,
+                    ..OpenFlags::default()
+                },
+            )?;
             file.set_len(offset as u64)?;
             file.sync_all()?;
             // Truncating changes no directory entry, so no directory fsync.
         }
         let segment_size = offset as u64;
-        assert_eq!(segment_size, std::fs::metadata(last_path)?.len());
+        assert_eq!(segment_size, fs.file_len(last_path)?);
 
         // Open the last segment for append.
-        let file = OpenOptions::new().append(true).open(last_path)?;
+        let file = fs.open(
+            last_path,
+            &OpenFlags {
+                append: true,
+                ..OpenFlags::default()
+            },
+        )?;
         let writer = BufWriter::new(file);
 
         Ok(Self {
+            fs,
             wal_dir: wal_dir.to_path_buf(),
             active_writer: writer,
             active_segment_id: *last_id,
@@ -386,7 +434,7 @@ impl WalWriter {
     /// per-sync so it always targets the *current* segment across rotation.
     /// The clone is used only for `sync_data` (never written through), so
     /// it sharing the file offset with the writer is harmless.
-    pub fn active_file_clone(&self) -> Result<File> {
+    pub fn active_file_clone(&self) -> Result<Box<dyn FileHandle>> {
         Ok(self.active_writer.get_ref().try_clone()?)
     }
 
@@ -414,6 +462,7 @@ impl WalWriter {
         // Runs under the leader and writer locks held by `Wal::append`. The
         // returned file is already durable in the directory.
         let file = create_segment_file(
+            self.fs.as_ref(),
             &self.wal_dir,
             next_id,
             self.sync_mode,
@@ -495,9 +544,12 @@ fn decide_last_segment(
 }
 
 /// Highest LSN in the nearest earlier segment that holds a valid record.
-fn highest_lsn_before_last(segments: &[(u64, PathBuf)]) -> Result<Option<Lsn>> {
+fn highest_lsn_before_last(
+    fs: &dyn FileSystem,
+    segments: &[(u64, PathBuf)],
+) -> Result<Option<Lsn>> {
     for (_, seg_path) in segments.iter().rev().skip(1) {
-        let data = std::fs::read(seg_path)?;
+        let data = fs.read(seg_path)?;
         let mut found_lsn: Option<Lsn> = None;
         let mut off = 0;
         while off < data.len() {

@@ -1,8 +1,8 @@
-diff --git a/crates/idb-wal/src/wal/reader.rs b/crates/idb-wal/src/wal/reader.rs
-index 187e23f..92c16d3 100644
---- a/crates/idb-wal/src/wal/reader.rs
-+++ b/crates/idb-wal/src/wal/reader.rs
-@@ -351,14 +351,7 @@ impl<'a> Iterator for WalForwardIter<'a> {
+diff --git i/crates/idb-wal/src/wal/reader.rs w/crates/idb-wal/src/wal/reader.rs
+index 42d9988..2f27736 100644
+--- i/crates/idb-wal/src/wal/reader.rs
++++ w/crates/idb-wal/src/wal/reader.rs
+@@ -362,14 +362,7 @@ impl<'a> Iterator for WalForwardIter<'a> {
                              // Torn tail on last segment = crash boundary;
                              // a valid record behind it is corruption.
                              self.done = true;
@@ -18,22 +18,24 @@ index 187e23f..92c16d3 100644
                          } else {
                              // Corruption in a non-last segment.
                              self.done = true;
-diff --git a/crates/idb-wal/src/wal/writer.rs b/crates/idb-wal/src/wal/writer.rs
-index 277f671..bf23525 100644
---- a/crates/idb-wal/src/wal/writer.rs
-+++ b/crates/idb-wal/src/wal/writer.rs
-@@ -74,10 +74,6 @@ impl WalWriter {
+diff --git i/crates/idb-wal/src/wal/writer.rs w/crates/idb-wal/src/wal/writer.rs
+index e05c671..4252381 100644
+--- i/crates/idb-wal/src/wal/writer.rs
++++ w/crates/idb-wal/src/wal/writer.rs
+@@ -281,12 +281,6 @@ impl WalWriter {
          // measured at 2.8 ms for a small clean log and about 110 ms per 64 MB.
          // `Wal::open` then reads the log a second time in checkpoint
          // discovery. Follow-up, not built: share one pass between the two.
--        for record in crate::wal::WalReader::open(wal_dir)?.scan_for_validation() {
+-        for record in
+-            crate::wal::WalReader::open_in(Arc::clone(&fs), wal_dir)?.scan_for_validation()
+-        {
 -            record?;
 -        }
 -
          // NOTE (Q-55): the last segment is read ONCE, here. Every decision
          // below (is there a torn tail, where to cut, the next LSN) comes from
          // this one buffer, and the buffer is classified by `check_torn_tail`
-@@ -265,11 +261,7 @@ fn decide_last_segment(
+@@ -536,11 +530,7 @@ fn decide_last_segment(
          None => earlier_lsn()?,
      };
      let next_lsn = last_lsn.map_or(Lsn::new(0), |lsn| Lsn::new(lsn.0 + 1));

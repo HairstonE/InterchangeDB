@@ -6,7 +6,9 @@
 //! is corruption.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::common::fs::{FileSystem, RealFs};
 use crate::common::{Error, Result};
 use crate::wal::record::{HEADER_SIZE, MAX_RECORD_SIZE, MIN_RECORD_SIZE};
 use crate::wal::segment;
@@ -200,14 +202,20 @@ fn find_later_record(
 
 /// WAL reader — opens a WAL directory and iterates records.
 pub struct WalReader {
+    fs: Arc<dyn FileSystem>,
     segments: Vec<(u64, PathBuf)>,
 }
 
 impl WalReader {
     /// Open a WAL directory for reading.
     pub fn open(wal_dir: &Path) -> Result<Self> {
-        let segments = segment::list_segments(wal_dir)?;
-        Ok(Self { segments })
+        Self::open_in(Arc::new(RealFs), wal_dir)
+    }
+
+    /// [`WalReader::open`] on an explicit file system.
+    pub fn open_in(fs: Arc<dyn FileSystem>, wal_dir: &Path) -> Result<Self> {
+        let segments = segment::list_segments_in(fs.as_ref(), wal_dir)?;
+        Ok(Self { fs, segments })
     }
 
     /// Return true if there are no segments (empty WAL).
@@ -235,6 +243,7 @@ impl WalReader {
     fn scan_with_record_limit(&self, start_lsn: Lsn, record_limit: u64) -> WalForwardIter<'_> {
         WalForwardIter {
             record_limit,
+            fs: self.fs.as_ref(),
             segments: &self.segments,
             segment_index: 0,
             segment_data: Vec::new(),
@@ -250,6 +259,7 @@ impl WalReader {
 
 /// Forward iterator over WAL records, reading segments lazily.
 pub struct WalForwardIter<'a> {
+    fs: &'a dyn FileSystem,
     segments: &'a [(u64, PathBuf)],
     segment_index: usize,
     segment_data: Vec<u8>,
@@ -290,10 +300,10 @@ impl<'a> Iterator for WalForwardIter<'a> {
 
                 let (segment_id, ref path) = self.segments[self.segment_index];
                 // Check the file size before reading it into memory (Q-55).
-                match std::fs::metadata(path) {
-                    Ok(metadata) if metadata.len() > SEGMENT_BYTES_MAX => {
+                match self.fs.file_len(path) {
+                    Ok(len) if len > SEGMENT_BYTES_MAX => {
                         self.done = true;
-                        return Some(Err(oversized_segment_error(segment_id, metadata.len())));
+                        return Some(Err(oversized_segment_error(segment_id, len)));
                     }
                     Err(e) => {
                         self.done = true;
@@ -301,7 +311,7 @@ impl<'a> Iterator for WalForwardIter<'a> {
                     }
                     Ok(_) => {}
                 }
-                match std::fs::read(path) {
+                match self.fs.read(path) {
                     Ok(data) => {
                         self.segment_data = data;
                         self.offset = 0;

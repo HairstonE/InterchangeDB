@@ -232,7 +232,7 @@ fn is_wall(x: i32, y: i32) -> bool {
 fn expected_hits() -> Vec<Vec<Value>> {
     RAYS.iter()
         .map(|&(id, x0, y0, dx, dy)| {
-            let (mut x, mut y, mut step) = (x0, y0, 0i64);
+            let (mut x, mut y, mut step) = (x0, y0, 0i32);
             while !is_wall(x, y) {
                 (x, y, step) = (x + dx, y + dy, step + 1);
             }
@@ -240,7 +240,7 @@ fn expected_hits() -> Vec<Vec<Value>> {
                 Value::Int32(id),
                 Value::Int32(x),
                 Value::Int32(y),
-                Value::Int64(step),
+                Value::Int32(step),
             ]
         })
         .collect()
@@ -282,7 +282,7 @@ fn recursive_ray_walk_matches_a_plain_loop() {
     }
     let want = expected_hits();
     assert!(
-        want.iter().any(|r| r[3] != Value::Int64(0)),
+        want.iter().any(|r| r[3] != Value::Int32(0)),
         "walks must move"
     );
     for_each_config(&mut s, |s, config| {

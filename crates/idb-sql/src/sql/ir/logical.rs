@@ -505,13 +505,22 @@ impl LogicalPlan {
                     table,
                     joins,
                     derived,
-                    // Subquery inner plans are separate statements with their
-                    // own parameter/slot spaces, resolved when the session
-                    // executes each; the outer's user parameters do not reach
-                    // into them, so carry all three lists through untouched.
-                    scalar_subqueries,
-                    in_subqueries,
-                    correlated_subqueries,
+                    // A subquery's inner plan may hold the statement's `$n`
+                    // too (`id = (SELECT MAX(id) FROM t WHERE id < $1)`), so
+                    // all three lists are substituted. Its subquery SLOTS stay
+                    // its own: only `Parameter` is replaced.
+                    scalar_subqueries: scalar_subqueries
+                        .into_iter()
+                        .map(|p| p.substitute_params(params))
+                        .collect::<crate::common::Result<Vec<_>>>()?,
+                    in_subqueries: in_subqueries
+                        .into_iter()
+                        .map(|p| p.substitute_params(params))
+                        .collect::<crate::common::Result<Vec<_>>>()?,
+                    correlated_subqueries: correlated_subqueries
+                        .into_iter()
+                        .map(|p| p.substitute_params(params))
+                        .collect::<crate::common::Result<Vec<_>>>()?,
                     projection,
                     aggregates,
                     select_list,
@@ -565,8 +574,19 @@ impl LogicalPlan {
                 start: Box::new(start.substitute_params(params)?),
                 step: Box::new(step.substitute_params(params)?),
             }),
-            // No parameters in DDL or TC.
-            other => Ok(other),
+            // EXPLAIN plans the inner statement, so its parameters must be
+            // bound (or refused) like any other statement's.
+            LogicalPlan::Explain(inner) => Ok(LogicalPlan::Explain(Box::new(
+                inner.substitute_params(params)?,
+            ))),
+            // No parameters in DDL, transaction control, ANALYZE or the work table.
+            plan @ (LogicalPlan::CreateTable { .. }
+            | LogicalPlan::CreateIndex { .. }
+            | LogicalPlan::Analyze { .. }
+            | LogicalPlan::BeginTxn
+            | LogicalPlan::CommitTxn
+            | LogicalPlan::AbortTxn
+            | LogicalPlan::WorkTable) => Ok(plan),
         }
     }
 

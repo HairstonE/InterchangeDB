@@ -1,0 +1,1319 @@
+# DB-01b: the number type rule. Every expected value and error below was produced by Postgres 18
+# (psql, TEMP tables). Table nt: a INT, b BIGINT, c DECIMAL(10,2); row 2 holds the int4 and int8 borders.
+
+statement ok
+CREATE TABLE nt (id INT PRIMARY KEY, a INT, b BIGINT, c DECIMAL(10,2), s VARCHAR(8), f BOOLEAN, dt DATE)
+
+statement ok
+INSERT INTO nt VALUES (1, 7, 7, 7.50, 'x', true, DATE '2024-03-01'), (2, 2147483647, 2147483648, -1.25, '42', false, DATE '2024-03-02'), (3, -5, -5, -2.50, '7', true, DATE '2024-03-03'), (4, NULL, NULL, NULL, NULL, NULL, NULL)
+
+
+# Arithmetic over every pair of {int4, int8, numeric} columns, rows 1 and 3.
+query II
+SELECT id, a + a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 14
+3 -10
+
+query II
+SELECT id, a + b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 14
+3 -10
+
+query IR
+SELECT id, a + c FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 14.50
+3 -7.50
+
+query II
+SELECT id, b + a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 14
+3 -10
+
+query II
+SELECT id, b + b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 14
+3 -10
+
+query IR
+SELECT id, b + c FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 14.50
+3 -7.50
+
+query IR
+SELECT id, c + a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 14.50
+3 -7.50
+
+query IR
+SELECT id, c + b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 14.50
+3 -7.50
+
+query IR
+SELECT id, c + c FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 15.00
+3 -5.00
+
+query II
+SELECT id, a - a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 0
+3 0
+
+query II
+SELECT id, a - b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 0
+3 0
+
+query IR
+SELECT id, a - c FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 -0.50
+3 -2.50
+
+query II
+SELECT id, b - a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 0
+3 0
+
+query II
+SELECT id, b - b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 0
+3 0
+
+query IR
+SELECT id, b - c FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 -0.50
+3 -2.50
+
+query IR
+SELECT id, c - a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 0.50
+3 2.50
+
+query IR
+SELECT id, c - b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 0.50
+3 2.50
+
+query IR
+SELECT id, c - c FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 0.00
+3 0.00
+
+query II
+SELECT id, a * a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 49
+3 25
+
+query II
+SELECT id, a * b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 49
+3 25
+
+query IR
+SELECT id, a * c FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 52.50
+3 12.50
+
+query II
+SELECT id, b * a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 49
+3 25
+
+query II
+SELECT id, b * b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 49
+3 25
+
+query IR
+SELECT id, b * c FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 52.50
+3 12.50
+
+query IR
+SELECT id, c * a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 52.50
+3 12.50
+
+query IR
+SELECT id, c * b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 52.50
+3 12.50
+
+query IR
+SELECT id, c * c FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 56.2500
+3 6.2500
+
+
+# Integer division truncates toward zero; modulo takes the sign of the dividend.
+query III
+SELECT id, a / a, a % a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 1 0
+3 1 0
+
+query III
+SELECT id, a / b, a % b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 1 0
+3 1 0
+
+query III
+SELECT id, b / a, b % a FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 1 0
+3 1 0
+
+query III
+SELECT id, b / b, b % b FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 1 0
+3 1 0
+
+query IIIIIII
+SELECT 7 / 2, -7 / 2, 7 / -2, -7 / -2, 7 % 3, -7 % 3, 7 % -3
+----
+3 -3 -3 3 1 -1 1
+
+query II
+SELECT a / 2, b / 2 FROM nt WHERE id = 3
+----
+-2 -2
+
+
+# Comparison of every pair of {int4, int8, numeric} columns under every operator (WHERE form).
+query I
+SELECT id FROM nt WHERE a = b ORDER BY id
+----
+1
+3
+
+query T
+SELECT id FROM nt WHERE a = c ORDER BY id
+----
+
+query I
+SELECT id FROM nt WHERE b = a ORDER BY id
+----
+1
+3
+
+query T
+SELECT id FROM nt WHERE b = c ORDER BY id
+----
+
+query T
+SELECT id FROM nt WHERE c = a ORDER BY id
+----
+
+query T
+SELECT id FROM nt WHERE c = b ORDER BY id
+----
+
+query I
+SELECT id FROM nt WHERE a <> b ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE a <> c ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM nt WHERE b <> a ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE b <> c ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM nt WHERE c <> a ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM nt WHERE c <> b ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM nt WHERE a < b ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE a < c ORDER BY id
+----
+1
+3
+
+query T
+SELECT id FROM nt WHERE b < a ORDER BY id
+----
+
+query I
+SELECT id FROM nt WHERE b < c ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE c < a ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE c < b ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE a <= b ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM nt WHERE a <= c ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE b <= a ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE b <= c ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE c <= a ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE c <= b ORDER BY id
+----
+2
+
+query T
+SELECT id FROM nt WHERE a > b ORDER BY id
+----
+
+query I
+SELECT id FROM nt WHERE a > c ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE b > a ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE b > c ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE c > a ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE c > b ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE a >= b ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE a >= c ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE b >= a ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM nt WHERE b >= c ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE c >= a ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE c >= b ORDER BY id
+----
+1
+3
+
+
+# Comparison against literals of every width, BETWEEN and IN.
+query I
+SELECT id FROM nt WHERE a = 7 OR b = 7 OR c = 7 ORDER BY id
+----
+1
+
+query I
+SELECT id FROM nt WHERE a = 2147483647 OR b = 2147483647 OR c = 2147483647 ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE a = 2147483648 OR b = 2147483648 OR c = 2147483648 ORDER BY id
+----
+2
+
+query T
+SELECT id FROM nt WHERE a = -2147483648 OR b = -2147483648 OR c = -2147483648 ORDER BY id
+----
+
+query T
+SELECT id FROM nt WHERE a = -2147483649 OR b = -2147483649 OR c = -2147483649 ORDER BY id
+----
+
+query I
+SELECT id FROM nt WHERE a = 7.5 OR b = 7.5 OR c = 7.5 ORDER BY id
+----
+1
+
+query I
+SELECT id FROM nt WHERE a = 7.50 OR b = 7.50 OR c = 7.50 ORDER BY id
+----
+1
+
+query T
+SELECT id FROM nt WHERE a = 9223372036854775807 OR b = 9223372036854775807 OR c = 9223372036854775807 ORDER BY id
+----
+
+query I
+SELECT id FROM nt WHERE a < 2147483648 AND b > -2147483649 ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM nt WHERE b BETWEEN 2147483647 AND 9223372036854775807 ORDER BY id
+----
+2
+
+query I
+SELECT id FROM nt WHERE a BETWEEN -10 AND 10 ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE a IN (7, 2147483648, -5) ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE b IN (7, 2147483647, 2147483648) ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM nt WHERE c IN (7, -2.5, 3) ORDER BY id
+----
+3
+
+
+# Literals at the int4 and int8 borders print as written; arithmetic on them takes the literal's type.
+query IIIIII
+SELECT 2147483647, -2147483648, 2147483648, -2147483649, 9223372036854775807, -9223372036854775808
+----
+2147483647 -2147483648 2147483648 -2147483649 9223372036854775807 -9223372036854775808
+
+query IIII
+SELECT 2147483647 + 0, 2147483648 + 1, 2147483647 + 2147483647::bigint, 9223372036854775807 - 1
+----
+2147483647 2147483649 4294967294 9223372036854775806
+
+query III
+SELECT 2147483647 / 2, 2147483648 / 2, 9223372036854775807 / 3
+----
+1073741823 1073741824 3074457345618258602
+
+query II
+SELECT -2147483647 - 1, (-2147483647 - 1) + 0
+----
+-2147483648 -2147483648
+
+query RRRR
+SELECT 1.5 + 1, 2 * 1.25, 10 - 0.5, 3 + 0.0
+----
+2.5 2.50 9.5 3.0
+
+query IIR
+SELECT a + 1, b + 1, c + 1 FROM nt WHERE id = 1
+----
+8 8 8.50
+
+query IIR
+SELECT a + 1, b + 1, c + 1 FROM nt WHERE id = 3
+----
+-4 -4 -1.50
+
+query II
+SELECT a + 2147483648, a * 2147483648 FROM nt WHERE id = 2
+----
+4294967295 4611686016279904256
+
+query III
+SELECT a + b, a * b, b - a FROM nt WHERE id = 2
+----
+4294967295 4611686016279904256 1
+
+query RRR
+SELECT a + c, b - c, c * a FROM nt WHERE id = 2
+----
+2147483645.75 2147483649.25 -2684354558.75
+
+query RRR
+SELECT c + 1.5, c - 0.125, c + 7 FROM nt WHERE id = 1
+----
+9.00 7.375 14.50
+
+
+# Overflow and division by zero are errors, never NULL or a wrapped number.
+# Postgres 18: ERROR:  integer out of range
+statement error integer out of range
+SELECT 2147483647 + 1
+
+# Postgres 18: ERROR:  integer out of range
+statement error integer out of range
+SELECT 2147483647 * 2
+
+# Postgres 18: ERROR:  integer out of range
+statement error integer out of range
+SELECT -2147483647 - 2
+
+# Postgres 18: ERROR:  integer out of range
+statement error integer out of range
+SELECT (-2147483647 - 1) / -1
+
+# Postgres 18: ERROR:  bigint out of range
+statement error bigint out of range
+SELECT 9223372036854775807 + 1
+
+# Postgres 18: ERROR:  bigint out of range
+statement error bigint out of range
+SELECT 9223372036854775807 * 2
+
+# Postgres 18: ERROR:  bigint out of range
+statement error bigint out of range
+SELECT -9223372036854775807 - 2
+
+# Postgres 18: ERROR:  integer out of range
+statement error integer out of range
+SELECT a + 1 FROM nt WHERE id = 2
+
+# Postgres 18: ERROR:  integer out of range
+statement error integer out of range
+SELECT a * a FROM nt WHERE id = 2
+
+# Postgres 18: ERROR:  bigint out of range
+statement error bigint out of range
+SELECT b * b * 2 FROM nt WHERE id = 2
+
+# Postgres 18: ERROR:  division by zero
+statement error division by zero
+SELECT 1 / 0
+
+# Postgres 18: ERROR:  division by zero
+statement error division by zero
+SELECT 1 % 0
+
+# Postgres 18: ERROR:  division by zero
+statement error division by zero
+SELECT a / 0 FROM nt WHERE id = 1
+
+# Postgres 18: ERROR:  division by zero
+statement error division by zero
+SELECT b / (a - 7) FROM nt WHERE id = 1
+
+# Postgres 18: ERROR:  division by zero
+statement error division by zero
+SELECT c / (a - 7) FROM nt WHERE id = 1
+
+
+# A quoted literal beside a typed operand takes that operand's type; a bad one is an error.
+query I
+SELECT id FROM nt WHERE a = '7'
+----
+1
+
+query I
+SELECT id FROM nt WHERE '7' = a
+----
+1
+
+query I
+SELECT id FROM nt WHERE b = '2147483648'
+----
+2
+
+query I
+SELECT id FROM nt WHERE c = '7.5'
+----
+1
+
+query I
+SELECT id FROM nt WHERE a < '10' ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE f = 'true'
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE f = 'f'
+----
+2
+
+query I
+SELECT id FROM nt WHERE dt = '2024-03-02'
+----
+2
+
+query I
+SELECT id FROM nt WHERE dt >= '2024-03-02' ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM nt WHERE s = '42'
+----
+2
+
+query IIR
+SELECT '7' + 1, 1 + '7', '1.5' + 1.5
+----
+8 8 3.0
+
+query I
+SELECT a + '3' FROM nt WHERE id = 1
+----
+10
+
+query I
+SELECT id FROM nt WHERE a IN ('7', '-5') ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM nt WHERE a BETWEEN '-6' AND '7' ORDER BY id
+----
+1
+3
+
+# Postgres 18: ERROR:  invalid input syntax for type integer: "a"
+statement error invalid input syntax for type integer
+SELECT 1 = 'a'
+
+# Postgres 18: ERROR:  value "2147483648" is out of range for type integer
+statement error out of range
+SELECT '2147483648' + 1
+
+# Postgres 18: ERROR:  invalid input syntax for type integer: "x"
+statement error invalid input syntax for type integer
+SELECT id FROM nt WHERE a = 'x'
+
+# Postgres 18: ERROR:  invalid input syntax for type bigint: "1.5"
+statement error invalid input syntax for type bigint
+SELECT id FROM nt WHERE b = '1.5'
+
+# Postgres 18: ERROR:  value "2147483648" is out of range for type integer
+statement error out of range
+SELECT id FROM nt WHERE a = '2147483648'
+
+# Postgres 18: ERROR:  invalid input syntax for type boolean: "maybe"
+statement error invalid input syntax for type boolean
+SELECT id FROM nt WHERE f = 'maybe'
+
+# Postgres 18: ERROR:  invalid input syntax for type date: "notadate"
+statement error (?i)invalid.*date
+SELECT id FROM nt WHERE dt = 'notadate'
+
+# Postgres 18: ERROR:  operator does not exist: character varying = integer
+statement error operator does not exist
+SELECT id FROM nt WHERE s = 1
+
+# Postgres 18: ERROR:  operator does not exist: integer = character varying
+statement error operator does not exist
+SELECT id FROM nt WHERE 1 = s
+
+# Postgres 18: ERROR:  operator does not exist: character varying < integer
+statement error operator does not exist
+SELECT id FROM nt WHERE s < 7
+
+# Postgres 18: ERROR:  operator does not exist: integer = boolean
+statement error operator does not exist
+SELECT id FROM nt WHERE a = f
+
+# Postgres 18: ERROR:  operator does not exist: date = integer
+statement error operator does not exist
+SELECT id FROM nt WHERE dt = 5
+
+# Postgres 18: ERROR:  operator does not exist: integer + character varying
+statement error operator does not exist
+SELECT a + s FROM nt
+
+# Postgres 18: ERROR:  operator does not exist: integer + boolean
+statement error operator does not exist
+SELECT a + f FROM nt
+
+
+# CASE branches and COALESCE meet in the higher type.
+query II
+SELECT id, CASE WHEN a > 0 THEN a ELSE b END FROM nt WHERE id IN (1, 3) ORDER BY id
+----
+1 7
+3 -5
+
+query II
+SELECT id, CASE WHEN id = 1 THEN a WHEN id = 2 THEN b ELSE 0 END FROM nt WHERE id < 4 ORDER BY id
+----
+1 7
+2 2147483648
+3 0
+
+query IR
+SELECT id, CASE WHEN id = 1 THEN a ELSE c END FROM nt WHERE id IN (2, 3) ORDER BY id
+----
+2 -1.25
+3 -2.50
+
+query II
+SELECT id, CASE WHEN id = 1 THEN 1 ELSE 2147483648 END FROM nt WHERE id < 3 ORDER BY id
+----
+1 1
+2 2147483648
+
+query III
+SELECT id, COALESCE(a, b), COALESCE(b, a) FROM nt ORDER BY id
+----
+1 7 7
+2 2147483647 2147483648
+3 -5 -5
+4 NULL NULL
+
+query II
+SELECT id, COALESCE(a, 1) + COALESCE(b, 2) FROM nt ORDER BY id
+----
+1 14
+2 4294967295
+3 -10
+4 3
+
+query IR
+SELECT id, COALESCE(c, a) FROM nt WHERE id IN (2, 3) ORDER BY id
+----
+2 -1.25
+3 -2.50
+
+
+# Aggregates: sum(int4) and count are bigint; sums add in the wider type without wrapping.
+query IIIII
+SELECT sum(a), count(a), count(*), min(a), max(a) FROM nt
+----
+2147483649 3 4 -5 2147483647
+
+query III
+SELECT sum(b), min(b), max(b) FROM nt
+----
+2147483650 -5 2147483648
+
+query I
+SELECT sum(a + 1) FROM nt WHERE id IN (1, 3)
+----
+4
+
+query I
+SELECT sum(a * b) FROM nt WHERE id IN (1, 3)
+----
+74
+
+query II
+SELECT sum(a) + sum(b), sum(a) * 2 FROM nt
+----
+4294967299 4294967298
+
+query RR
+SELECT sum(c), sum(c + a) FROM nt
+----
+3.75 2147483652.75
+
+
+# INSERT and UPDATE convert the value to the column's type; a value that does not fit is an error.
+statement ok
+CREATE TABLE cv (id INT PRIMARY KEY, a INT, b BIGINT, c DECIMAL(5,2))
+
+statement ok
+INSERT INTO cv VALUES (1, 5, 5, 5)
+
+statement ok
+INSERT INTO cv VALUES (2, 2147483647, 2147483648, 999.99)
+
+statement ok
+INSERT INTO cv VALUES (3, '12', '13', '14.5')
+
+query IIIR
+SELECT id, a, b, c FROM cv ORDER BY id
+----
+1 5 5 5.00
+2 2147483647 2147483648 999.99
+3 12 13 14.50
+
+# Postgres 18: ERROR:  integer out of range
+statement error out of range
+INSERT INTO cv VALUES (4, 2147483648, 1, 1)
+
+# Postgres 18: ERROR:  bigint out of range
+statement error out of range
+INSERT INTO cv VALUES (4, 1, 9223372036854775808, 1)
+
+# Postgres 18: ERROR:  numeric field overflow
+statement error numeric field overflow
+INSERT INTO cv VALUES (4, 1, 1, 1000)
+
+# Postgres 18: ERROR:  numeric field overflow
+statement error numeric field overflow
+INSERT INTO cv VALUES (4, 1, 1, 999.995)
+
+# Postgres 18: ERROR:  invalid input syntax for type integer: "x"
+statement error invalid input syntax for type integer
+INSERT INTO cv VALUES (4, 'x', 1, 1)
+
+statement ok
+UPDATE cv SET a = b + 1 WHERE id = 1
+
+query II
+SELECT id, a FROM cv WHERE id = 1
+----
+1 6
+
+statement ok
+UPDATE cv SET b = b * 1000000000 WHERE id = 1
+
+query II
+SELECT id, b FROM cv WHERE id = 1
+----
+1 5000000000
+
+# Postgres 18: ERROR:  integer out of range
+statement error out of range
+UPDATE cv SET a = b WHERE id = 1
+
+# Postgres 18: ERROR:  integer out of range
+statement error integer out of range
+UPDATE cv SET a = a * 2147483647 WHERE id = 2
+
+# Postgres 18: ERROR:  numeric field overflow
+statement error numeric field overflow
+UPDATE cv SET c = a * 1000 WHERE id = 1
+
+statement ok
+UPDATE cv SET c = a + 1 WHERE id = 1
+
+statement ok
+UPDATE cv SET a = 3 WHERE id = 3
+
+statement ok
+UPDATE cv SET a = '4', c = '1.5' WHERE id = 3
+
+query IIIR
+SELECT id, a, b, c FROM cv ORDER BY id
+----
+1 6 5000000000 7.00
+2 2147483647 2147483648 999.99
+3 4 13 1.50
+
+# Postgres 18: ERROR:  invalid input syntax for type integer: "x"
+statement error invalid input syntax for type integer
+UPDATE cv SET a = 'x' WHERE id = 1
+
+
+# Q-104: INT against BIGINT joins and compares as integers.
+statement ok
+CREATE TABLE j4 (id INT PRIMARY KEY, k INT)
+
+statement ok
+CREATE TABLE j8 (id INT PRIMARY KEY, k BIGINT)
+
+statement ok
+INSERT INTO j4 VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+INSERT INTO j8 VALUES (1, 20), (2, 30), (3, 40000000000)
+
+query II
+SELECT j4.id, j8.id FROM j4 JOIN j8 ON j4.k = j8.k ORDER BY j4.id
+----
+2 1
+3 2
+
+query II
+SELECT j4.id, j8.id FROM j8 JOIN j4 ON j8.k = j4.k ORDER BY j4.id
+----
+2 1
+3 2
+
+query II
+SELECT j4.id, j8.id FROM j4 JOIN j8 ON j4.k < j8.k ORDER BY j4.id, j8.id
+----
+1 1
+1 2
+1 3
+2 2
+2 3
+3 3
+
+query II
+SELECT j4.id, j8.id FROM j4 LEFT JOIN j8 ON j4.k = j8.k ORDER BY j4.id
+----
+1 NULL
+2 1
+3 2
+
+query II
+SELECT j4.id, j8.id FROM j4 JOIN j8 ON j4.id = j8.id ORDER BY j4.id
+----
+1 1
+2 2
+3 3
+
+query II
+SELECT j4.id, j8.id FROM j4 JOIN j8 ON j4.k = j8.k + 10 ORDER BY j4.id
+----
+3 1
+
+query I
+SELECT j4.k * j8.k FROM j4 JOIN j8 ON j4.id = j8.id ORDER BY j4.id
+----
+200
+600
+1200000000000
+
+query II
+SELECT j8.k * j4.k, j8.k + j4.k FROM j4 JOIN j8 ON j4.id = j8.id WHERE j4.id < 3 ORDER BY j4.id
+----
+200 30
+600 50
+
+query I
+SELECT sum(j4.k * j8.k) FROM j4 JOIN j8 ON j4.id = j8.id WHERE j4.id < 3
+----
+800
+
+query I
+SELECT j4.id FROM j4 WHERE j4.k IN (SELECT k FROM j8) ORDER BY j4.id
+----
+2
+3
+
+query I
+SELECT j8.id FROM j8 WHERE j8.k IN (SELECT k FROM j4) ORDER BY j8.id
+----
+1
+2
+
+query II
+SELECT x.v, j4.id FROM (SELECT k AS v FROM j8) x JOIN j4 ON x.v = j4.k ORDER BY j4.id
+----
+20 2
+30 3
+
+query I
+SELECT j4.id FROM j4 JOIN (SELECT 20 AS v) x ON x.v = j4.k
+----
+2
+
+
+# Q-104 item 3: an UPDATE over mixed widths stores the sum, not NULL.
+statement ok
+CREATE TABLE zt (id INT PRIMARY KEY, n INT, b BIGINT, amount INT, flag BOOLEAN)
+
+statement ok
+INSERT INTO zt VALUES (1, 7, 7, 150, FALSE), (2, 0, 50, 50, TRUE)
+
+statement ok
+UPDATE zt SET n = b + 1 WHERE id = 1
+
+statement ok
+UPDATE zt SET n = COALESCE(n, b) + b WHERE id = 2
+
+query II
+SELECT id, n FROM zt ORDER BY id
+----
+1 8
+2 50
+
+
+# Q-105: a quoted literal is resolved to the other side's type.
+query I
+SELECT id FROM zt WHERE flag = 'true'
+----
+2
+
+query I
+SELECT id FROM zt WHERE flag = 'false'
+----
+1
+
+query I
+SELECT id FROM zt WHERE flag <> 'true' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM zt WHERE amount = '150'
+----
+1
+
+statement ok
+UPDATE zt SET flag = (amount > 100) = true WHERE id = 1
+
+statement ok
+UPDATE zt SET flag = (amount > 100) = 'true' WHERE id = 2
+
+query II
+SELECT id, CASE WHEN flag = true THEN 1 ELSE 0 END FROM zt ORDER BY id
+----
+1 1
+2 0
+
+# Postgres 18: ERROR:  operator does not exist: boolean = integer
+statement error operator does not exist
+SELECT id FROM zt WHERE flag = 1
+
+# Postgres 18: ERROR:  operator does not exist: integer = boolean
+statement error operator does not exist
+SELECT id FROM zt WHERE amount = flag
+
+
+# Review round 1: unary minus, outer columns, EXISTS select list, IN lists, exact quoted literals.
+statement ok
+CREATE TABLE ng (id INT PRIMARY KEY, a INT, b BIGINT, c DECIMAL(10,2), q INT)
+
+statement ok
+INSERT INTO ng VALUES (1, 7, 7, 7.50, 0), (2, 5, 5, -2.50, 4)
+
+query III
+SELECT -(1 + 2), - 5, -(2147483647)
+----
+-3 -5 -2147483647
+
+query IIIRII
+SELECT id, -a, -b, -c, -(a + 1), -(b * 2) FROM ng ORDER BY id
+----
+1 -7 -7 -7.50 -8 -14
+2 -5 -5 2.50 -6 -10
+
+query II
+SELECT - (-2147483648), -(-5)
+----
+2147483648 5
+
+# Postgres 18: ERROR:  integer out of range
+statement error integer out of range
+SELECT -(-2147483647 - 1)
+
+statement ok
+CREATE TABLE ngu (id INT PRIMARY KEY, a INT, b BIGINT, c DECIMAL(6,2))
+
+statement ok
+INSERT INTO ngu VALUES (1, 7, 7, 7.50), (2, -2147483648, -9223372036854775807, -1.25)
+
+statement ok
+UPDATE ngu SET a = -a, b = -b, c = -c WHERE id = 1
+
+query IIIR
+SELECT id, a, b, c FROM ngu WHERE id = 1
+----
+1 -7 -7 -7.50
+
+# Postgres 18: ERROR:  integer out of range
+statement error integer out of range
+UPDATE ngu SET a = -a WHERE id = 2
+
+query II
+SELECT id, a FROM ngu WHERE id = 2
+----
+2 -2147483648
+
+statement ok
+CREATE TABLE ob (id BIGINT PRIMARY KEY)
+
+statement ok
+CREATE TABLE oi (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO ob VALUES (1), (2)
+
+statement ok
+INSERT INTO oi VALUES (1), (2)
+
+query I
+SELECT o.id FROM ob o WHERE EXISTS (SELECT 1 FROM ob i WHERE i.id = o.id + 1) ORDER BY o.id
+----
+1
+
+query I
+SELECT o.id FROM oi o WHERE EXISTS (SELECT 1 FROM ob i WHERE i.id = o.id + 1) ORDER BY o.id
+----
+1
+
+query I
+SELECT o.id FROM ob o WHERE EXISTS (SELECT 1 FROM oi i WHERE i.id = o.id + 1) ORDER BY o.id
+----
+1
+
+query I
+SELECT o.id FROM ob o WHERE NOT EXISTS (SELECT 1 FROM oi i WHERE i.id = o.id * 2) ORDER BY o.id
+----
+2
+
+query I
+SELECT o.id FROM ob o WHERE o.id + 1 = (SELECT MAX(i.id) FROM ob i WHERE i.id <= o.id + 1) ORDER BY o.id
+----
+1
+
+query I
+SELECT o.id FROM ob o WHERE (SELECT MAX(i.id) FROM oi i WHERE i.id = o.id + 1) = 2 ORDER BY o.id
+----
+1
+
+query I
+SELECT o.id FROM oi o WHERE (SELECT MAX(i.id) FROM ob i WHERE i.id = o.id + 1) = 2 ORDER BY o.id
+----
+1
+
+query I
+SELECT id FROM ng WHERE EXISTS (SELECT 10 / q FROM ng) ORDER BY id
+----
+1
+2
+
+query T
+SELECT id FROM ng WHERE NOT EXISTS (SELECT 10 / q FROM ng) ORDER BY id
+----
+
+# Postgres 18: ERROR:  division by zero
+statement error division by zero
+SELECT id FROM ng WHERE a IN (SELECT 10 / q FROM ng)
+
+query I
+SELECT id FROM ng WHERE a IN (7, 2147483648, '2147483648') ORDER BY id
+----
+1
+
+query I
+SELECT id FROM ng WHERE a IN ('7', 2147483648) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM ng WHERE b IN ('5', '2147483648', 9223372036854775807) ORDER BY id
+----
+2
+
+query I
+SELECT id FROM ng WHERE c IN (7.5, '-2.500', 1) ORDER BY id
+----
+1
+2
+
+# Postgres 18: ERROR:  invalid input syntax for type bigint: "x"
+statement error invalid input syntax for type bigint
+SELECT id FROM ng WHERE a IN (7, 2147483648, 'x')
+
+query T
+SELECT id FROM ng WHERE c = 7.504 ORDER BY id
+----
+
+query T
+SELECT id FROM ng WHERE c = '7.504' ORDER BY id
+----
+
+query I
+SELECT id FROM ng WHERE c = '7.500' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM ng WHERE c < '7.504' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM ng WHERE b <> '7' ORDER BY id
+----
+2
+
+
+# Review round 1, one step past: places that assumed every integer is an int8.
+statement ok
+CREATE TABLE ps (id INT PRIMARY KEY, a INT, b BIGINT, s VARCHAR(12), d DATE)
+
+statement ok
+INSERT INTO ps VALUES (1, 2, 3, 'abcdefgh', DATE '2024-03-30'), (2, 5, 1, 'xyzuv', DATE '2024-01-31'), (3, 9, 9, NULL, NULL)
+
+query IT
+SELECT id, substring(s, a, 3) FROM ps ORDER BY id
+----
+1 bcd
+2 v
+3 NULL
+
+query IT
+SELECT id, substring(s, a) FROM ps ORDER BY id
+----
+1 bcdefgh
+2 v
+3 NULL
+
+query I
+SELECT id FROM ps WHERE a BETWEEN 2 AND 5000000000 ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM ps WHERE b BETWEEN 1 AND a ORDER BY id
+----
+2
+3
+
+query II
+SELECT a, b FROM ps ORDER BY 2, 1
+----
+5 1
+2 3
+9 9
+
+query II
+SELECT a, count(*) FROM ps GROUP BY 1 ORDER BY 1
+----
+2 1
+5 1
+9 1
+
+query I
+SELECT id FROM ps ORDER BY id LIMIT 2
+----
+1
+2
+
+query IIII
+SELECT count(a), count(b), count(*), count(s) FROM ps
+----
+3 3 3 2
+
+query IIIIR
+SELECT sum(a), sum(b), min(a), max(b), CAST(avg(a) AS DECIMAL(10,2)) FROM ps
+----
+16 13 2 9 5.33
+
+query II
+SELECT sum(a + b), sum(a * 2) FROM ps
+----
+29 32
+
+# Postgres 18: ERROR:  integer out of range
+statement error out of range
+SELECT sum(a * 1000000000) FROM ps
+
+query III
+SELECT coalesce(NULL, 1), coalesce(NULL, 3000000000), CASE WHEN a > 3 THEN 1 ELSE 3000000000 END FROM ps ORDER BY id
+----
+1 3000000000 3000000000
+1 3000000000 1
+1 3000000000 1
+
+query II
+SELECT id, CASE WHEN a > 3 THEN a ELSE b END FROM ps ORDER BY id
+----
+1 3
+2 5
+3 9
+
+query IIII
+SELECT a % 2, b % 2, a / 2, b / 2 FROM ps ORDER BY id
+----
+0 1 1 1
+1 1 2 0
+1 1 4 4
+

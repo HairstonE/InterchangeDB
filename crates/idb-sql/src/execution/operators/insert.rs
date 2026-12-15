@@ -16,6 +16,7 @@ use crate::catalog::Schema;
 use crate::common::Result;
 use crate::execution::{count_result_schema, Executor, Tuple};
 use crate::layout::DataLayout;
+use crate::sql::ir::cast::cast_fault_pending;
 use crate::storage::StorageEngine;
 use crate::table::Table;
 use crate::types::Value;
@@ -43,7 +44,17 @@ impl<E: StorageEngine + 'static, L: DataLayout> Executor for Insert<E, L> {
         if self.done {
             return Ok(None);
         }
+        // The planner raised any fault of the VALUES before building this
+        // operator: a fault never reaches storage (DB-01b D3).
+        assert!(
+            !cast_fault_pending(),
+            "a cast fault is pending at INSERT's write"
+        );
         let rows = self.rows.take().unwrap_or_default();
+        // Every row passes the table's checks before the first is written.
+        for row in &rows {
+            self.table.check_row(row)?;
+        }
         let mut count: i64 = 0;
         for row in rows {
             self.table.insert(&row)?;

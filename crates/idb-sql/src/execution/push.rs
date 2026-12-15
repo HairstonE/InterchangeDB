@@ -83,6 +83,15 @@ pub(crate) trait Source {
     fn run(&mut self) -> Result<()>;
 }
 
+/// A source that produces nothing, for a plan that needs no row (LIMIT 0).
+struct NoRows;
+
+impl Source for NoRows {
+    fn run(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Root sink: appends every pushed tuple to a shared buffer the driver reads
 /// once the source has run to completion.
 struct Collector {
@@ -373,7 +382,15 @@ where
                 remaining: *max_rows,
                 out,
             });
-            build_push(input, sink, engine, catalog)
+            let (source, schema) = build_push(input, sink, engine, catalog)?;
+            // LIMIT 0 pulls no row in Volcano. A push source computes a row
+            // BEFORE the limit sink sees it, so a row that divides by zero
+            // would fail a statement that needs no row. Build the plan (the
+            // schema and build-time checks still apply) but never run it.
+            if *max_rows == 0 {
+                return Ok((Box::new(NoRows), schema));
+            }
+            Ok((source, schema))
         }
         PhysOp::Projection { input, cols } => {
             let sink = Box::new(ProjectionSink {

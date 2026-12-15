@@ -24,7 +24,7 @@ use crate::catalog::Schema;
 use crate::common::Result;
 use crate::execution::{count_result_schema, Executor, Tuple};
 use crate::layout::DataLayout;
-use crate::sql::ir::cast::take_cast_fault;
+use crate::sql::ir::cast::{cast_fault_pending, take_cast_fault};
 use crate::storage::StorageEngine;
 use crate::table::Table;
 use crate::types::Value;
@@ -90,6 +90,14 @@ impl<E: StorageEngine + 'static, L: DataLayout> Executor for Update<E, L> {
         // A cast error raised while reading must leave the table untouched.
         if let Some(fault) = take_cast_fault() {
             return Err(fault);
+        }
+        assert!(
+            !cast_fault_pending(),
+            "a cast fault is pending at UPDATE's write"
+        );
+        // Every staged row passes the table's checks before the first write.
+        for (_, changes) in &staged {
+            self.table.check_columns(changes)?;
         }
         // WRITE phase: the child is fully drained; apply the staged
         // mutations. Nothing below reads through the access path again.

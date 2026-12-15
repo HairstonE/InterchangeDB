@@ -1090,8 +1090,9 @@ fn columns_in_expr(expr: &Expression, out: &mut Vec<usize>) {
         // names no outer-tuple column, so it contributes nothing.
         Expression::Literal(_)
         | Expression::Parameter(_)
+        | Expression::TypedParameter { .. }
         | Expression::SubqueryResult(_)
-        | Expression::OuterRef(_) => {}
+        | Expression::OuterRef { .. } => {}
         // A correlated scalar (H4c) references exactly its `outer_cols` in the
         // outer tuple — report them so the conjunct routes correctly.
         Expression::CorrelatedScalar { outer_cols, .. } => out.extend_from_slice(outer_cols),
@@ -1422,10 +1423,11 @@ fn shift_expr(expr: Expression, delta: isize) -> Expression {
         }
         lit_or_param @ (Expression::Literal(_)
         | Expression::Parameter(_)
+        | Expression::TypedParameter { .. }
         | Expression::SubqueryResult(_)
         // `OuterRef(k)` is a positional index into the outer form's `outer_cols`,
         // NOT a tuple index in this coordinate space — never shifted.
-        | Expression::OuterRef(_)) => lit_or_param,
+        | Expression::OuterRef { .. }) => lit_or_param,
         // A correlated scalar's `outer_cols` ARE outer-tuple indices — shift them
         // like `Column`s when the whole predicate is rebased.
         Expression::CorrelatedScalar {
@@ -1571,6 +1573,11 @@ where
         .into_iter()
         .map(|row| row.into_iter().map(|e| e.compile()(&Vec::new())).collect())
         .collect();
+    // A value that failed to convert evaluated to NULL and parked its error;
+    // raise it now, before the `Insert` operator writes a row (DB-01b D3).
+    if let Some(fault) = crate::sql::ir::cast::take_cast_fault() {
+        return Err(fault);
+    }
     // Validate the table exists at plan time (the builder would also catch a
     // missing table, but this preserves the plan-time error the prior
     // table-construction had).

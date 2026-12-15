@@ -126,8 +126,9 @@ impl ColumnRemap {
             // `OuterRef` reaching here is left unchanged.
             Expression::Literal(_)
             | Expression::Parameter(_)
+            | Expression::TypedParameter { .. }
             | Expression::SubqueryResult(_)
-            | Expression::OuterRef(_) => expr,
+            | Expression::OuterRef { .. } => expr,
             // Remap a correlated scalar's `outer_cols` (they index the join tuple
             // the reorder permutes); the subquery slot + inner template are
             // untouched — the template carries only positional `OuterRef`s.

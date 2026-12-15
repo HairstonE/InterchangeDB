@@ -36,8 +36,9 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{Error, Result};
-use crate::sql::binder::align_target;
+use crate::sql::binder::{adopt, align_target, read_quoted_numbers};
 use crate::sql::ir::cast::cast_value;
+use crate::sql::ir::cast::Context;
 use crate::sql::ir::expr::{expr_contains_correlated, BinaryOp, Expression};
 use crate::types::{ColumnType, Decimal, Value};
 
@@ -345,13 +346,11 @@ fn lookup(name: &str) -> Option<&'static FunctionDef> {
 
 /// Bind `name(args)`: resolve the name, check the argument count and types
 /// against the table, and build the expression. `column_types` types the
-/// column references inside `args`; `outer_types[k]` is the real type of
-/// `OuterRef(k)` (a correlated column).
+/// column references inside `args` (an outer column carries its own type).
 pub fn bind_call(
     name: &str,
     args: Vec<Expression>,
     column_types: &[ColumnType],
-    outer_types: &[Option<ColumnType>],
 ) -> Result<Expression> {
     let Some(def) = lookup(name) else {
         return Err(Error::SqlParse(format!(
@@ -359,13 +358,33 @@ pub fn bind_call(
         )));
     };
     let fail = |why: &str| Error::SqlParse(format!("binder: function {}: {why}", def.name()));
-    let mut types: Vec<Option<ColumnType>> = Vec::with_capacity(args.len());
-    for arg in &args {
-        types.push(match arg {
-            Expression::OuterRef(k) => outer_types.get(*k).copied().flatten(),
-            other => other.column_type(column_types),
-        });
+    let unified = matches!(def.returns, Returns::Unified);
+    let mut args = args;
+    if unified {
+        let mut operands: Vec<&mut Expression> = args.iter_mut().collect();
+        read_quoted_numbers(column_types, &mut operands)?;
     }
+    // A quoted literal or a parameter beside typed arguments of a unifying
+    // function (`COALESCE(a, '5')`, `COALESCE(a, $1)`) has no type of its own:
+    // it takes the common type below (DB-01b, `cast::type_untyped`). Without a
+    // typed argument a quoted literal stays text, as in Postgres.
+    let untyped = |arg: &Expression| {
+        matches!(
+            arg,
+            Expression::Literal(Value::Varchar(_)) | Expression::Parameter(_)
+        )
+    };
+    let any_typed = args
+        .iter()
+        .any(|arg| !untyped(arg) && arg.column_type(column_types).is_some());
+    let is_untyped = |arg: &Expression| unified && any_typed && untyped(arg);
+    let mut types: Vec<Option<ColumnType>> = args
+        .iter()
+        .map(|arg| match is_untyped(arg) {
+            true => None,
+            false => arg.column_type(column_types),
+        })
+        .collect();
     // A correlated expression whose type is unknown must not be cast to a type
     // derived from the other arguments (that would convert it wrongly).
     for (arg, ty) in args.iter().zip(&types) {
@@ -381,7 +400,10 @@ pub fn bind_call(
     for (arg, ty) in args.iter().zip(&types) {
         let arrives_later = matches!(
             arg,
-            Expression::Literal(_) | Expression::Parameter(_) | Expression::SubqueryResult(_)
+            Expression::Literal(_)
+                | Expression::Parameter(_)
+                | Expression::TypedParameter { .. }
+                | Expression::SubqueryResult(_)
         );
         if ty.is_none() && !arrives_later {
             return Err(fail(
@@ -389,8 +411,6 @@ pub fn bind_call(
             ));
         }
     }
-    let unified = matches!(def.returns, Returns::Unified);
-    let mut args = args;
     if unified {
         // An integer literal takes the type of the typed arguments when the
         // value fits, as it does beside an operator.
@@ -417,8 +437,9 @@ pub fn bind_call(
     // type (a parameter, a subquery) is cast to it, and so is every argument
     // of another type, HERE, so the value a call returns has exactly the bound
     // type at run time, also when another argument is NULL, and a CHAR and a
-    // VARCHAR become one text type. A cast of NULL is NULL. An outer column is
-    // always cast, so the call's type can be recomputed from the cast.
+    // VARCHAR become one text type. A cast of NULL is NULL. A quoted literal
+    // or a parameter takes the type through `adopt` instead, which converts
+    // exactly or fails rather than rounding as a cast does.
     let Some(to) = result.filter(|_| unified) else {
         if unified && matches!(def.kinds[0], Kind::Numeric) {
             return Err(fail("no argument has a known type; add a CAST"));
@@ -429,13 +450,14 @@ pub fn bind_call(
         .into_iter()
         .zip(&types)
         .map(|(arg, ty)| match ty {
-            Some(ty) if *ty == to && !matches!(arg, Expression::OuterRef(_)) => arg,
-            _ => Expression::Cast {
+            _ if is_untyped(&arg) => adopt(arg, to, Context::Unify),
+            Some(ty) if *ty == to => Ok(arg),
+            _ => Ok(Expression::Cast {
                 input: Box::new(arg),
                 to,
-            },
+            }),
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     Ok(Expression::Function { id: def.id, args })
 }
 
@@ -513,7 +535,7 @@ pub fn result_type(
 /// The type two values of types `a` and `b` meet in: integers widen to
 /// BIGINT, integers and decimals to a decimal of the larger scale, text to
 /// VARCHAR; other types only match themselves.
-fn unify(a: ColumnType, b: ColumnType) -> Option<ColumnType> {
+pub(crate) fn unify(a: ColumnType, b: ColumnType) -> Option<ColumnType> {
     use ColumnType::*;
     match (a, b) {
         (x, y) if x == y => Some(x),
@@ -558,11 +580,11 @@ fn too_long(name: &str) -> Error {
     ))
 }
 
-fn out_of_range(type_name: &str) -> Error {
+pub(crate) fn out_of_range(type_name: &str) -> Error {
     Error::NumericOverflow(format!("{type_name} out of range"))
 }
 
-fn division_by_zero() -> Error {
+pub(crate) fn division_by_zero() -> Error {
     Error::DecimalArithmetic("division by zero".into())
 }
 

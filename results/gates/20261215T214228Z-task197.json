@@ -1,0 +1,243 @@
+{
+  "task": 197,
+  "message": "DB-01b: one number type rule with Postgres promotion, exact conversions, and a differential test",
+  "parent": "9f9baa0d59a64816048b6d0db939128a546e2aac",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/execution/operators/delete.rs",
+    "crates/idb-sql/src/execution/operators/insert.rs",
+    "crates/idb-sql/src/execution/operators/update.rs",
+    "crates/idb-sql/src/execution/push.rs",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/ir/cast.rs",
+    "crates/idb-sql/src/sql/ir/expr.rs",
+    "crates/idb-sql/src/sql/ir/function.rs",
+    "crates/idb-sql/src/sql/ir/logical.rs",
+    "crates/idb-sql/src/sql/optimizer/column_map.rs",
+    "crates/idb-sql/src/sql/planner.rs",
+    "crates/idb-sql/src/table/mod.rs",
+    "src/session.rs",
+    "tests/it/cte_recursive_test.rs",
+    "tests/it/main.rs",
+    "tests/it/number_types_differential_test.rs",
+    "tests/it/number_types_test.rs",
+    "tests/it/slt.rs",
+    "tests/slt/cast.slt",
+    "tests/slt/computed_select.slt",
+    "tests/slt/functions.slt",
+    "tests/slt/number_types.slt",
+    "tests/slt/scalar.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 875.2,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.3,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 33.8,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1871.2,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1042.7,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 655.9,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 4481.7,
+  "started_at": "2026-12-15T21:42:28Z",
+  "finished_at": "2026-12-15T22:57:10Z",
+  "diff_stat": {
+    "files": 23,
+    "insertions": 4792,
+    "deletions": 303
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T21:26:34+00:00",
+      "to": "2026-12-15T22:57:10+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 50,
+          "output": 14018,
+          "cache_write_5m": 0,
+          "cache_write_1h": 28291,
+          "cache_read": 3755288,
+          "responses": 19,
+          "usd": 1.7648336
+        },
+        "claude-sonnet-5-5": {
+          "input": 160,
+          "output": 46327,
+          "cache_write_5m": 168675,
+          "cache_write_1h": 0,
+          "cache_read": 9773330,
+          "responses": 80,
+          "usd": 1.8626105
+        },
+        "claude-opus-5-5": {
+          "input": 30,
+          "output": 4302,
+          "cache_write_5m": 331688,
+          "cache_write_1h": 0,
+          "cache_read": 3883090,
+          "responses": 13,
+          "usd": 2.521218
+        }
+      },
+      "usd": 6.1486621
+    },
+    "droid": {
+      "runs": 2,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 188565,
+          "output": 69911,
+          "cache_write_5m": 0,
+          "cache_write_1h": 0,
+          "cache_read": 3716608,
+          "runs": 2,
+          "factory_credits": 1091753,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1091753
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 6.1486621,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/ir/cast.rs",
+        "line": 205,
+        "summary": "decimal_from_text_exact refuses a quoted numeric with more than DECIMAL_TEXT_DIGITS_MAX (36) written digits even when trailing zeros make it exactly representable",
+        "failure_scenario": "SELECT 7.5 = '7.50000000000000000000000000000000000000000' (41 fraction digits): parse_decimal_text cuts the fraction to 35 digits, so written_scale (41) != scale (35) and the statement errors 'more digits than this engine's numeric holds exactly'; Postgres 18 returns true. Before this change the same comparison silently matched nothing (UNKNOWN), so this is a loud refusal replacing a silent wrong answer, not a regression to a wrong result."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/ir/cast.rs",
+        "line": 176,
+        "summary": "assign_text counts VARCHAR(n)/CHAR(n) limits in bytes, so multibyte text that fits Postgres's character count is refused (matches the pre-existing byte-based table bounds check)",
+        "failure_scenario": "INSERT INTO t(v VARCHAR(3)) VALUES ('ab\u00e9'): the value is 4 bytes, so the statement errors 'value too long for type character varying(3)'; Postgres 18 counts 3 characters and stores it. The old INSERT path failed the same way at the table check (also byte-based), so the divergence from Postgres is pre-existing engine semantics, only surfaced earlier now."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 3514,
+        "summary": "promote_operands casts the integer side to Decimal(precision 18, scale) for ADD/SUB, so an int8 column near i64::MAX added to a numeric errors on i64-mantissa overflow where Postgres returns the exact sum",
+        "failure_scenario": "SELECT b + c FROM t with b BIGINT = 9223372036854775807 and c DECIMAL(10,2) = 0.01: the binder inserts Cast(b AS DECIMAL(18,2)) whose mantissa 9.2e20 overflows i64, raising an out-of-range error at run time; Postgres returns 9223372036854775807.01. Before this change the same statement silently returned NULL, so this is a loud refusal replacing a silent wrong answer."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/ir/cast.rs",
+        "line": 446,
+        "summary": "parse_decimal_text rejects scientific-notation quoted numerics, so '1e5' beside a numeric operand or inserted into a numeric column is an invalid-input error where Postgres accepts it",
+        "failure_scenario": "INSERT INTO t(c DECIMAL(10,2)) VALUES ('1e5'), or SELECT dec_col = '1e5': 'e' fails the digit check, raising 'invalid input syntax for type numeric'; Postgres 18 reads it as 100000. The compare form previously produced a silent UNKNOWN (no matching rows), so this is a loud refusal replacing a silent wrong answer."
+      }
+    ],
+    "droid_file": "results/droid/20261215T214229Z-task197-review.json",
+    "factory_credits": 878264
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      197
+    ],
+    "tested_tree": "eaa9a420da7c727a5858f6dafa90474054aa3e12",
+    "position": 1
+  }
+}

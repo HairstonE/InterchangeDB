@@ -299,10 +299,7 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
     /// validation runs first; nullability is *not* re-checked (the existing
     /// row already passed it; partial update doesn't reset that invariant).
     pub fn update_columns(&self, pk_values: &[Value], changes: &[(usize, Value)]) -> Result<()> {
-        for (col_idx, new_val) in changes {
-            check_type_compat_one(&self.schema, *col_idx, new_val)?;
-            check_value_bounds_one(&self.schema, *col_idx, new_val)?;
-        }
+        self.check_columns(changes)?;
         let pk_encoded = self.encode_pk_components(pk_values)?;
         self.engine
             .lock_for_write(&self.row_lock_key(&pk_encoded))?;
@@ -408,6 +405,23 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
     /// Schema accessor.
     pub fn schema(&self) -> &Schema {
         &self.schema
+    }
+
+    /// The checks `insert` runs on `values`, without writing: a multi-row
+    /// INSERT runs them on every row before its first write (DB-01b D3), so
+    /// a bad later row cannot leave an earlier one written.
+    pub fn check_row(&self, values: &[Value]) -> Result<()> {
+        self.validate_and_default(values).map(|_| ())
+    }
+
+    /// The per-column checks `update_columns` runs, without writing: UPDATE
+    /// runs them on every staged row before its first write (DB-01b D3).
+    pub fn check_columns(&self, changes: &[(usize, Value)]) -> Result<()> {
+        for (col_idx, new_val) in changes {
+            check_type_compat_one(&self.schema, *col_idx, new_val)?;
+            check_value_bounds_one(&self.schema, *col_idx, new_val)?;
+        }
+        Ok(())
     }
 
     // ---- private helpers --------------------------------------------------

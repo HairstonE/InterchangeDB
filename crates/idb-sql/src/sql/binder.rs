@@ -23,9 +23,9 @@ use sqlparser::ast::{
 
 use crate::catalog::{Catalog, ColumnDef, IndexBackend, Schema, TableId};
 use crate::common::{Error, Result};
-use crate::sql::ir::cast::cast_supported;
+use crate::sql::ir::cast::{cast_supported, cast_value, type_untyped, Context};
 use crate::sql::ir::expr::{BinaryOp, CompareOp, Expression, Predicate};
-use crate::sql::ir::function::bind_call;
+use crate::sql::ir::function::{bind_call, unify};
 use crate::sql::ir::logical::{
     select_output_schema, AggregateSpec, DerivedTable, JoinKind, LogicalPlan, OrderDir,
 };
@@ -60,6 +60,9 @@ pub struct Binder<E: StorageEngine> {
     catalog: Arc<Catalog<E>>,
     /// The WITH names of the statement being bound (empty between statements).
     cte: RefCell<cte::CteState>,
+    /// The values of `$1, $2, ...` while `bind_with_params` runs; `None` for a
+    /// plain bind, where a placeholder binds as a `Parameter`.
+    params: RefCell<Option<Vec<Value>>>,
 }
 
 /// A scope a statement's expressions resolve against. May span multiple
@@ -304,7 +307,37 @@ impl<E: StorageEngine> Binder<E> {
         Self {
             catalog,
             cte: RefCell::default(),
+            params: RefCell::default(),
         }
+    }
+
+    /// Bind `stmt` with each `$n` read as the literal `params[n - 1]`: a
+    /// prepared statement types exactly like the same statement with its
+    /// values written in (DB-01b). A number value keeps its own type (an int8
+    /// 10 is a bigint, as a parameter declared bigint), a text value is an
+    /// untyped quoted literal, NULL an untyped NULL. Every typing rule of the
+    /// binder then runs over the whole statement with the values known.
+    pub fn bind_with_params(&self, stmt: Statement, params: &[Value]) -> Result<LogicalPlan> {
+        assert!(
+            self.params.borrow().is_none(),
+            "bind_with_params re-entered"
+        );
+        *self.params.borrow_mut() = Some(params.to_vec());
+        let bound = self.bind(stmt);
+        *self.params.borrow_mut() = None;
+        bound
+    }
+
+    /// The value of placeholder `$n` while `bind_with_params` runs.
+    fn param_value(&self, n: usize) -> Option<Result<Value>> {
+        let params = self.params.borrow();
+        let params = params.as_ref()?;
+        Some(params.get(n - 1).cloned().ok_or_else(|| {
+            Error::SqlParse(format!(
+                "prepared statement: parameter ${n} not bound (only {} provided)",
+                params.len()
+            ))
+        }))
     }
 
     pub fn bind(&self, stmt: Statement) -> Result<LogicalPlan> {
@@ -1133,7 +1166,14 @@ impl<E: StorageEngine> Binder<E> {
         outer: &Scope,
         depth: usize,
     ) -> Result<BoundSelect> {
-        let mut bound = self.bind_subquery_inner(subquery, outer, depth)?;
+        let mut pruned = subquery.clone();
+        if prune_exists_query(&mut pruned, self.params.borrow().is_some()) {
+            // Bind the query as written for its errors only: Postgres analyzes
+            // the dropped select list and ORDER BY too, so a bad literal or an
+            // unknown column there is still refused.
+            self.bind_subquery_inner(subquery, outer, depth)?;
+        }
+        let mut bound = self.bind_subquery_inner(pruned, outer, depth)?;
         if let LogicalPlan::Select { limit, .. } = &mut bound.plan {
             *limit = Some(match *limit {
                 Some(existing) => existing.min(1),
@@ -1340,7 +1380,7 @@ impl<E: StorageEngine> Binder<E> {
                 .collect();
             for (src_pos, expr) in row.into_iter().enumerate() {
                 let dst = col_indices[src_pos];
-                full[dst] = insert_value_expr(expr, &schema.columns[dst].ty)?;
+                full[dst] = insert_value_expr(self, expr, &schema.columns[dst].ty)?;
             }
             rows.push(full);
         }
@@ -1406,12 +1446,8 @@ impl<E: StorageEngine> Binder<E> {
             // Single-table scope in UPDATE — table[0] is the target.
             let target_ty = scope.tables[0].schema.columns[idx].ty;
             let expr = bind_expression(&scope, a.value, self)?;
-            // The SET result must match the target column's type — Table's
-            // update_columns rejects type mismatch outright. Narrow Int64
-            // literals (the unconstrained-default for whole numbers) down
-            // to Int32 when the target is Int32, recursively through any
-            // BinaryOp so `col = col + 1` works on Int32 columns too.
-            let expr = narrow_expression(expr, &target_ty);
+            // The SET result converts to the target column's type (rule 5).
+            let expr = assign_to_column(&scope_column_types(&scope), expr, target_ty)?;
             set_clauses.push((idx, expr));
         }
 
@@ -2062,8 +2098,11 @@ fn resolve_correlated_ref(
     let level1: Vec<&&OuterColumn> = matches.iter().filter(|c| c.level == 1).collect();
     match level1.len() {
         1 => {
-            let k = scope.record_outer_ref(level1[0].outer_index);
-            Ok(Expression::OuterRef(k))
+            let slot = scope.record_outer_ref(level1[0].outer_index);
+            Ok(Expression::OuterRef {
+                slot,
+                ty: level1[0].ty,
+            })
         }
         0 => {
             if matches.iter().any(|c| c.level >= 2) {
@@ -2301,7 +2340,7 @@ fn bind_output_expr<E: StorageEngine>(
         for aggregate in aggregates.iter() {
             output_types.push(aggregate.output_type(&input_types)?);
         }
-        return bind_call(&name, bound, &output_types, &outer_ref_types(scope));
+        return bind_call(&name, bound, &output_types);
     }
     match e {
         AstExpr::Function(func) => {
@@ -2344,7 +2383,7 @@ fn bind_output_expr<E: StorageEngine>(
             // the output row. `align_target` leaves Mul and Div on a Decimal
             // alone, so TPC-H Q14's `100.00 * SUM(x) / SUM(y)` is unchanged.
             let types = output_row_types(scope, projection, aggregates);
-            let (l, r) = align_numeric_literal(&types, arith_op, l, r);
+            let (l, r) = align_operands(&types, arith_op, l, r)?;
             Ok(Expression::BinaryOp {
                 op: arith_op,
                 left: Box::new(l),
@@ -2360,11 +2399,7 @@ fn bind_output_expr<E: StorageEngine>(
             )),
             other => {
                 let inner = bind_output_expr(scope, other, projection, aggregates, binder)?;
-                Ok(Expression::BinaryOp {
-                    op: BinaryOp::Sub,
-                    left: Box::new(Expression::Literal(Value::Int64(0))),
-                    right: Box::new(inner),
-                })
+                negate(&output_row_types(scope, projection, aggregates), inner)
             }
         },
         // A parameter is not a literal: bind it as `bind_expression` does.
@@ -2432,6 +2467,83 @@ fn expr_contains_aggregate(e: &AstExpr) -> bool {
             _ => false,
         },
     }
+}
+
+/// EXISTS observes only whether a row exists (DB-01b D4). Without LIMIT,
+/// OFFSET, DISTINCT, GROUP BY or HAVING, a select list and an ORDER BY that
+/// hold no aggregate, window, subquery or unbound parameter decide nothing,
+/// so they are dropped before binding (Postgres does not evaluate them either:
+/// `EXISTS (SELECT 10 / q AS x ... ORDER BY x)` over a zero must not fail).
+/// Any other shape is left exactly as written. `params_known` is true under
+/// `bind_with_params`, where a placeholder is a value. Returns whether it
+/// pruned.
+fn prune_exists_query(q: &mut Query, params_known: bool) -> bool {
+    if q.limit.is_some() || q.offset.is_some() || q.fetch.is_some() {
+        return false;
+    }
+    let SetExpr::Select(select) = q.body.as_mut() else {
+        return false;
+    };
+    let ungrouped =
+        matches!(&select.group_by, ast::GroupByExpr::Expressions(keys, _) if keys.is_empty());
+    if select.distinct.is_some() || select.having.is_some() || !ungrouped {
+        return false;
+    }
+    let mut dropped: Vec<&AstExpr> = Vec::new();
+    for item in &select.projection {
+        match item {
+            ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                dropped.push(e)
+            }
+            ast::SelectItem::QualifiedWildcard(..) | ast::SelectItem::Wildcard(_) => {}
+        }
+    }
+    if let Some(order_by) = &q.order_by {
+        dropped.extend(order_by.exprs.iter().map(|o| &o.expr));
+    }
+    // `SELECT *` without ORDER BY computes nothing; the plan stays as it is.
+    if dropped.is_empty() || !dropped.iter().all(|e| inert_in_exists(e, params_known)) {
+        return false;
+    }
+    select.projection = vec![ast::SelectItem::UnnamedExpr(AstExpr::Value(
+        AstValue::Number("1".into(), false),
+    ))];
+    q.order_by = None;
+    true
+}
+
+/// Can `e` be dropped from an EXISTS without changing what the statement
+/// means? Read from the expression's tokens, not by walking the AST: a token
+/// scan cannot miss a node kind, so it errs only on the side of keeping. An
+/// aggregate or window call changes how many rows there are, a subquery or an
+/// unbound placeholder must still be bound (and refused).
+fn inert_in_exists(e: &AstExpr, params_known: bool) -> bool {
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let text = e.to_string();
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, &text).tokenize() else {
+        return false;
+    };
+    let mut significant = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .peekable();
+    while let Some(token) = significant.next() {
+        let keep = match token {
+            Token::Placeholder(_) => !params_known,
+            Token::Word(w) => {
+                matches!(w.keyword, Keyword::SELECT | Keyword::OVER)
+                    || (is_aggregate_name(&w.value)
+                        && matches!(significant.peek(), Some(Token::LParen)))
+            }
+            _ => false,
+        };
+        if keep {
+            return false;
+        }
+    }
+    true
 }
 
 /// The function names the binder treats as aggregates.
@@ -2531,6 +2643,9 @@ fn bind_having_predicate<E: StorageEngine>(
                 let cmp_op = map_compare_op(&cmp)?;
                 let l = bind_having_operand(scope, *left, projection, aggregates, ctx)?;
                 let r = bind_having_operand(scope, *right, projection, aggregates, ctx)?;
+                let types = output_row_types(scope, projection, aggregates);
+                let (l, r) = adopt_untyped(&types, l, r, Context::Compare)?;
+                check_comparable(&types, cmp_op, &l, &r)?;
                 Ok(Predicate::Compare {
                     op: cmp_op,
                     left: l,
@@ -2814,7 +2929,11 @@ fn resolve_column_expr(scope: &Scope, e: &AstExpr) -> Result<usize> {
 /// Convert an INSERT VALUES expression into an `Expression`. Most cases
 /// are literals (typed against the target column); placeholders become
 /// `Expression::Parameter(i)` for prepared statements (P13.7).
-fn insert_value_expr(e: AstExpr, target_ty: &ColumnType) -> Result<Expression> {
+fn insert_value_expr<E: StorageEngine>(
+    binder: &Binder<E>,
+    e: AstExpr,
+    target_ty: &ColumnType,
+) -> Result<Expression> {
     if let AstExpr::Value(AstValue::Placeholder(s)) = &e {
         if let Some(rest) = s.strip_prefix('$') {
             let n: usize = rest
@@ -2825,7 +2944,12 @@ fn insert_value_expr(e: AstExpr, target_ty: &ColumnType) -> Result<Expression> {
                     "parameter placeholders are 1-based ($1, $2, …)".into(),
                 ));
             }
-            return Ok(Expression::Parameter(n - 1));
+            // A known value converts to the column's type now, with the
+            // assignment rule; else once it is known (rule 5).
+            if let Some(value) = binder.param_value(n) {
+                return type_untyped(value?, *target_ty, Context::Assign).map(Expression::Literal);
+            }
+            return adopt(Expression::Parameter(n - 1), *target_ty, Context::Assign);
         }
         return Err(Error::SqlParse(
             "use $1, $2, … for parameter placeholders in INSERT VALUES".into(),
@@ -2879,20 +3003,21 @@ fn ast_value_to_value(v: AstValue, target_ty: &ColumnType) -> Result<Value> {
     match (v, target_ty) {
         (AstValue::Null, _) => Ok(Value::Null),
         (AstValue::Boolean(b), ColumnType::Boolean) => Ok(Value::Boolean(b)),
-        (AstValue::Number(n, _), ColumnType::Int32) => n
-            .parse::<i32>()
-            .map(Value::Int32)
-            .map_err(|e| Error::SqlParse(format!("parse Int32 '{}': {}", n, e))),
-        (AstValue::Number(n, _), ColumnType::Int64) => n
-            .parse::<i64>()
-            .map(Value::Int64)
-            .map_err(|e| Error::SqlParse(format!("parse Int64 '{}': {}", n, e))),
-        (AstValue::Number(n, _), ColumnType::Decimal { scale, .. }) => {
-            decimal_from_str(&n, *scale).map(Value::Decimal)
+        // A number converts to the column type; a value that does not fit is
+        // an error (`integer out of range`, `numeric field overflow`). A quoted
+        // literal is untyped: it parses as the column's type (rule 5).
+        // Into a text column it is written out and must fit (assignment).
+        (
+            v @ AstValue::Number(..),
+            ty @ (ColumnType::Int32
+            | ColumnType::Int64
+            | ColumnType::Decimal { .. }
+            | ColumnType::Varchar(_)
+            | ColumnType::Char(_)),
+        ) => type_untyped(ast_value_to_value_unconstrained(v)?, *ty, Context::Assign),
+        (AstValue::SingleQuotedString(s), ty) => {
+            type_untyped(Value::Varchar(s), *ty, Context::Assign)
         }
-        (AstValue::SingleQuotedString(s), ColumnType::Varchar(_)) => Ok(Value::Varchar(s)),
-        (AstValue::SingleQuotedString(s), ColumnType::Char(_)) => Ok(Value::Char(s)),
-        (AstValue::SingleQuotedString(s), _) => Ok(Value::Varchar(s)), // best-effort
         (other_v, other_ty) => Err(Error::SqlParse(format!(
             "binder: cannot bind literal {:?} to column type {:?}",
             other_v, other_ty
@@ -3119,12 +3244,7 @@ fn bind_expression<E: StorageEngine>(
             .into_iter()
             .map(|a| bind_expression(scope, a, binder))
             .collect::<Result<Vec<_>>>()?;
-        return bind_call(
-            &name,
-            bound,
-            &scope_column_types(scope),
-            &outer_ref_types(scope),
-        );
+        return bind_call(&name, bound, &scope_column_types(scope));
     }
     // DATE literals and `date_literal ± INTERVAL 'n' DAY|MONTH|YEAR` fold to a
     // plain `Value::Date` here, at bind time — planners and executors then see
@@ -3165,7 +3285,18 @@ fn bind_expression<E: StorageEngine>(
                         "parameter placeholders are 1-based ($1, $2, …)".into(),
                     ));
                 }
-                Ok(Expression::Parameter(n - 1))
+                match binder.param_value(n) {
+                    // A known value is the literal it would be if written in.
+                    // An int8 that fits int4 cannot be written as a literal
+                    // (it would read as int4), so it is the typed bigint
+                    // `CAST(v AS BIGINT)`, which no literal rule narrows.
+                    Some(Ok(Value::Int64(v))) if i32::try_from(v).is_ok() => Ok(Expression::Cast {
+                        input: Box::new(Expression::Literal(Value::Int64(v))),
+                        to: ColumnType::Int64,
+                    }),
+                    Some(value) => Ok(Expression::Literal(value?)),
+                    None => Ok(Expression::Parameter(n - 1)),
+                }
             } else if s == "?" {
                 // For "?" without explicit numbering, we'd need to track
                 // occurrence order in the binder. Defer to a Phase 14
@@ -3200,11 +3331,7 @@ fn bind_expression<E: StorageEngine>(
             }
             other => {
                 let inner = bind_expression(scope, other, binder)?;
-                Ok(Expression::BinaryOp {
-                    op: BinaryOp::Sub,
-                    left: Box::new(Expression::Literal(Value::Int64(0))),
-                    right: Box::new(inner),
-                })
+                negate(&scope_column_types(scope), inner)
             }
         },
         // Expression-position column refs resolve through `resolve_ref`, which
@@ -3232,7 +3359,7 @@ fn bind_expression<E: StorageEngine>(
             // Align an integer literal to the other operand's numeric type
             // so the arithmetic is well-typed under eval_binary_op (which
             // otherwise resolves the mismatch to NULL).
-            let (l, r) = align_numeric_literal(&scope_column_types(scope), arith_op, l, r);
+            let (l, r) = align_operands(&scope_column_types(scope), arith_op, l, r)?;
             Ok(Expression::BinaryOp {
                 op: arith_op,
                 left: Box::new(l),
@@ -3343,19 +3470,247 @@ fn bind_expression<E: StorageEngine>(
     }
 }
 
+/// The number type rule for arithmetic (DB-01b), at bind time: after this the
+/// executor sees two operands of ONE number type (or an Int beside a Decimal
+/// for MUL/DIV, where the runtime promotes the Int to scale 0).
+///
+/// 1. A whole-number literal takes the other operand's type when that is
+///    value-preserving (`coerce_exact`), so `int4_col + 1` stays int4.
+/// 2. A quoted literal or parameter takes the other operand's type.
+/// 3. Two numbers of different type convert to the higher one in the order
+///    int4 < int8 < numeric: the lower operand gets an explicit `Cast`.
+///    ADD/SUB over numerics also need equal scales, so the lower scale is cast
+///    up; MUL/DIV keep their scale algebra (sum / max) and the Int stays an Int.
+/// 4. Any other pair is a bind error, as in Postgres, never a NULL at run time.
+///
+/// An operand with no static type yet (NULL literal, subquery result) is left
+/// alone: it takes its type when its value arrives.
+fn align_operands(
+    types: &[ColumnType],
+    op: BinaryOp,
+    l: Expression,
+    r: Expression,
+) -> Result<(Expression, Expression)> {
+    // Two operands without a type (`NULL + NULL`, `'5' + NULL`) leave the
+    // operator unresolved, as in Postgres.
+    let unknown =
+        |e: &Expression| matches!(e, Expression::Literal(Value::Varchar(_) | Value::Null));
+    if unknown(&l) && unknown(&r) {
+        return Err(Error::SqlParse(format!(
+            "binder: operator is not unique: unknown {} unknown; add a CAST",
+            arith_symbol(op)
+        )));
+    }
+    let (l, r) = align_numeric_literal(types, op, l, r);
+    let (l, r) = adopt_untyped(types, l, r, Context::Arithmetic)?;
+    let (Some(lt), Some(rt)) = (l.column_type(types), r.column_type(types)) else {
+        return Ok((l, r));
+    };
+    promote_operands(op, l, lt, r, rt)
+}
+
+/// Rules 3 and 4 of `align_operands` over operands of known types `lt` and
+/// `rt`.
+fn promote_operands(
+    op: BinaryOp,
+    l: Expression,
+    lt: ColumnType,
+    r: Expression,
+    rt: ColumnType,
+) -> Result<(Expression, Expression)> {
+    if !is_number(&lt) || !is_number(&rt) {
+        return Err(operator_missing(&lt, &rt, arith_symbol(op)));
+    }
+    let add_sub = matches!(op, BinaryOp::Add | BinaryOp::Sub);
+    Ok(match (lt, rt) {
+        (a, b) if a == b => (l, r),
+        // Same scale: the precisions differ but the values already align.
+        (ColumnType::Decimal { scale: s1, .. }, ColumnType::Decimal { scale: s2, .. })
+            if s1 == s2 =>
+        {
+            (l, r)
+        }
+        (ColumnType::Int32, ColumnType::Int64) => (cast_to(l, ColumnType::Int64), r),
+        (ColumnType::Int64, ColumnType::Int32) => (l, cast_to(r, ColumnType::Int64)),
+        (ColumnType::Decimal { scale: s1, .. }, ColumnType::Decimal { scale: s2, .. })
+            if add_sub =>
+        {
+            let wide = decimal_of_scale(s1.max(s2));
+            (cast_to(l, wide), cast_to(r, wide))
+        }
+        (ColumnType::Decimal { scale, .. }, _) if add_sub => {
+            (l, cast_to(r, decimal_of_scale(scale)))
+        }
+        (_, ColumnType::Decimal { scale, .. }) if add_sub => {
+            (cast_to(l, decimal_of_scale(scale)), r)
+        }
+        _ => (l, r),
+    })
+}
+
+fn decimal_of_scale(scale: u8) -> ColumnType {
+    ColumnType::Decimal {
+        precision: Decimal::MAX_PRECISION,
+        scale,
+    }
+}
+
+fn is_number(ty: &ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::Int32 | ColumnType::Int64 | ColumnType::Decimal { .. }
+    )
+}
+
+fn is_text(ty: &ColumnType) -> bool {
+    matches!(ty, ColumnType::Varchar(_) | ColumnType::Char(_))
+}
+
+fn arith_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+    }
+}
+
+/// Postgres' name for a column type in an error message.
+fn type_name(ty: &ColumnType) -> &'static str {
+    match ty {
+        ColumnType::Int32 => "integer",
+        ColumnType::Int64 => "bigint",
+        ColumnType::Decimal { .. } => "numeric",
+        ColumnType::Varchar(_) | ColumnType::Char(_) => "character varying",
+        ColumnType::Boolean => "boolean",
+        ColumnType::Date => "date",
+        ColumnType::Timestamp => "timestamp without time zone",
+        ColumnType::Bytes(_) => "bytea",
+    }
+}
+
+fn operator_missing(l: &ColumnType, r: &ColumnType, symbol: &str) -> Error {
+    Error::SqlParse(format!(
+        "binder: operator does not exist: {} {symbol} {}",
+        type_name(l),
+        type_name(r)
+    ))
+}
+
+/// Convert `e` to `to` explicitly. A literal converts at bind time (the plan
+/// keeps a plain literal, so key lookups still see one) unless the value does
+/// not fit, which stays a run-time `Cast` that reports the error.
+fn cast_to(e: Expression, to: ColumnType) -> Expression {
+    if let Expression::Literal(v) = &e {
+        if let Ok(folded) = cast_value(v.clone(), &to) {
+            return Expression::Literal(folded);
+        }
+    }
+    Expression::Cast {
+        input: Box::new(e),
+        to,
+    }
+}
+
+/// A quoted literal or a parameter beside an operand of known type takes that
+/// operand's type (Postgres resolves an unknown-type literal this way), in
+/// `context`. Beside an operand with no type, nothing changes.
+fn adopt_untyped(
+    types: &[ColumnType],
+    l: Expression,
+    r: Expression,
+    context: Context,
+) -> Result<(Expression, Expression)> {
+    let (lt, rt) = (l.column_type(types), r.column_type(types));
+    let l = match rt {
+        Some(to) => adopt(l, to, context)?,
+        None => l,
+    };
+    let r = match lt {
+        Some(to) => adopt(r, to, context)?,
+        None => r,
+    };
+    Ok((l, r))
+}
+
+/// Give an untyped operand the type `to` in `context`: a quoted literal is
+/// converted now (a bad or inexact value is a bind error), a parameter becomes
+/// a `TypedParameter` that `substitute_params` converts once its value is
+/// known. Both go through `cast::type_untyped`, the one rule. Any other
+/// expression has a type of its own and is returned unchanged.
+pub(crate) fn adopt(e: Expression, to: ColumnType, context: Context) -> Result<Expression> {
+    match e {
+        Expression::Literal(text @ Value::Varchar(_)) => {
+            Ok(Expression::Literal(type_untyped(text, to, context)?))
+        }
+        Expression::Parameter(index) => Ok(Expression::TypedParameter { index, to, context }),
+        // In arithmetic a NULL takes the other operand's type, so `a + NULL`
+        // has a type (a cast of NULL is NULL). Elsewhere a NULL needs none.
+        Expression::Literal(Value::Null) if context == Context::Arithmetic => {
+            Ok(Expression::Cast {
+                input: Box::new(Expression::Literal(Value::Null)),
+                to,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+/// Unary minus as `0 - x`, with the zero aligned to the type of `x` like any
+/// other arithmetic operand: `-a` of an int4 column stays int4 (and
+/// overflows on -2147483648), `-b` of an int8 is int8, `-c` of a numeric keeps
+/// its scale. A number literal is negated as Postgres negates it, as text,
+/// then typed by its value: `-(-2147483648)` is the bigint 2147483648 and
+/// `-(2147483648)` the integer -2147483648. A quoted literal or NULL has no
+/// type to negate (Postgres: `operator is not unique: - unknown`).
+fn negate(types: &[ColumnType], inner: Expression) -> Result<Expression> {
+    let overflow = || Error::NumericOverflow("bigint out of range".into());
+    let folded = match &inner {
+        Expression::Literal(Value::Int32(v)) => Some(whole_number_value(-i64::from(*v))),
+        Expression::Literal(Value::Int64(v)) => {
+            Some(whole_number_value(v.checked_neg().ok_or_else(overflow)?))
+        }
+        Expression::Literal(Value::Decimal(d)) => {
+            Some(Value::Decimal(Decimal::from_i64_with_scale(
+                d.mantissa().checked_neg().ok_or_else(overflow)?,
+                d.scale(),
+            )))
+        }
+        Expression::Literal(Value::Varchar(_) | Value::Null) => {
+            return Err(Error::SqlParse(
+                "binder: operator is not unique: - unknown; add a CAST".into(),
+            ))
+        }
+        _ => None,
+    };
+    if let Some(value) = folded {
+        return Ok(Expression::Literal(value));
+    }
+    let zero = Expression::Literal(Value::Int32(0));
+    let (zero, inner) = align_operands(types, BinaryOp::Sub, zero, inner)?;
+    Ok(Expression::BinaryOp {
+        op: BinaryOp::Sub,
+        left: Box::new(zero),
+        right: Box::new(inner),
+    })
+}
+
+/// A whole number as Postgres types a literal: integer when it fits int4,
+/// else bigint.
+fn whole_number_value(n: i64) -> Value {
+    match i32::try_from(n) {
+        Ok(narrow) => Value::Int32(narrow),
+        Err(_) => Value::Int64(n),
+    }
+}
+
 /// Bind-time integer-literal alignment for arithmetic. `eval_binary_op`
 /// only combines matching numeric representations, so a whole-number
-/// literal — bound at the default width (Int64) — can silently resolve an
-/// entire arithmetic expression to NULL against an Int32 or Decimal
-/// column. Coerce the literal to the other operand's type when
-/// value-preserving (`coerce_exact`); an unrepresentable literal (e.g. an
-/// out-of-i32 value, or too many integer digits for the scale) is left
-/// untouched, preserving today's NULL for that case.
-///
-/// NOTE (plan deviation): step 3c specified only the Decimal Add/Sub
-/// landmine (Q1's `1 - l_discount`); the Int32 case (any op) is required
-/// for the `SUM(c_val * 2)` parity corpus — same landmine (Int32 column ×
-/// default-Int64 literal), same value-preserving fix.
+/// literal can resolve an entire arithmetic expression to a mismatch against
+/// a column of another width or a Decimal. Coerce the literal to the other
+/// operand's type when value-preserving (`coerce_exact`); an unrepresentable
+/// literal (e.g. an out-of-i32 value) is left for `align_operands` to cast
+/// the other side up.
 fn align_numeric_literal(
     types: &[ColumnType],
     op: BinaryOp,
@@ -3380,8 +3735,9 @@ fn align_numeric_literal(
 }
 
 /// The type an integer literal should coerce toward, given the other
-/// operand's inferred type and the operator: Int32 for any op; Decimal for
-/// Add/Sub but NOT Mul or Div. The split follows the runtime decimal algebra:
+/// operand's inferred type and the operator: an integer type for any op;
+/// Decimal for Add/Sub but NOT Mul or Div. The split follows the runtime
+/// decimal algebra:
 /// - Mul *promotes* (result scale = sum of operand scales), so an Int literal
 ///   already promotes to a scale-0 Decimal in `eval_binary_op` and coercing it
 ///   to the column's scale would change the result scale.
@@ -3392,7 +3748,7 @@ fn align_numeric_literal(
 ///   the identical value, so it needs NO alignment.
 pub(crate) fn align_target(op: BinaryOp, other: Option<ColumnType>) -> Option<ColumnType> {
     match other {
-        Some(ty @ ColumnType::Int32) => Some(ty),
+        Some(ty @ (ColumnType::Int32 | ColumnType::Int64)) => Some(ty),
         Some(ty @ ColumnType::Decimal { .. }) if matches!(op, BinaryOp::Add | BinaryOp::Sub) => {
             Some(ty)
         }
@@ -3439,6 +3795,7 @@ fn bind_case<E: StorageEngine>(
         None => None,
     };
     coerce_case_literal_branches(scope, &mut branches, &mut else_expr);
+    unify_case_branches(scope, &mut branches, &mut else_expr)?;
     Ok(Expression::Case {
         branches,
         else_expr,
@@ -3515,6 +3872,110 @@ fn coerce_case_literal_branches(
     }
 }
 
+/// The type rule for CASE results: the typed results meet in one type
+/// (`function::unify`: int4 < int8 < numeric, text with text), a quoted literal
+/// or parameter result takes that type through `adopt` (exactly, or an error),
+/// and a number result of another type is cast to it, so the CASE has one type
+/// and no branch returns a value of another width. A Decimal of the same scale
+/// counts as agreeing, as in `unify_case_type`. Results that do not meet are
+/// left alone (the CASE then has no type, the existing loud error).
+fn unify_case_branches(
+    scope: &Scope,
+    branches: &mut [(Predicate, Expression)],
+    else_expr: &mut Option<Box<Expression>>,
+) -> Result<()> {
+    let types = scope_column_types(scope);
+    let mut results: Vec<&mut Expression> = branches.iter_mut().map(|(_, r)| r).collect();
+    if let Some(e) = else_expr.as_deref_mut() {
+        results.push(e);
+    }
+    read_quoted_numbers(&types, &mut results)?;
+    let Some(common) = common_type(&types, results.iter().map(|r| &**r)) else {
+        return Ok(());
+    };
+    for result in results {
+        let taken = std::mem::replace(result, Expression::Literal(Value::Null));
+        // An untyped result first reads as `common` (a quoted '7' beside 7.50
+        // is the numeric 7), then converts like any typed number result.
+        let taken = if is_untyped(&taken) {
+            adopt(taken, common, Context::Unify)?
+        } else {
+            taken
+        };
+        *result = match taken.column_type(&types) {
+            Some(ty)
+                if is_number(&ty)
+                    && is_number(&common)
+                    && ty != common
+                    && !same_decimal_scale(&ty, &common) =>
+            {
+                cast_to(taken, common)
+            }
+            _ => taken,
+        };
+    }
+    Ok(())
+}
+
+/// In a CASE or a function that unifies its arguments, a quoted literal beside
+/// typed NUMBER operands is read first, exactly, as a number of their common
+/// type (`type_untyped`, Unify): '1.255' beside a DECIMAL(5,2) is the numeric
+/// 1.255, so the common type computed after it grows to scale 3 and nothing is
+/// rounded (Postgres: numeric 1.255). More digits than the engine holds is an
+/// error; text that is not a number of that type is an error, as in Postgres.
+pub(crate) fn read_quoted_numbers(
+    types: &[ColumnType],
+    operands: &mut [&mut Expression],
+) -> Result<()> {
+    let typed = common_type(types, operands.iter().map(|o| &**o));
+    let Some(common) = typed.filter(is_number) else {
+        return Ok(());
+    };
+    for operand in operands.iter_mut() {
+        if matches!(operand, Expression::Literal(Value::Varchar(_))) {
+            let text = std::mem::replace(&mut **operand, Expression::Literal(Value::Null));
+            **operand = adopt(text, common, Context::Unify)?;
+        }
+    }
+    Ok(())
+}
+
+/// A quoted literal or a parameter: an operand with no type of its own.
+fn is_untyped(e: &Expression) -> bool {
+    matches!(
+        e,
+        Expression::Literal(Value::Varchar(_)) | Expression::Parameter(_)
+    )
+}
+
+/// The type the typed operands among `operands` meet in (`function::unify`).
+/// Untyped operands and NULL take no part; an operand whose type is not known
+/// yet (a subquery result) is skipped. `None` when there is no typed operand,
+/// or two do not meet (the comparison then reports it).
+fn common_type<'a>(
+    types: &[ColumnType],
+    operands: impl Iterator<Item = &'a Expression>,
+) -> Option<ColumnType> {
+    let mut common: Option<ColumnType> = None;
+    for operand in operands {
+        if is_untyped(operand) {
+            continue;
+        }
+        let Some(ty) = operand.column_type(types) else {
+            continue;
+        };
+        common = Some(match common {
+            None => ty,
+            Some(c) => unify(c, ty)?,
+        });
+    }
+    common
+}
+
+fn same_decimal_scale(a: &ColumnType, b: &ColumnType) -> bool {
+    matches!((a, b), (ColumnType::Decimal { scale: s1, .. }, ColumnType::Decimal { scale: s2, .. }) if s1 == s2)
+}
+
 /// True when `e` is a bare `Int32`/`Int64` literal — the branch shape
 /// `coerce_case_literal_branches` may retype.
 fn is_bare_integer_literal(e: &Expression) -> bool {
@@ -3536,20 +3997,6 @@ fn coerce_integer_literal_to(e: &mut Expression, target: &ColumnType) {
 /// view `Expression::column_type` infers against. Order matches
 /// `column_index`'s tuple-global layout (each table contributes a
 /// contiguous run at its `column_offset`).
-/// The real type of each `OuterRef(k)` slot recorded so far in `scope`.
-fn outer_ref_types(scope: &Scope) -> Vec<Option<ColumnType>> {
-    let refs = scope.outer_refs.borrow();
-    refs.iter()
-        .map(|&index| {
-            scope
-                .correlated_columns
-                .iter()
-                .find(|c| c.level == 1 && c.outer_index == index)
-                .map(|c| c.ty)
-        })
-        .collect()
-}
-
 fn scope_column_types(scope: &Scope) -> Vec<ColumnType> {
     scope
         .tables
@@ -3565,10 +4012,12 @@ fn ast_value_to_value_unconstrained(v: AstValue) -> Result<Value> {
         AstValue::Null => Ok(Value::Null),
         AstValue::Boolean(b) => Ok(Value::Boolean(b)),
         AstValue::Number(n, _) => {
-            // Prefer Int64 for whole numbers; Decimal scale=2 for fractional
-            // (a hint that money is the common case for fractional literals).
+            // Postgres literal typing: a whole number is integer when it
+            // fits int4 and bigint when it fits int8 (`-2147483648` is an
+            // integer, `-2147483649` a bigint). Beyond bigint, or with a
+            // point, it is a numeric.
             if let Ok(i) = n.parse::<i64>() {
-                Ok(Value::Int64(i))
+                Ok(whole_number_value(i))
             } else if n.contains('.') {
                 let fraction_digits = n.split_once('.').map_or(0, |(_, f)| f.len());
                 let scale = u8::try_from(fraction_digits)
@@ -3582,9 +4031,9 @@ fn ast_value_to_value_unconstrained(v: AstValue) -> Result<Value> {
                     })?;
                 Ok(Value::Decimal(decimal_from_str(&n, scale)?))
             } else {
-                Err(Error::SqlParse(format!(
-                    "cannot parse number literal: {}",
-                    n
+                Err(Error::NumericOverflow(format!(
+                    "number literal {n} is out of range (whole numbers go to bigint, numerics have at most {} digits)",
+                    Decimal::MAX_PRECISION
                 )))
             }
         }
@@ -3932,9 +4381,29 @@ fn bind_predicate<E: StorageEngine>(
                     MAX_IN_LIST_ITEMS
                 )));
             }
+            // Postgres resolves ONE type for the probe and every item before
+            // it converts a quoted item or parameter: `a IN (7, 2147483648,
+            // '2147483648')` with an int4 `a` is a bigint list, so the quoted
+            // item is a valid bigint rather than an out-of-range int4, and a
+            // quoted probe takes the list's type. The probe is bound once; a
+            // subquery in it is one slot shared by every equality.
+            let probe = bind_compare_operand(scope, *expr, ctx)?;
+            let items = list
+                .into_iter()
+                .map(|item| bind_compare_operand(scope, item, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            let types = scope_column_types(scope);
+            let common = common_type(&types, std::iter::once(&probe).chain(&items));
             let mut chain: Option<Predicate> = None;
-            for item in list {
-                let eq = bind_compare(scope, CompareOp::Eq, (*expr).clone(), item, ctx)?;
+            for item in items {
+                let (l, r) = match common {
+                    Some(common) => (
+                        adopt(probe.clone(), common, Context::Compare)?,
+                        adopt(item, common, Context::Compare)?,
+                    ),
+                    None => adopt_untyped(&types, probe.clone(), item, Context::Compare)?,
+                };
+                let eq = finish_compare(scope, &types, CompareOp::Eq, l, r)?;
                 chain = Some(match chain {
                     None => eq,
                     Some(acc) => Predicate::Or(Box::new(acc), Box::new(eq)),
@@ -4060,12 +4529,64 @@ fn bind_compare<E: StorageEngine>(
 ) -> Result<Predicate> {
     let l = bind_compare_operand(scope, left, ctx)?;
     let r = bind_compare_operand(scope, right, ctx)?;
+    let types = scope_column_types(scope);
+    let (l, r) = adopt_untyped(&types, l, r, Context::Compare)?;
+    finish_compare(scope, &types, op, l, r)
+}
+
+/// The tail every comparison shares once untyped operands have their type:
+/// O13 literal narrowing, then the comparability check.
+fn finish_compare(
+    scope: &Scope,
+    types: &[ColumnType],
+    op: CompareOp,
+    l: Expression,
+    r: Expression,
+) -> Result<Predicate> {
     let (l, r) = narrow_compare_operands(scope, l, r);
+    check_comparable(types, op, &l, &r)?;
     Ok(Predicate::Compare {
         op,
         left: l,
         right: r,
     })
+}
+
+/// The number type rule for comparisons: two operands of known type must be
+/// both numbers (int4, int8 and numeric compare exactly through
+/// `Value::compare_sql`, so no cast is needed and a key lookup keeps its
+/// column type), both text, or the same type; a date also compares with a
+/// timestamp. Anything else has no operator in Postgres and is a bind error,
+/// never an UNKNOWN that silently matches nothing.
+fn check_comparable(
+    types: &[ColumnType],
+    op: CompareOp,
+    l: &Expression,
+    r: &Expression,
+) -> Result<()> {
+    let (Some(lt), Some(rt)) = (l.column_type(types), r.column_type(types)) else {
+        return Ok(());
+    };
+    let comparable = (is_number(&lt) && is_number(&rt))
+        || (is_text(&lt) && is_text(&rt))
+        || std::mem::discriminant(&lt) == std::mem::discriminant(&rt)
+        || matches!(
+            (lt, rt),
+            (ColumnType::Date, ColumnType::Timestamp) | (ColumnType::Timestamp, ColumnType::Date)
+        );
+    if comparable {
+        Ok(())
+    } else {
+        let symbol = match op {
+            CompareOp::Eq => "=",
+            CompareOp::Neq => "<>",
+            CompareOp::Lt => "<",
+            CompareOp::Lte => "<=",
+            CompareOp::Gt => ">",
+            CompareOp::Gte => ">=",
+        };
+        Err(operator_missing(&lt, &rt, symbol))
+    }
 }
 
 /// One comparison operand: a scalar subquery collapses to a placeholder — an
@@ -4324,7 +4845,6 @@ fn check_cast_source(input: &Expression, types: &[ColumnType], to: &ColumnType) 
             Expression::Literal(_)
                 | Expression::Parameter(_)
                 | Expression::SubqueryResult(_)
-                | Expression::OuterRef(_)
                 | Expression::CorrelatedScalar { .. }
         ) =>
         {
@@ -4419,36 +4939,26 @@ fn character_length(type_name: &str, n: Option<&ast::CharacterLength>) -> Result
     }
 }
 
-/// Recursively narrow Int64 literals to Int32 when the target type is
-/// Int32. Used by UPDATE SET binding to coerce the unconstrained-default
-/// Int64 literal type to match the target column. Only narrows when the
-/// value fits — out-of-range values are left as Int64 and surface as a
-/// type-mismatch error at update time, matching SQL semantics for
-/// `SET col = <too-big-literal>`.
-fn narrow_expression(e: Expression, target: &ColumnType) -> Expression {
-    match e {
-        Expression::Literal(v) => Expression::Literal(narrow_value(v, target)),
-        Expression::BinaryOp { op, left, right } => {
-            let l = narrow_expression(*left, target);
-            let r = narrow_expression(*right, target);
-            Expression::BinaryOp {
-                op,
-                left: Box::new(l),
-                right: Box::new(r),
-            }
+/// The number type rule for UPDATE SET (rule 5): the value converts to the
+/// column's type with the assignment conversion. A literal (written in, or a
+/// prepared value under `bind_with_params`) converts now, so a value that
+/// does not fit is refused before any row is written. A quoted literal or a
+/// parameter parses as the column type; a number expression of another number
+/// type is cast, which errors when the value does not fit (int8 into int4, too
+/// many digits for the numeric) instead of wrapping or storing NULL. The
+/// RESULT is converted, never the operands, so `n = b + 1` over a bigint `b`
+/// and an int `n` adds as bigint and then range-checks. A non-literal of
+/// another family is left to the table's type check, which refuses it.
+fn assign_to_column(types: &[ColumnType], e: Expression, target: ColumnType) -> Result<Expression> {
+    let e = match e {
+        Expression::Literal(value) => {
+            Expression::Literal(type_untyped(value, target, Context::Assign)?)
         }
-        other => other,
-    }
-}
-
-fn narrow_value(v: Value, target: &ColumnType) -> Value {
-    match (v, target) {
-        (Value::Int64(n), ColumnType::Int32)
-            if (i32::MIN as i64..=i32::MAX as i64).contains(&n) =>
-        {
-            Value::Int32(n as i32)
-        }
-        (other, _) => other,
+        other => adopt(other, target, Context::Assign)?,
+    };
+    match e.column_type(types) {
+        Some(ty) if is_number(&ty) && is_number(&target) && ty != target => Ok(cast_to(e, target)),
+        _ => Ok(e),
     }
 }
 

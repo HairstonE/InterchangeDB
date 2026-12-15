@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-15T21:42:29Z",
+  "finished_at": "2026-12-15T21:57:04Z",
+  "model": "gpt-6.2-sol",
+  "task": 197,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 872452,
+    "num_turns": 66,
+    "result": "I've completed a thorough review of the round-4 diff. My analysis covered:\n\n- **EXISTS pruning** (`prune_exists_query`/`inert_in_exists`): the token scan catches all aggregate names the engine supports (including `STRING_AGG`/`BOOL_AND`/`BOOL_OR`), subqueries, `OVER`, and unbound placeholders; the error-only re-bind is safe because `record_outer_ref` dedupes by index, so slot numbering stays consistent.\n- **`bind_with_params`**: all placeholders resolve to typed literals at bind time, so no `TypedParameter` can reach `compile()` on a non-error path; `PreparedStatement.logical` has no in-tree readers that could bypass the rebind.\n- **DML write-phase safety**: `plan_insert` raises faults before building `Insert` (and `INSERT \u2026 SELECT` is refused at bind, so no other Insert path exists); `check_row`/`check_columns` are the same deterministic checks the write path runs.\n- **LIMIT 0**: propagates through derived tables and CTEs in `resolve_subqueries`; the push-model `NoRows` keeps build-time checks and schema.\n- **Type promotion, `adopt`/`type_untyped`, CASE/COALESCE unification, IN-list common typing, `negate`, comparisons**: traced against the slt expectations and Postgres semantics; literal folding in `cast_to` preserves laziness on failure.\n- **Tests**: the changed slt expectations are documented as psql-verified and strengthen the rows; the new differential test has real oracles and coverage floors.\n\nNo blocker, major, or minor findings within the round-4 cap and DOOMbench bar. Four notes (all refusals where Postgres answers, none of them wrong answers or data loss, none in DOOMbench forms):\n\n{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"note\", \"file\": \"crates/idb-sql/src/sql/ir/cast.rs\", \"line\": 205, \"summary\": \"decimal_from_text_exact refuses a quoted numeric with more than DECIMAL_TEXT_DIGITS_MAX (36) written digits even when trailing zeros make it exactly representable\", \"failure_scenario\": \"SELECT 7.5 = '7.50000000000000000000000000000000000000000' (41 fraction digits): parse_decimal_text cuts the fraction to 35 digits, so written_scale (41) != scale (35) and the statement errors 'more digits than this engine's numeric holds exactly'; Postgres 18 returns true. Before this change the same comparison silently matched nothing (UNKNOWN), so this is a loud refusal replacing a silent wrong answer, not a regression to a wrong result.\"}, {\"severity\": \"note\", \"file\": \"crates/idb-sql/src/sql/ir/cast.rs\", \"line\": 176, \"summary\": \"assign_text counts VARCHAR(n)/CHAR(n) limits in bytes, so multibyte text that fits Postgres's character count is refused (matches the pre-existing byte-based table bounds check)\", \"failure_scenario\": \"INSERT INTO t(v VARCHAR(3)) VALUES ('ab\u00e9'): the value is 4 bytes, so the statement errors 'value too long for type character varying(3)'; Postgres 18 counts 3 characters and stores it. The old INSERT path failed the same way at the table check (also byte-based), so the divergence from Postgres is pre-existing engine semantics, only surfaced earlier now.\"}, {\"severity\": \"note\", \"file\": \"crates/idb-sql/src/sql/binder.rs\", \"line\": 3514, \"summary\": \"promote_operands casts the integer side to Decimal(precision 18, scale) for ADD/SUB, so an int8 column near i64::MAX added to a numeric errors on i64-mantissa overflow where Postgres returns the exact sum\", \"failure_scenario\": \"SELECT b + c FROM t with b BIGINT = 9223372036854775807 and c DECIMAL(10,2) = 0.01: the binder inserts Cast(b AS DECIMAL(18,2)) whose mantissa 9.2e20 overflows i64, raising an out-of-range error at run time; Postgres returns 9223372036854775807.01. Before this change the same statement silently returned NULL, so this is a loud refusal replacing a silent wrong answer.\"}, {\"severity\": \"note\", \"file\": \"crates/idb-sql/src/sql/ir/cast.rs\", \"line\": 446, \"summary\": \"parse_decimal_text rejects scientific-notation quoted numerics, so '1e5' beside a numeric operand or inserted into a numeric column is an invalid-input error where Postgres accepts it\", \"failure_scenario\": \"INSERT INTO t(c DECIMAL(10,2)) VALUES ('1e5'), or SELECT dec_col = '1e5': 'e' fails the digit check, raising 'invalid input syntax for type numeric'; Postgres 18 reads it as 100000. The compare form previously produced a silent UNKNOWN (no matching rows), so this is a loud refusal replacing a silent wrong answer.\"}]}",
+    "session_id": "f40ab9b2-8487-4483-9119-dc904fed9826",
+    "usage": {
+      "input_tokens": 148665,
+      "output_tokens": 49683,
+      "cache_read_input_tokens": 3347968,
+      "cache_creation_input_tokens": 0,
+      "factory_credits": 878264,
+      "thinking_tokens": 44105,
+      "ttft_ms": 2017.52
+    }
+  }
+}

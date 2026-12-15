@@ -23,6 +23,8 @@
 
 use std::cell::RefCell;
 
+use serde::{Deserialize, Serialize};
+
 use crate::common::{Error, Result};
 use crate::sql::binder::parse_date_literal;
 use crate::types::decimal::div_i128_round_half_away;
@@ -56,6 +58,182 @@ pub fn clear_cast_fault() {
 /// Take (and clear) the recorded cast fault, if any.
 pub(crate) fn take_cast_fault() -> Option<Error> {
     CAST_FAULT.with(|cell| cell.borrow_mut().take())
+}
+
+/// Is a fault recorded and not yet raised? The DML write phases assert it is
+/// not: a fault must fail the statement before its first write.
+pub(crate) fn cast_fault_pending() -> bool {
+    CAST_FAULT.with(|cell| cell.borrow().is_some())
+}
+
+/// Where an untyped operand (a quoted literal, or a parameter value) sits, which
+/// decides how it takes the type of the operand beside it (`type_untyped`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Context {
+    /// An operand of a comparison or an IN list.
+    Compare,
+    /// An operand of `+ - * /`.
+    Arithmetic,
+    /// A CASE result or an argument of a function that unifies its argument
+    /// types (COALESCE): the value must become exactly the common type.
+    Unify,
+    /// An INSERT value or an UPDATE SET result, converted to the column type.
+    Assign,
+}
+
+/// The DB-01b rule for an untyped operand: the ONE place that decides how a
+/// quoted literal or a parameter value takes the type `other` of the operand
+/// beside it (Postgres resolves an unknown-type literal from its context).
+///
+/// - Text (a quoted literal, a text parameter) beside a number parses EXACTLY:
+///   as `other` when that is an integer type (Postgres: `int4_col = '2147483648'`
+///   is `integer out of range`, `= '1.5'` invalid input), and as a numeric with
+///   its own digits and scale beside a numeric (`dec_col = '1.004'` is not
+///   rounded to the column's scale). A numeric this engine cannot hold exactly
+///   is an error that says so, never a rounded value. Beside a boolean, date or
+///   timestamp it parses as that type; beside text or bytes it stays text.
+/// - A number (a parameter value keeps the type it was given, as a Postgres
+///   parameter declared with that type): in a comparison it is narrowed to
+///   `other` only when that is exact, else compared as it is (an int8 beyond
+///   int4 matches no int4); in arithmetic it keeps its type and the operator
+///   promotes (`promote_operands`); in a CASE / COALESCE it must convert
+///   exactly to `other`, or it is an error.
+/// - Assignment converts to the column type with Postgres assignment rules:
+///   numeric to integer rounds, out of range and too many digits are errors.
+///   Text into a text column is kept whole (the table refuses one too long,
+///   where an explicit cast would cut it).
+///
+/// NULL stays NULL. A new number type (float, DB-01a) is one more arm per
+/// context here.
+pub(crate) fn type_untyped(value: Value, other: ColumnType, context: Context) -> Result<Value> {
+    let is_text = |ty: &ColumnType| matches!(ty, ColumnType::Varchar(_) | ColumnType::Char(_));
+    let is_number = |ty: &ColumnType| {
+        matches!(
+            ty,
+            ColumnType::Int32 | ColumnType::Int64 | ColumnType::Decimal { .. }
+        )
+    };
+    match (value, context) {
+        (Value::Null, _) => Ok(Value::Null),
+        (Value::Varchar(text) | Value::Char(text), Context::Assign) => match other {
+            ColumnType::Char(_) | ColumnType::Varchar(_) => assign_text(text, other),
+            ColumnType::Bytes(_) => Ok(Value::Varchar(text)),
+            to => cast_value(Value::Varchar(text), &to),
+        },
+        // Assignment of a typed value: within its type family it converts
+        // (numbers round and range-check, a date widens to a timestamp); into
+        // text it is written out and must fit (Postgres assignment I/O
+        // conversion); any other family is refused now, before any write.
+        (value, Context::Assign) => {
+            if is_text(&other) {
+                return assign_text(text_of(&value)?, other);
+            }
+            let same_family = match &value {
+                Value::Int32(_) | Value::Int64(_) | Value::Decimal(_) => is_number(&other),
+                Value::Date(_) | Value::Timestamp(_) => {
+                    matches!(other, ColumnType::Date | ColumnType::Timestamp)
+                }
+                Value::Boolean(_) => other == ColumnType::Boolean,
+                Value::Bytes(_) => matches!(other, ColumnType::Bytes(_)),
+                _ => false,
+            };
+            if !same_family {
+                return Err(Error::SqlParse(format!(
+                    "column is of type {other:?} but expression is of type {:?}",
+                    value.type_of()
+                )));
+            }
+            cast_value(value, &other)
+        }
+        (Value::Varchar(text) | Value::Char(text), _) => match other {
+            ColumnType::Decimal { .. } => decimal_from_text_exact(&text),
+            ColumnType::Varchar(_) | ColumnType::Char(_) | ColumnType::Bytes(_) => {
+                Ok(Value::Varchar(text))
+            }
+            to => cast_value(Value::Varchar(text), &to),
+        },
+        (value @ (Value::Int32(_) | Value::Int64(_) | Value::Decimal(_)), context) => match context
+        {
+            Context::Compare => Ok(value.coerce_exact(&other).unwrap_or(value)),
+            Context::Arithmetic => Ok(value),
+            Context::Unify => value.coerce_exact(&other).ok_or_else(|| {
+                Error::NumericOverflow(format!(
+                    "value {value:?} cannot be converted exactly to {other:?}; add a CAST"
+                ))
+            }),
+            Context::Assign => unreachable!("assignment is handled above"),
+        },
+        // Booleans, dates, timestamps and bytes have a type of their own; the
+        // comparison or the table checks it.
+        (value, _) => Ok(value),
+    }
+}
+
+/// Text assigned to a `VARCHAR(n)` / `CHAR(n)` column: kept whole when it fits
+/// (lengths in bytes, as `check_value_bounds`), else cut only if everything
+/// past the limit is spaces, else an error (Postgres: value too long for type
+/// character varying(n)). Never the silent cut of an explicit cast.
+fn assign_text(text: String, to: ColumnType) -> Result<Value> {
+    let (max, name) = match to {
+        ColumnType::Varchar(max) => (max, "character varying"),
+        ColumnType::Char(max) => (max, "character"),
+        other => unreachable!("assign_text given {other:?}"),
+    };
+    let limit = usize::from(max);
+    let fits = text.len() <= limit;
+    let spaces_past_limit = text.is_char_boundary(limit.min(text.len()))
+        && text[limit.min(text.len())..].bytes().all(|b| b == b' ');
+    if !fits && !spaces_past_limit {
+        return Err(Error::SqlParse(format!(
+            "value too long for type {name}({max})"
+        )));
+    }
+    let mut text = text;
+    text.truncate(limit.min(text.len()));
+    Ok(match to {
+        ColumnType::Char(_) => Value::Char(text),
+        _ => Value::Varchar(text),
+    })
+}
+
+/// Text as a numeric that keeps every digit written: `'1.004'` is 1.004 at
+/// scale 3. Trailing fraction zeros beyond the engine's scale are dropped (the
+/// value is unchanged); a value that still needs more than
+/// `Decimal::MAX_SCALE` fraction digits or `Decimal::MAX_PRECISION` digits is
+/// an error, because the engine's decimal (an i64 mantissa) cannot hold it and
+/// rounding would change what is compared or computed.
+fn decimal_from_text_exact(text: &str) -> Result<Value> {
+    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    let too_precise = || {
+        Error::NumericOverflow(format!(
+            "numeric value \"{trimmed}\" has more digits than this engine's numeric holds \
+             exactly ({} digits, {} after the point)",
+            Decimal::MAX_PRECISION,
+            Decimal::MAX_SCALE
+        ))
+    };
+    // `parse_decimal_text` cuts digits past its cap; a cut is not exact.
+    let written_scale = trimmed.split_once('.').map_or(0, |(_, f)| f.len());
+    let (mut mantissa, scale) = parse_decimal_text(trimmed)?;
+    if usize::from(scale) != written_scale {
+        return Err(too_precise());
+    }
+    let mut scale = scale;
+    while scale > Decimal::MAX_SCALE && mantissa % 10 == 0 {
+        mantissa /= 10;
+        scale -= 1;
+    }
+    // Check the scale BEFORE constructing: `from_i64_with_scale` asserts it,
+    // and client text must never reach an assert.
+    if scale > Decimal::MAX_SCALE {
+        return Err(too_precise());
+    }
+    let mantissa = i64::try_from(mantissa).map_err(|_| too_precise())?;
+    let decimal = Decimal::from_i64_with_scale(mantissa, scale);
+    if decimal.exceeds_precision(Decimal::MAX_PRECISION) {
+        return Err(too_precise());
+    }
+    Ok(Value::Decimal(decimal))
 }
 
 /// Can a value of type `from` be cast to `to`? The bind-time gate; mirrors

@@ -443,7 +443,9 @@ SELECT upper(1)
 statement error needs a text operand
 SELECT 1 || 2
 
-statement error greatest
+# DB-01b: the quoted literal takes the common type, integer, and does not
+# parse (Postgres 18: invalid input syntax for type integer: "a").
+statement error invalid input syntax for type integer
 SELECT greatest(1, 'a')
 
 statement error concat
@@ -540,13 +542,21 @@ statement ok
 CREATE TABLE rates (id INT PRIMARY KEY, net DECIMAL(6,2), gross DECIMAL(6,3), amount DECIMAL(6,2))
 
 statement ok
-INSERT INTO rates VALUES (1, 7.50, 8.125, 7.50)
+INSERT INTO rates VALUES (1, 7.50, 8.125, 1.00)
 
-statement error an argument has no known type
+# Superseded by the number type rule (DB-01b): the CASE over two numeric scales
+# meets in the higher scale, as in Postgres 18, where this UPDATE succeeds and
+# the amount becomes 7.50. The row starts with amount 1.00, so a skipped write
+# shows (it used to start at 7.50, the value the test expected afterwards).
+statement ok
 UPDATE rates SET amount = CAST(COALESCE(CASE WHEN id = 1 THEN net ELSE gross END, 0) AS DECIMAL(6,2))
 
-statement error no known type
+# DB-01b: an outer column has its type in arithmetic now, so this runs, as in
+# Postgres 18 (row 1: mod(7.50 * 1, 2) = 1.50 for any row of k).
+query I
 SELECT id FROM rates WHERE EXISTS (SELECT 1 FROM k WHERE mod(rates.net * 1, 2) = 1.50)
+----
+1
 
 query T
 SELECT amount FROM rates

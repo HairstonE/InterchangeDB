@@ -32,8 +32,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{Error, Result};
-use crate::sql::ir::cast::{cast_value, record_cast_fault};
-use crate::sql::ir::function::{self, FunctionId};
+use crate::sql::ir::cast::{cast_value, record_cast_fault, type_untyped, Context};
+use crate::sql::ir::function::{self, division_by_zero, out_of_range, FunctionId};
 use crate::types::Tuple;
 use crate::types::{ColumnType, Decimal, Value};
 
@@ -100,9 +100,11 @@ pub enum Expression {
     /// / `CorrelatedExists`, so outer join-reorder remapping rewrites only
     /// `outer_cols` and never walks an inner plan. Per outer row the correlated
     /// evaluator substitutes `OuterRef(k)` → `Literal(v[k])` via
-    /// `substitute_outer_refs` before planning the inner. Appended after
-    /// `SubqueryResult` for bincode discriminant stability.
-    OuterRef(usize),
+    /// `substitute_outer_refs` before planning the inner. `ty` is the outer
+    /// column's type, known where the binder resolves the reference, so the
+    /// inner query types `o.amount + 1` or `o.flag = 'true'` like a local
+    /// column. Appended after `SubqueryResult` for bincode discriminant stability.
+    OuterRef { slot: usize, ty: ColumnType },
     /// A correlated scalar subquery used as a compare operand (H4c — Q2's
     /// `MIN`, Q17's `AVG`, Q20's inner `SUM`). `subquery` indexes the enclosing
     /// `Select`'s `correlated_subqueries` list (the inner template, carrying
@@ -154,6 +156,17 @@ pub enum Expression {
     /// subquery form (the binder refuses one). Appended LAST for bincode
     /// discriminant stability.
     Predicate(Box<Predicate>),
+    /// A parameter beside an operand of type `to` (`amount = $1`, `a + $1`, an
+    /// INSERT value). Not a user cast: `substitute_params` gives the value its
+    /// type through `cast::type_untyped` with this `context`, and returns that
+    /// function's error at once (Postgres converts a parameter when it is
+    /// bound, before anything runs). Appended LAST for bincode discriminant
+    /// stability.
+    TypedParameter {
+        index: usize,
+        to: ColumnType,
+        context: Context,
+    },
 }
 
 /// Arithmetic operator for `Expression::BinaryOp`.
@@ -376,7 +389,7 @@ impl Expression {
         match self {
             Expression::Literal(v) => Box::new(move |_t| v.clone()),
             Expression::Column(i) => Box::new(move |t| t[i].clone()),
-            Expression::Parameter(i) => {
+            Expression::Parameter(i) | Expression::TypedParameter { index: i, .. } => {
                 // Should have been substituted by PreparedStatement::execute
                 // before reaching compile. Treat as NULL at runtime — keeps
                 // closures total — but emit a debug_assert to surface the
@@ -396,7 +409,7 @@ impl Expression {
                 );
                 Box::new(move |_t| Value::Null)
             }
-            Expression::OuterRef(k) => {
+            Expression::OuterRef { slot: k, .. } => {
                 // Binder-established invariant: the correlated evaluator's
                 // `substitute_outer_refs` replaces every `OuterRef(k)` with a
                 // `Literal` before an inner template is planned + compiled.
@@ -543,24 +556,13 @@ impl Expression {
     }
 
     /// Recursively substitute `Parameter(i)` with `Literal(params[i])`.
-    /// Used by `PreparedStatement::execute` to bind parameters before
-    /// the plan is compiled. Returns an error if any parameter index is
-    /// out of bounds.
+    /// Returns an error if any parameter index is out of bounds, which is
+    /// how `Session::execute` (no values) refuses an unbound `$n`. A prepared
+    /// execution does not substitute: it binds again with the values
+    /// (`Binder::bind_with_params`), so it types like the inlined statement.
     pub fn substitute_params(self, params: &[Value]) -> crate::common::Result<Expression> {
         match self {
-            Expression::Parameter(i) => {
-                params
-                    .get(i)
-                    .cloned()
-                    .map(Expression::Literal)
-                    .ok_or_else(|| {
-                        crate::common::Error::SqlParse(format!(
-                            "prepared statement: parameter ${} not bound (only {} provided)",
-                            i + 1,
-                            params.len()
-                        ))
-                    })
-            }
+            Expression::Parameter(i) => lookup_parameter(i, params).map(Expression::Literal),
             // A scalar-subquery slot is NOT a user parameter — leave it for
             // substitute_subquery_results. Keeping the two namespaces separate
             // is the whole point: user-parameter binding must not clobber a
@@ -570,13 +572,24 @@ impl Expression {
             Expression::Literal(_)
             | Expression::Column(_)
             | Expression::SubqueryResult(_)
-            | Expression::OuterRef(_)
+            | Expression::OuterRef { .. }
             | Expression::CorrelatedScalar { .. } => Ok(self),
             Expression::BinaryOp { op, left, right } => Ok(Expression::BinaryOp {
                 op,
                 left: Box::new(left.substitute_params(params)?),
                 right: Box::new(right.substitute_params(params)?),
             }),
+            Expression::TypedParameter { index, to, context } => {
+                let value = lookup_parameter(index, params)?;
+                if matches!(value, Value::Null) {
+                    // A NULL keeps the type the binder gave it.
+                    return Ok(Expression::Cast {
+                        input: Box::new(Expression::Literal(Value::Null)),
+                        to,
+                    });
+                }
+                type_untyped(value, to, context).map(Expression::Literal)
+            }
             Expression::ExtractYear(arg) => Ok(Expression::ExtractYear(Box::new(
                 arg.substitute_params(params)?,
             ))),
@@ -589,6 +602,8 @@ impl Expression {
                 start,
                 length,
             }),
+            // A user-written cast stays lazy, as it always was: an error shows
+            // only if the expression is evaluated.
             Expression::Cast { input, to } => Ok(Expression::Cast {
                 input: Box::new(input.substitute_params(params)?),
                 to,
@@ -658,7 +673,8 @@ impl Expression {
             Expression::Literal(_)
             | Expression::Column(_)
             | Expression::Parameter(_)
-            | Expression::OuterRef(_)
+            | Expression::TypedParameter { .. }
+            | Expression::OuterRef { .. }
             | Expression::CorrelatedScalar { .. } => Ok(self),
             Expression::BinaryOp { op, left, right } => Ok(Expression::BinaryOp {
                 op,
@@ -725,25 +741,24 @@ impl Expression {
     /// exactly that many values.
     pub fn substitute_outer_refs(self, values: &[Value]) -> crate::common::Result<Expression> {
         match self {
-            Expression::OuterRef(k) => {
-                values
-                    .get(k)
-                    .cloned()
-                    .map(Expression::Literal)
-                    .ok_or_else(|| {
-                        crate::common::Error::Internal(format!(
-                            "OuterRef slot {} has no value (only {} supplied)",
-                            k,
-                            values.len()
-                        ))
-                    })
-            }
+            Expression::OuterRef { slot: k, .. } => values
+                .get(k)
+                .cloned()
+                .map(Expression::Literal)
+                .ok_or_else(|| {
+                    crate::common::Error::Internal(format!(
+                        "OuterRef slot {} has no value (only {} supplied)",
+                        k,
+                        values.len()
+                    ))
+                }),
             // A nested `CorrelatedScalar` inside a correlated template would be a
             // SECOND correlation level — the binder rejects multi-level, so this
             // is unreachable; pass it through rather than mis-substituting.
             Expression::Literal(_)
             | Expression::Column(_)
             | Expression::Parameter(_)
+            | Expression::TypedParameter { .. }
             | Expression::SubqueryResult(_)
             | Expression::CorrelatedScalar { .. } => Ok(self),
             Expression::BinaryOp { op, left, right } => Ok(Expression::BinaryOp {
@@ -815,13 +830,15 @@ impl Expression {
             Expression::Column(i) => column_types.get(*i).copied(),
             // Neither is statically typed: both are resolved to a `Literal`
             // (user binding / subquery result) before the plan is typed.
-            // `OuterRef` (substituted to a literal per outer row before the inner
-            // is planned) and `CorrelatedScalar` (never a typed output — only a
-            // direct compare operand, where narrowing tolerates `None`) join them.
+            // `CorrelatedScalar` (never a typed output — only a direct compare
+            // operand, where narrowing tolerates `None`) joins them.
             Expression::Parameter(_)
             | Expression::SubqueryResult(_)
-            | Expression::OuterRef(_)
             | Expression::CorrelatedScalar { .. } => None,
+            // The binder recorded the outer column's type.
+            Expression::OuterRef { ty, .. } => Some(*ty),
+            // The binder typed it from the operand beside it.
+            Expression::TypedParameter { to, .. } => Some(*to),
             Expression::BinaryOp { op, left, right } => {
                 // None propagates: a NULL-typed sub-expression makes the
                 // whole result NULL, exactly as `eval_binary_op` does.
@@ -1018,14 +1035,16 @@ impl std::fmt::Display for Expression {
             // `Value` has no `Display`; Debug is the honest fallback.
             Expression::Literal(v) => write!(f, "{:?}", v),
             // 1-based to match SQL's `$1` placeholder syntax.
-            Expression::Parameter(i) => write!(f, "${}", i + 1),
+            Expression::Parameter(i) | Expression::TypedParameter { index: i, .. } => {
+                write!(f, "${}", i + 1)
+            }
             // A scalar-subquery result slot: `subq{i}`, distinct from `$N` so
             // an EXPLAIN can tell a user parameter from a subquery placeholder.
             Expression::SubqueryResult(i) => write!(f, "subq{}", i),
             // A correlated outer-column reference (H4c): `outer{k}` (positional
             // into the outer form's `outer_cols`); a correlated scalar subquery:
             // `correlated{i}` (its `correlated_subqueries` slot).
-            Expression::OuterRef(k) => write!(f, "outer{}", k),
+            Expression::OuterRef { slot, .. } => write!(f, "outer{}", slot),
             Expression::CorrelatedScalar { subquery, .. } => write!(f, "correlated{}", subquery),
             Expression::BinaryOp { op, left, right } => {
                 let symbol = match op {
@@ -1265,8 +1284,9 @@ pub(crate) fn expr_contains_correlated(expr: &Expression) -> bool {
         Expression::Literal(_)
         | Expression::Column(_)
         | Expression::Parameter(_)
+        | Expression::TypedParameter { .. }
         | Expression::SubqueryResult(_)
-        | Expression::OuterRef(_) => false,
+        | Expression::OuterRef { .. } => false,
         Expression::BinaryOp { left, right, .. } => {
             expr_contains_correlated(left) || expr_contains_correlated(right)
         }
@@ -1653,74 +1673,91 @@ fn find_segment(seg: &[PatChar], chars: &[char], from: usize, end_bound: usize) 
     None
 }
 
-/// NULL-propagating arithmetic on `Value`. Type mismatch or div-by-zero
-/// yields `Value::Null` rather than an error — closures are infallible
-/// so SQL `WHERE` semantics are preserved (NULL → filtered row).
+fn lookup_parameter(index: usize, params: &[Value]) -> crate::common::Result<Value> {
+    params.get(index).cloned().ok_or_else(|| {
+        Error::SqlParse(format!(
+            "prepared statement: parameter ${} not bound (only {} provided)",
+            index + 1,
+            params.len()
+        ))
+    })
+}
+
+/// NULL-propagating arithmetic on `Value`. A NULL operand gives NULL. Every
+/// other failure (integer overflow, division by zero, decimal overflow, an
+/// operand pair the binder should have made equal) is an ERROR, parked with
+/// `record_cast_fault` like a failing CAST (closures are infallible; the model
+/// raises the fault after the statement), as Postgres does. The closure then
+/// yields NULL, which the statement never returns.
+///
+/// The number type rule (DB-01b) makes the binder cast both operands to one
+/// type, so the only pairs that reach here are the equal integer widths and
+/// the Decimal / Int pairs `infer_binary_op_type` lists.
 fn eval_binary_op(op: BinaryOp, l: Value, r: Value) -> Value {
     if matches!(l, Value::Null) || matches!(r, Value::Null) {
         return Value::Null;
     }
-    // NOTE (semantic, plan deviation): integer overflow yields NULL, not a
-    // SQL-standard error — expression closures are infallible by design,
-    // and NULL is this module's uniform "arithmetic failure" result
-    // (div-by-zero and Decimal overflow already collapse to NULL via
-    // `apply_decimal_op`). The prior `wrapping_*` silently returned a
-    // WRONG NUMBER; NULL at least propagates as "no value" (O3/E13).
-    match (l, r) {
-        (Value::Int32(a), Value::Int32(b)) => match op {
-            BinaryOp::Add => a.checked_add(b).map(Value::Int32).unwrap_or(Value::Null),
-            BinaryOp::Sub => a.checked_sub(b).map(Value::Int32).unwrap_or(Value::Null),
-            BinaryOp::Mul => a.checked_mul(b).map(Value::Int32).unwrap_or(Value::Null),
-            // checked_div also covers i32::MIN / -1 (overflow), not just /0.
-            BinaryOp::Div => a.checked_div(b).map(Value::Int32).unwrap_or(Value::Null),
-        },
-        (Value::Int64(a), Value::Int64(b)) => match op {
-            BinaryOp::Add => a.checked_add(b).map(Value::Int64).unwrap_or(Value::Null),
-            BinaryOp::Sub => a.checked_sub(b).map(Value::Int64).unwrap_or(Value::Null),
-            BinaryOp::Mul => a.checked_mul(b).map(Value::Int64).unwrap_or(Value::Null),
-            BinaryOp::Div => a.checked_div(b).map(Value::Int64).unwrap_or(Value::Null),
-        },
-        // Decimal × Decimal — uses the type's checked arithmetic. Scale
-        // mismatch on add/sub/div surfaces as NULL (the planner is
-        // responsible for inserting alignment when SQL requires it).
+    let result = match (l, r) {
+        (Value::Int32(a), Value::Int32(b)) => int_op(op, i64::from(a), i64::from(b), "integer")
+            .and_then(|n| i32::try_from(n).map_err(|_| out_of_range("integer")))
+            .map(Value::Int32),
+        (Value::Int64(a), Value::Int64(b)) => int_op(op, a, b, "bigint").map(Value::Int64),
+        // Decimal × Decimal — uses the type's checked arithmetic.
         (Value::Decimal(a), Value::Decimal(b)) => apply_decimal_op(op, &a, &b),
         // Int * Decimal (and symmetric) — TPC-C NewOrder needs this for
-        // `ol_amount = ol_quantity * i_price`. We promote the Int to a
-        // scale-0 Decimal so MUL produces the right sum-of-scales result.
-        // ADD/SUB/DIV would scale-mismatch and yield NULL — that's correct
-        // because mixing Int and Decimal additively requires an explicit
-        // cast in real SQL.
+        // `ol_amount = ol_quantity * i_price`. The Int promotes to a scale-0
+        // Decimal so MUL produces the right sum-of-scales result; the binder
+        // casts the Int to the Decimal's scale for ADD/SUB (equal scales).
         (Value::Int32(a), Value::Decimal(b)) => {
-            apply_decimal_op(op, &Decimal::from_i64_with_scale(a as i64, 0), &b)
+            apply_decimal_op(op, &Decimal::from_i64_with_scale(i64::from(a), 0), &b)
         }
         (Value::Int64(a), Value::Decimal(b)) => {
             apply_decimal_op(op, &Decimal::from_i64_with_scale(a, 0), &b)
         }
         (Value::Decimal(a), Value::Int32(b)) => {
-            apply_decimal_op(op, &a, &Decimal::from_i64_with_scale(b as i64, 0))
+            apply_decimal_op(op, &a, &Decimal::from_i64_with_scale(i64::from(b), 0))
         }
         (Value::Decimal(a), Value::Int64(b)) => {
             apply_decimal_op(op, &a, &Decimal::from_i64_with_scale(b, 0))
         }
-        // Other type mismatches (e.g., Int32 + Varchar) — Phase 13 may
-        // refuse these at bind time. For now: NULL keeps closures total.
-        _ => Value::Null,
-    }
+        (l, r) => Err(Error::Internal(format!(
+            "arithmetic on {:?} and {:?}: the binder must give both operands one type",
+            l.type_of(),
+            r.type_of()
+        ))),
+    };
+    result.unwrap_or_else(|err| {
+        record_cast_fault(err);
+        Value::Null
+    })
 }
 
-/// Dispatch the four arithmetic ops to `Decimal`'s checked methods. Any
-/// error (scale mismatch, overflow, div-by-zero) collapses to NULL.
-fn apply_decimal_op(op: BinaryOp, a: &Decimal, b: &Decimal) -> Value {
+/// Checked integer arithmetic in `i64`. `type_name` names the Postgres result
+/// type in the overflow error; an `integer` caller narrows the result itself.
+/// Division truncates toward zero (Rust's `/`), as Postgres.
+fn int_op(op: BinaryOp, a: i64, b: i64, type_name: &str) -> Result<i64> {
+    let result = match op {
+        BinaryOp::Add => a.checked_add(b),
+        BinaryOp::Sub => a.checked_sub(b),
+        BinaryOp::Mul => a.checked_mul(b),
+        BinaryOp::Div if b == 0 => return Err(division_by_zero()),
+        // i64::MIN / -1 is the one overflowing quotient.
+        BinaryOp::Div => a.checked_div(b),
+    };
+    result.ok_or_else(|| out_of_range(type_name))
+}
+
+/// Dispatch the four arithmetic ops to `Decimal`'s checked methods. An error
+/// (scale mismatch, overflow, division by zero) is returned for the caller to
+/// park as a fault.
+fn apply_decimal_op(op: BinaryOp, a: &Decimal, b: &Decimal) -> Result<Value> {
     let result = match op {
         BinaryOp::Add => a.add(b),
         BinaryOp::Sub => a.sub(b),
         BinaryOp::Mul => a.mul(b),
         BinaryOp::Div => a.div(b),
     };
-    match result {
-        Ok(d) => Value::Decimal(d),
-        Err(_) => Value::Null,
-    }
+    result.map(Value::Decimal)
 }
 
 /// Three-valued comparison over the canonical `Value::compare_sql` —
@@ -1745,6 +1782,7 @@ fn eval_compare(op: CompareOp, l: &Value, r: &Value) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::ir::cast::{clear_cast_fault, take_cast_fault};
 
     fn col(i: usize) -> Expression {
         Expression::Column(i)
@@ -1787,34 +1825,56 @@ mod tests {
         assert_eq!(f(&vec![Value::Int32(3)]), Value::Int32(8));
     }
 
-    #[test]
-    fn binary_op_div_by_zero_yields_null() {
-        let f = Expression::BinaryOp {
-            op: BinaryOp::Div,
-            left: Box::new(lit(Value::Int32(10))),
-            right: Box::new(lit(Value::Int32(0))),
-        }
-        .compile();
-        assert_eq!(f(&vec![]), Value::Null);
+    /// Run `f`, returning its value and the fault it parked (the closure is
+    /// infallible; the model raises the fault after the statement).
+    fn eval_with_fault(f: &dyn Fn(&Tuple) -> Value) -> (Value, Option<String>) {
+        clear_cast_fault();
+        let value = f(&vec![]);
+        (value, take_cast_fault().map(|e| e.to_string()))
+    }
+
+    fn div(l: Value, r: Value) -> Expression {
+        binop(BinaryOp::Div, lit(l), lit(r))
     }
 
     #[test]
-    fn int_overflow_yields_null_not_wrap() {
-        // O3: checked arithmetic — overflow is "no value", never a wrapped
-        // wrong number. (See the NOTE in eval_binary_op for why NULL
-        // rather than a SQL error.)
-        let f = add(lit(Value::Int64(i64::MAX)), lit(Value::Int64(1))).compile();
-        assert_eq!(f(&vec![]), Value::Null);
-        let g = add(lit(Value::Int32(i32::MAX)), lit(Value::Int32(1))).compile();
-        assert_eq!(g(&vec![]), Value::Null);
-        // i32::MIN / -1 overflows too — checked_div covers it, not just /0.
-        let h = Expression::BinaryOp {
-            op: BinaryOp::Div,
-            left: Box::new(lit(Value::Int32(i32::MIN))),
-            right: Box::new(lit(Value::Int32(-1))),
+    fn binary_op_div_by_zero_is_an_error() {
+        // Postgres: `SELECT 10 / 0` is ERROR: division by zero, for every
+        // number type (checked against Postgres 18).
+        for expr in [
+            div(Value::Int32(10), Value::Int32(0)),
+            div(Value::Int64(10), Value::Int64(0)),
+            div(dec(1000, 2), dec(0, 2)),
+        ] {
+            let (value, fault) = eval_with_fault(&expr.compile());
+            assert_eq!(value, Value::Null);
+            assert!(fault.unwrap().contains("division by zero"));
         }
-        .compile();
-        assert_eq!(h(&vec![]), Value::Null);
+    }
+
+    #[test]
+    fn int_overflow_is_an_error_not_wrap_or_null() {
+        // Postgres: int4 overflow is `integer out of range`, int8 overflow is
+        // `bigint out of range` (checked against Postgres 18).
+        let f = add(lit(Value::Int64(i64::MAX)), lit(Value::Int64(1))).compile();
+        assert!(eval_with_fault(&f)
+            .1
+            .unwrap()
+            .contains("bigint out of range"));
+        let g = add(lit(Value::Int32(i32::MAX)), lit(Value::Int32(1))).compile();
+        assert!(eval_with_fault(&g)
+            .1
+            .unwrap()
+            .contains("integer out of range"));
+        // i32::MIN / -1 overflows too, and is not a division by zero.
+        let h = div(Value::Int32(i32::MIN), Value::Int32(-1)).compile();
+        assert!(eval_with_fault(&h)
+            .1
+            .unwrap()
+            .contains("integer out of range"));
+        // The wider type holds what the narrower one cannot: no error.
+        let ok = add(lit(Value::Int64(i64::from(i32::MAX))), lit(Value::Int64(1))).compile();
+        assert_eq!(eval_with_fault(&ok), (Value::Int64(2_147_483_648), None));
     }
 
     #[test]
@@ -1824,9 +1884,13 @@ mod tests {
     }
 
     #[test]
-    fn binary_op_type_mismatch_yields_null() {
+    fn binary_op_type_mismatch_is_an_error_not_null() {
+        // The binder gives both operands one type; a pair that still differs
+        // is a bug upstream and must not read as "no value".
         let f = add(lit(Value::Int32(1)), lit(Value::Varchar("x".into()))).compile();
-        assert_eq!(f(&vec![]), Value::Null);
+        assert!(eval_with_fault(&f).1.is_some());
+        let g = add(lit(Value::Int32(1)), lit(Value::Int64(1))).compile();
+        assert!(eval_with_fault(&g).1.is_some());
     }
 
     // ---- column_type: static type inference (mirrors eval_binary_op) ----
@@ -1999,6 +2063,8 @@ mod tests {
                 }
             }
         }
+        // The mismatched pairs parked faults; this thread must not carry them.
+        clear_cast_fault();
     }
 
     // ---- Display ----

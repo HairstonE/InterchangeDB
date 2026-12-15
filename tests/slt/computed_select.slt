@@ -29,13 +29,15 @@ SELECT a + b, a * 2, a FROM nums ORDER BY pk
 24 40 20
 NULL 10 5
 
-# Division by zero yields NULL for that row's value (row 2 is 20 / 0).
-#   10/2 = 5, 20/0 = NULL, 5/5 = 1
-query I
+# Division by zero is an error, as in Postgres 18 (row 2 is 20 / 0).
+statement error division by zero
 SELECT a / c FROM nums ORDER BY pk
+
+# Without the zero row: 10/2 = 5, 5/5 = 1.
+query I
+SELECT a / c FROM nums WHERE c <> 0 ORDER BY pk
 ----
 5
-NULL
 1
 
 # ---- display-order freedom (grouped) -------------------------------------
@@ -134,10 +136,9 @@ SELECT 100.00 * SUM(x) / SUM(y) FROM parts
 statement error must be a group key
 SELECT region, SUM(total) - total FROM sales GROUP BY region
 
-# An uninferable computed item: Varchar + Int has no arithmetic, so the
-# Compute schema builder refuses to type it (the same loud "cannot infer"
-# the aggregate kernel makes for an untypeable argument).
-statement error cannot infer
+# Varchar + Int has no arithmetic: the binder refuses it, with Postgres 18's
+# message ("operator does not exist: character varying + integer").
+statement error operator does not exist
 SELECT region + 1 FROM sales
 
 # ---- EXPLAIN goldens: the Compute tree -----------------------------------

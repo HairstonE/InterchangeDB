@@ -180,9 +180,9 @@ SELECT SUM(CASE WHEN s LIKE 'ap%' THEN d ELSE NULL END) FROM t
 ----
 300.00
 
-# Type-mismatch across branches (Int vs Varchar) can't be coerced → the CASE
-# is uninferable → the loud "cannot infer" contract at build.
-statement error cannot infer
+# DB-01b: a quoted branch takes the CASE's type, integer, and 'x' does not
+# parse (Postgres 18: invalid input syntax for type integer: "x").
+statement error invalid input syntax for type integer
 SELECT id, CASE WHEN n > 5 THEN 1 ELSE 'x' END FROM t
 
 # Simple CASE (an operand after CASE) is a named refusal — searched CASE only.

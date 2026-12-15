@@ -14,7 +14,7 @@ use crate::catalog::Schema;
 use crate::common::Result;
 use crate::execution::{count_result_schema, Executor, Tuple};
 use crate::layout::DataLayout;
-use crate::sql::ir::cast::take_cast_fault;
+use crate::sql::ir::cast::{cast_fault_pending, take_cast_fault};
 use crate::storage::StorageEngine;
 use crate::table::Table;
 use crate::types::Value;
@@ -60,6 +60,10 @@ impl<E: StorageEngine + 'static, L: DataLayout> Executor for Delete<E, L> {
         if let Some(fault) = take_cast_fault() {
             return Err(fault);
         }
+        assert!(
+            !cast_fault_pending(),
+            "a cast fault is pending at DELETE's write"
+        );
         // WRITE phase: the child is fully drained; apply the staged deletes.
         let count = staged.len() as i64;
         for pk_values in &staged {

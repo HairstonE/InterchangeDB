@@ -30,6 +30,7 @@
 //! anonymous `?` form requires occurrence-order tracking in the binder
 //! and is deferred — Phase 14 territory.
 
+use sqlparser::ast::Statement;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -59,7 +60,10 @@ const MAX_IN_SUBQUERY_ROWS: usize = 1 << 20;
 /// different parameter bindings. Returned by `Session::prepare`.
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
+    /// The statement bound once, at prepare, with its parameters untyped.
     pub logical: LogicalPlan,
+    /// The parsed statement, bound again with the values at each execution.
+    statement: Statement,
 }
 
 /// Outcome of a single `Session::execute` call.
@@ -150,7 +154,9 @@ impl<E: StorageEngine + 'static> Session<E> {
             ));
         }
         let stmt = stmts.into_iter().next().unwrap();
-        let logical = self.binder.bind(stmt)?;
+        // A `$n` has no value here: substituting nothing refuses the statement
+        // before any work, instead of running it with the parameter as NULL.
+        let logical = self.binder.bind(stmt)?.substitute_params(&[])?;
         self.execute_logical(logical)
     }
 
@@ -161,9 +167,10 @@ impl<E: StorageEngine + 'static> Session<E> {
 
     /// P13.7: Parse + bind a SQL statement, returning a
     /// `PreparedStatement` that can be executed many times with
-    /// different parameter values. Parsing and binding are paid
-    /// once; each `execute_prepared` call substitutes parameters and
-    /// re-plans against the current catalog state.
+    /// different parameter values. Parsing is paid once, and the bind
+    /// here reports the statement's errors at prepare time; each
+    /// `execute_prepared` call binds again with the values and re-plans
+    /// against the current catalog state.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
         let stmts = parse(sql)?;
         if stmts.is_empty() {
@@ -174,9 +181,9 @@ impl<E: StorageEngine + 'static> Session<E> {
                 "prepare: multiple statements per prepare() not supported".into(),
             ));
         }
-        let stmt = stmts.into_iter().next().unwrap();
-        let logical = self.binder.bind(stmt)?;
-        Ok(PreparedStatement { logical })
+        let statement = stmts.into_iter().next().unwrap();
+        let logical = self.binder.bind(statement.clone())?;
+        Ok(PreparedStatement { logical, statement })
     }
 
     /// Execute a previously-prepared statement with bound parameters.
@@ -186,7 +193,14 @@ impl<E: StorageEngine + 'static> Session<E> {
         ps: &PreparedStatement,
         params: &[Value],
     ) -> Result<QueryResult> {
-        let logical = ps.logical.clone().substitute_params(params)?;
+        // DB-01b: the values are bound as the literals they are, so every
+        // typing rule runs over the whole statement and a prepared statement
+        // types exactly like the same statement with its values written in.
+        // Substituting values into the plan bound at prepare would keep the
+        // types guessed there (`($1 + 1) + 2` with a bigint).
+        // NOTE: this costs one bind per execution (planning already runs per
+        // execution); the share is measured in the DB-01b round 3 report.
+        let logical = self.binder.bind_with_params(ps.statement.clone(), params)?;
         self.execute_logical(logical)
     }
 
@@ -253,7 +267,7 @@ impl<E: StorageEngine + 'static> Session<E> {
         // the planner (never executing them) and DML has none, so both pass
         // through with empty slices.
         let (logical, in_sets, correlated) = if is_select_shape {
-            match self.resolve_subqueries(logical, &engine_handle) {
+            match self.resolve_subqueries(logical, &engine_handle, false) {
                 Ok(triple) => triple,
                 Err(e) => {
                     if implicit {
@@ -360,16 +374,23 @@ impl<E: StorageEngine + 'static> Session<E> {
     ///   0-based slots; rather than risk a mis-indexed slice we reject that
     ///   loudly — a recorded lever, never silent wrong results. No target query
     ///   (Q22's outer carries no subqueries) needs it.
+    ///
+    /// `returns_no_row` is true below a SELECT under LIMIT 0: then no subquery
+    /// runs at any depth, derived tables and WITH queries included (DB-01b D4).
     fn resolve_subqueries<H>(
         &self,
         logical: LogicalPlan,
         engine: &Arc<H>,
+        returns_no_row: bool,
     ) -> Result<(LogicalPlan, Vec<InSubquerySet>, Vec<CorrelatedEvaluator>)>
     where
         H: StorageEngine + 'static,
     {
+        let returns_no_row =
+            returns_no_row || matches!(logical, LogicalPlan::Select { limit: Some(0), .. });
         // 1. THIS Select's OWN scalars (baked to literals) + OWN IN/EXISTS sets.
-        let (mut logical, mut in_sets) = self.resolve_select_subqueries(logical, engine)?;
+        let (mut logical, mut in_sets) =
+            self.resolve_select_subqueries(logical, engine, returns_no_row)?;
         // 2. THIS Select's OWN correlated templates → per-outer-row evaluators.
         let mut correlated = self.build_correlated_evaluators(&logical, engine);
 
@@ -383,7 +404,8 @@ impl<E: StorageEngine + 'static> Session<E> {
         if !derived.is_empty() {
             let mut resolved_derived = Vec::with_capacity(derived.len());
             for d in derived {
-                let (dp, d_in, d_corr) = self.resolve_subqueries(*d.plan, engine)?;
+                let (dp, d_in, d_corr) =
+                    self.resolve_subqueries(*d.plan, engine, returns_no_row)?;
                 // The derived's 0-based slots index the global slice correctly
                 // only while it is still empty — see the method doc. Both sides
                 // non-empty ⇒ renumbering required ⇒ loud rejection.
@@ -430,6 +452,7 @@ impl<E: StorageEngine + 'static> Session<E> {
         &self,
         logical: LogicalPlan,
         engine: &Arc<H>,
+        returns_no_row: bool,
     ) -> Result<(LogicalPlan, Vec<InSubquerySet>)>
     where
         H: StorageEngine + 'static,
@@ -445,6 +468,17 @@ impl<E: StorageEngine + 'static> Session<E> {
             // No subqueries (or not a SELECT): nothing to resolve.
             _ => return Ok((logical, Vec::new())),
         };
+
+        // A SELECT under LIMIT 0 (its own, or an enclosing one) returns no row,
+        // so its subqueries are not run (DB-01b D4, as Postgres: a division by
+        // zero inside one must not fail the statement). Each scalar slot stands
+        // in as NULL and each IN/EXISTS set as empty only so the plan builds;
+        // the LIMIT pulls no row on either execution model.
+        if returns_no_row {
+            let nulls = vec![Value::Null; scalar_plans.len()];
+            let empty_sets = vec![InSubquerySet::default(); in_plans.len()];
+            return Ok((logical.substitute_subquery_results(&nulls)?, empty_sets));
+        }
 
         // Scalar subqueries first: run each, reduce to a value, then substitute
         // every `SubqueryResult(slot)` with `Literal(values[slot])`. A SEPARATE
@@ -477,7 +511,7 @@ impl<E: StorageEngine + 'static> Session<E> {
     where
         H: StorageEngine + 'static,
     {
-        let (resolved, in_sets, correlated) = self.resolve_subqueries(logical, engine)?;
+        let (resolved, in_sets, correlated) = self.resolve_subqueries(logical, engine, false)?;
         let physical = self.planner.plan(resolved, &self.catalog)?;
         match physical {
             PhysicalPlan::Query(physop) => {

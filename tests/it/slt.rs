@@ -179,6 +179,11 @@ fn run_slt(name: &str) {
 }
 
 #[test]
+fn slt_number_types() {
+    run_slt("number_types.slt");
+}
+
+#[test]
 fn slt_order_by() {
     run_slt("order_by.slt");
 }

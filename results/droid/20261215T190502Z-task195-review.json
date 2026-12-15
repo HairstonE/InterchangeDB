@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-15T19:05:02Z",
+  "finished_at": "2026-12-15T19:08:17Z",
+  "model": "gpt-6.2-sol",
+  "task": 195,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 192989,
+    "num_turns": 84,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"note\",\n      \"file\": \"pgserver/src/handlers.rs\",\n      \"line\": 232,\n      \"summary\": \"The existing failed-transaction handler bypasses the binder and silently drops AND CHAIN.\",\n      \"failure_scenario\": \"Over the PostgreSQL wire, create t, run BEGIN, and run SELECT missing_column FROM t to fail the transaction. COMMIT AND CHAIN then rolls back and reports an idle connection instead of refusing the clause or starting a new transaction. A subsequent INSERT INTO t VALUES (1) autocommits, so the row survives a following ROLLBACK.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"src/session.rs\",\n      \"line\": 189,\n      \"summary\": \"A prepared UPDATE can still modify a primary key if the table is replaced after binding.\",\n      \"failure_scenario\": \"Create t with columns (id INT PRIMARY KEY, v INT) and prepare UPDATE t SET v = 20. Drop t through Catalog::drop_table, recreate it as (id INT, v INT PRIMARY KEY), and insert (1, 10). Executing the prepared statement writes v = 20 under the old key 10, so SELECT v FROM t WHERE v = 20 finds no row.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder.rs\",\n      \"line\": 1384,\n      \"summary\": \"Existing case-sensitive name resolution lets differently cased spellings evade the duplicate-assignment check.\",\n      \"failure_scenario\": \"Create t with columns (id INT PRIMARY KEY, code INT, \\\"CODE\\\" INT) and insert (1, 10, 20). UPDATE t SET code = 11, CODE = 22 WHERE id = 1 updates both columns here. PostgreSQL folds the unquoted CODE to code, rejects the duplicate assignment, and leaves the row unchanged.\"\n    }\n  ]\n}",
+    "session_id": "c0e4f14d-eeda-498d-bccc-8b8bab167626",
+    "usage": {
+      "input_tokens": 360,
+      "output_tokens": 9024,
+      "cache_read_input_tokens": 1435523,
+      "cache_creation_input_tokens": 124479,
+      "factory_credits": 218295,
+      "thinking_tokens": 5140,
+      "ttft_ms": 2291.0555555555557
+    }
+  }
+}

@@ -152,7 +152,11 @@ fn select_with_range_predicate_falls_back_to_seqscan() {
 #[test]
 fn update_with_indexed_predicate_uses_indexscan() {
     let s = setup_with_name_index();
-    let text = explain_of(plan_sql(&s, "UPDATE t SET id = 99 WHERE name = 'alpha'"));
+    // SET targets a non-key column: an UPDATE of a key column is refused until Q-107 lands.
+    let text = explain_of(plan_sql(
+        &s,
+        "UPDATE t SET name = 'beta' WHERE name = 'alpha'",
+    ));
     assert!(
         text.contains("IndexScan"),
         "expected index-driven UPDATE:\n{}",

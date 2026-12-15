@@ -316,22 +316,74 @@ impl<E: StorageEngine> Binder<E> {
             Statement::Update {
                 table,
                 assignments,
+                from,
                 selection,
-                ..
-            } => self.bind_update(table, assignments, selection),
+                returning,
+            } => {
+                refuse_present(&[
+                    (from.is_some(), "UPDATE ... FROM"),
+                    (returning.is_some(), "UPDATE ... RETURNING"),
+                ])?;
+                self.bind_update(table, assignments, selection)
+            }
             Statement::Delete(del) => self.bind_delete(del),
-            Statement::StartTransaction { .. } => Ok(LogicalPlan::BeginTxn),
-            Statement::Commit { .. } => Ok(LogicalPlan::CommitTxn),
-            Statement::Rollback { .. } => Ok(LogicalPlan::AbortTxn),
-            Statement::Explain { statement, .. } => {
+            Statement::StartTransaction {
+                modes,
+                // BEGIN vs START TRANSACTION: the same statement.
+                begin: _,
+                modifier,
+            } => {
+                refuse_present(&[
+                    (
+                        !modes.is_empty(),
+                        "a transaction mode (isolation level, READ ONLY/WRITE)",
+                    ),
+                    (
+                        modifier.is_some(),
+                        "a transaction modifier (DEFERRED/IMMEDIATE/EXCLUSIVE)",
+                    ),
+                ])?;
+                Ok(LogicalPlan::BeginTxn)
+            }
+            Statement::Commit { chain } => {
+                refuse_present(&[(chain, "COMMIT AND CHAIN")])?;
+                Ok(LogicalPlan::CommitTxn)
+            }
+            Statement::Rollback { chain, savepoint } => {
+                refuse_present(&[
+                    (chain, "ROLLBACK AND CHAIN"),
+                    (savepoint.is_some(), "ROLLBACK TO SAVEPOINT"),
+                ])?;
+                Ok(LogicalPlan::AbortTxn)
+            }
+            Statement::Explain {
+                // EXPLAIN, DESCRIBE and DESC are the same statement here.
+                describe_alias: _,
+                analyze,
+                verbose,
+                statement,
+                format,
+            } => {
+                refuse_present(&[
+                    (analyze, "EXPLAIN ANALYZE"),
+                    (verbose, "EXPLAIN VERBOSE"),
+                    (format.is_some(), "EXPLAIN FORMAT"),
+                ])?;
                 let inner = self.bind(*statement)?;
                 Ok(LogicalPlan::Explain(Box::new(inner)))
             }
-            Statement::Analyze { table_name, .. } => {
-                // We only care about the table name; partitions / for_columns
-                // / cache_metadata / noscan / compute_statistics options
-                // are silently accepted (Phase 14 always does full table-scan
-                // + all-columns analysis).
+            Statement::Analyze {
+                table_name,
+                // Accepted on purpose: Phase 14 always does a full table scan
+                // over all columns, which satisfies every one of these
+                // options (only the amount of statistics work differs).
+                partitions: _,
+                for_columns: _,
+                columns: _,
+                cache_metadata: _,
+                noscan: _,
+                compute_statistics: _,
+            } => {
                 let name = object_name_to_string(&table_name);
                 // Validate the table exists at bind time so the SQL surface
                 // returns a clean error rather than dispatching an executor
@@ -356,7 +408,20 @@ impl<E: StorageEngine> Binder<E> {
     /// loudly — silently ignoring index options would corrupt the user's
     /// expectations about what the index provides.
     fn bind_create_index(&self, ci: ast::CreateIndex) -> Result<LogicalPlan> {
-        let name = match &ci.name {
+        // Exhaustive: a field sqlparser adds later must be handled here.
+        let ast::CreateIndex {
+            name,
+            table_name,
+            using,
+            columns: index_columns,
+            unique,
+            concurrently,
+            if_not_exists,
+            include,
+            nulls_distinct,
+            predicate,
+        } = ci;
+        let name = match &name {
             Some(n) => object_name_to_string(n),
             None => {
                 return Err(Error::SqlParse(
@@ -364,17 +429,17 @@ impl<E: StorageEngine> Binder<E> {
                 ))
             }
         };
-        if ci.concurrently || ci.if_not_exists || !ci.include.is_empty() {
+        if concurrently || if_not_exists || !include.is_empty() {
             return Err(Error::SqlParse(
                 "unsupported CREATE INDEX option (CONCURRENTLY / IF NOT EXISTS / INCLUDE)".into(),
             ));
         }
-        if ci.nulls_distinct.is_some() || ci.predicate.is_some() {
+        if nulls_distinct.is_some() || predicate.is_some() {
             return Err(Error::SqlParse(
                 "unsupported CREATE INDEX option (NULLS DISTINCT / partial WHERE)".into(),
             ));
         }
-        let backend = match &ci.using {
+        let backend = match &using {
             None => IndexBackend::BTree,
             Some(id) => match id.value.to_ascii_lowercase().as_str() {
                 "btree" => IndexBackend::BTree,
@@ -387,11 +452,11 @@ impl<E: StorageEngine> Binder<E> {
             },
         };
 
-        let table = object_name_to_string(&ci.table_name);
+        let table = object_name_to_string(&table_name);
         let schema = self.catalog.get_table(&table)?;
-        let mut columns = Vec::with_capacity(ci.columns.len());
-        for obe in &ci.columns {
-            if obe.asc == Some(false) || obe.nulls_first.is_some() {
+        let mut columns = Vec::with_capacity(index_columns.len());
+        for obe in &index_columns {
+            if obe.asc == Some(false) || obe.nulls_first.is_some() || obe.with_fill.is_some() {
                 return Err(Error::SqlParse(
                     "index columns support neither DESC nor NULLS ordering".into(),
                 ));
@@ -423,12 +488,13 @@ impl<E: StorageEngine> Binder<E> {
             name,
             table,
             columns,
-            unique: ci.unique,
+            unique,
             backend,
         })
     }
 
     fn bind_create_table(&self, ct: ast::CreateTable) -> Result<LogicalPlan> {
+        refuse_unread_create_table_clauses(&ct)?;
         let name = object_name_to_string(&ct.name);
         refuse_empty_name(&name)?;
         let mut columns: Vec<ColumnDef> = Vec::with_capacity(ct.columns.len());
@@ -436,21 +502,30 @@ impl<E: StorageEngine> Binder<E> {
 
         for (idx, col) in ct.columns.iter().enumerate() {
             let coldef = self.bind_column_def(col)?;
+            if columns.iter().any(|seen| seen.name == coldef.name) {
+                return Err(Error::SqlParse(format!(
+                    "binder: column '{}' specified more than once",
+                    coldef.name
+                )));
+            }
             // Detect inline `PRIMARY KEY` column option.
-            let is_inline_pk = col.options.iter().any(|opt| {
-                matches!(
-                    opt.option,
-                    ColumnOption::Unique {
-                        is_primary: true,
-                        ..
-                    }
-                )
-            });
-            if is_inline_pk {
-                if inline_pk.is_some() {
-                    return Err(Error::SqlParse(
-                        "binder: multiple inline PRIMARY KEY columns".into(),
-                    ));
+            let inline_pk_options = col
+                .options
+                .iter()
+                .filter(|opt| {
+                    matches!(
+                        opt.option,
+                        ColumnOption::Unique {
+                            is_primary: true,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            if inline_pk_options > 0 {
+                // `a INT PRIMARY KEY PRIMARY KEY` is a second key too.
+                if inline_pk.is_some() || inline_pk_options > 1 {
+                    return Err(multiple_primary_keys());
                 }
                 inline_pk = Some(vec![idx]);
             }
@@ -464,6 +539,9 @@ impl<E: StorageEngine> Binder<E> {
                 columns: pk_cols, ..
             } = c
             {
+                if table_pk.is_some() {
+                    return Err(multiple_primary_keys());
+                }
                 let mut indices = Vec::with_capacity(pk_cols.len());
                 for name in pk_cols {
                     let pos = columns
@@ -475,19 +553,20 @@ impl<E: StorageEngine> Binder<E> {
                                 name.value
                             ))
                         })?;
+                    if indices.contains(&pos) {
+                        return Err(Error::SqlParse(format!(
+                            "binder: column '{}' appears twice in primary key constraint",
+                            name.value
+                        )));
+                    }
                     indices.push(pos);
                 }
                 table_pk = Some(indices);
-                break;
             }
         }
 
         let primary_key = match (inline_pk, table_pk) {
-            (Some(_), Some(_)) => {
-                return Err(Error::SqlParse(
-                    "binder: both inline and table-level PRIMARY KEY".into(),
-                ))
-            }
+            (Some(_), Some(_)) => return Err(multiple_primary_keys()),
             (Some(pk), None) | (None, Some(pk)) => pk,
             (None, None) => {
                 return Err(Error::SqlParse(format!(
@@ -513,6 +592,7 @@ impl<E: StorageEngine> Binder<E> {
     }
 
     fn bind_column_def(&self, c: &AstColumnDef) -> Result<ColumnDef> {
+        refuse_unread_column_options(c)?;
         let ty = map_data_type(&c.data_type)?;
         // ANSI SQL: inline PRIMARY KEY implies NOT NULL. Our catalog
         // enforces non-nullable PK columns, so collapse both cases here.
@@ -1201,20 +1281,16 @@ impl<E: StorageEngine> Binder<E> {
     // -----------------------------------------------------------------------
 
     fn bind_insert(&self, ins: ast::Insert) -> Result<LogicalPlan> {
+        refuse_unread_insert_clauses(&ins)?;
         let table_name = object_name_to_string(&ins.table_name);
         let schema = self.catalog.get_table(&table_name)?;
 
         let source = ins
             .source
             .ok_or_else(|| Error::SqlParse("binder: INSERT without source not supported".into()))?;
-        let values = match *source.body {
-            SetExpr::Values(Values { rows, .. }) => rows,
-            other => {
-                return Err(Error::SqlParse(format!(
-                    "binder: INSERT … SELECT is Phase 12; got {:?}",
-                    other
-                )))
-            }
+        refuse_unread_insert_source(&source)?;
+        let SetExpr::Values(Values { rows: values, .. }) = *source.body else {
+            unreachable!("refuse_unread_insert_source accepts only a VALUES body");
         };
 
         // Column list. INSERT INTO t VALUES … → schema order;
@@ -1238,6 +1314,15 @@ impl<E: StorageEngine> Binder<E> {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+
+        for (pos, idx) in col_indices.iter().enumerate() {
+            if col_indices[..pos].contains(idx) {
+                return Err(Error::SqlParse(format!(
+                    "binder: column '{}' specified more than once",
+                    schema.columns[*idx].name
+                )));
+            }
+        }
 
         let mut rows: Vec<Vec<Expression>> = Vec::with_capacity(values.len());
         for row in values {
@@ -1281,15 +1366,7 @@ impl<E: StorageEngine> Binder<E> {
                 "binder: UPDATE with JOIN is Phase 12".into(),
             ));
         }
-        let table_name = match table.relation {
-            TableFactor::Table { name, .. } => object_name_to_string(&name),
-            other => {
-                return Err(Error::SqlParse(format!(
-                    "binder: UPDATE target must be a named table, got {:?}",
-                    other
-                )))
-            }
-        };
+        let table_name = dml_target_name(&table.relation, "UPDATE")?;
         let schema = self.catalog.get_table(&table_name)?;
         let scope = Scope::single(table_name.clone(), schema.clone());
 
@@ -1314,6 +1391,18 @@ impl<E: StorageEngine> Binder<E> {
                 }
             };
             let idx = column_index(&scope, &col_name)?;
+            // NOTE (Q-107): the row stays under its OLD storage key, so a later
+            // lookup by the new key finds nothing. Refused (even `SET id = id`,
+            // the simplest rule) until the row move lands; then remove this.
+            if schema.primary_key.contains(&idx) {
+                return Err(refused_q107());
+            }
+            // Postgres refuses a column assigned twice; the last would win silently.
+            if set_clauses.iter().any(|(seen, _)| *seen == idx) {
+                return Err(Error::SqlParse(format!(
+                    "binder: multiple assignments to the same column '{col_name}'"
+                )));
+            }
             // Single-table scope in UPDATE — table[0] is the target.
             let target_ty = scope.tables[0].schema.columns[idx].ty;
             let expr = bind_expression(&scope, a.value, self)?;
@@ -1348,8 +1437,24 @@ impl<E: StorageEngine> Binder<E> {
     // -----------------------------------------------------------------------
 
     fn bind_delete(&self, del: ast::Delete) -> Result<LogicalPlan> {
+        let ast::Delete {
+            tables,
+            from,
+            using,
+            selection,
+            returning,
+            order_by,
+            limit,
+        } = del;
+        refuse_present(&[
+            (!tables.is_empty(), "DELETE of several named tables"),
+            (using.is_some(), "DELETE ... USING"),
+            (returning.is_some(), "DELETE ... RETURNING"),
+            (!order_by.is_empty(), "DELETE ... ORDER BY"),
+            (limit.is_some(), "DELETE ... LIMIT"),
+        ])?;
         // sqlparser 0.50 Delete.from is FromTable, which contains the table list.
-        let tables = match del.from {
+        let tables = match from {
             ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t) => t,
         };
         if tables.len() != 1 {
@@ -1363,20 +1468,12 @@ impl<E: StorageEngine> Binder<E> {
                 "binder: DELETE with JOIN is Phase 12".into(),
             ));
         }
-        let table_name = match &twj.relation {
-            TableFactor::Table { name, .. } => object_name_to_string(name),
-            other => {
-                return Err(Error::SqlParse(format!(
-                    "binder: DELETE target must be a named table, got {:?}",
-                    other
-                )))
-            }
-        };
+        let table_name = dml_target_name(&twj.relation, "DELETE")?;
         let schema = self.catalog.get_table(&table_name)?;
         let scope = Scope::single(table_name.clone(), schema);
 
         let mut ctx = SubqueryCtx::new(self, 0);
-        let filter = match del.selection {
+        let filter = match selection {
             Some(e) => Some(bind_predicate(&scope, e, &mut ctx)?),
             None => None,
         };
@@ -1469,6 +1566,323 @@ fn refuse_unread_clauses(q: &Query) -> Result<()> {
         Some(clause) => Err(Error::SqlParse(format!(
             "binder: {clause} is not supported"
         ))),
+    }
+}
+
+/// Refuse the first present clause, in the wording of `refuse_unread_clauses`.
+fn refuse_present(clauses: &[(bool, &str)]) -> Result<()> {
+    match clauses.iter().find(|(present, _)| *present) {
+        None => Ok(()),
+        Some((_, clause)) => Err(refused(clause)),
+    }
+}
+
+/// Postgres wording: `multiple primary keys for table "t" are not allowed`.
+fn multiple_primary_keys() -> Error {
+    Error::SqlParse("binder: multiple primary keys for table are not allowed".into())
+}
+
+fn refused_q107() -> Error {
+    Error::SqlParse("binder: UPDATE of a primary key column is not supported (Q-107)".into())
+}
+
+fn refused(clause: &str) -> Error {
+    Error::SqlParse(format!("binder: {clause} is not supported"))
+}
+
+/// The table an UPDATE or DELETE writes to. Every field of the table factor
+/// is named so that a new one cannot be dropped silently; `name` is the only
+/// one the binder reads. An alias is refused because the WHERE and SET
+/// scopes are keyed by the table name, so `x.id` would not resolve (or worse,
+/// would resolve to another table).
+fn dml_target_name(relation: &TableFactor, verb: &str) -> Result<String> {
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+    } = relation
+    else {
+        return Err(Error::SqlParse(format!(
+            "binder: {verb} target must be a named table, got {relation:?}"
+        )));
+    };
+    let alias_clause = format!("an alias on the {verb} target");
+    refuse_present(&[
+        (alias.is_some(), &alias_clause),
+        (
+            args.is_some()
+                || !with_hints.is_empty()
+                || version.is_some()
+                || *with_ordinality
+                || !partitions.is_empty(),
+            "a table function, hint, version, ordinality or partition clause on a DML target",
+        ),
+    ])?;
+    Ok(object_name_to_string(name))
+}
+
+/// `CREATE TABLE` fields the binder does not read. Exhaustive destructure: a
+/// field sqlparser adds later fails to compile here instead of being ignored.
+/// Only `name`, `columns` and `constraints` are read elsewhere (constraints
+/// are checked in `refuse_unread_constraints`); every other field is refused
+/// when set. `CREATE TABLE IF NOT EXISTS` is refused too: accepting it without
+/// the existence check would be wrong when the table exists.
+fn refuse_unread_create_table_clauses(ct: &ast::CreateTable) -> Result<()> {
+    let ast::CreateTable {
+        or_replace,
+        temporary,
+        external,
+        global,
+        if_not_exists,
+        transient,
+        volatile,
+        name: _,
+        columns: _,
+        constraints,
+        hive_distribution,
+        hive_formats,
+        table_properties,
+        with_options,
+        file_format,
+        location,
+        query,
+        without_rowid,
+        like,
+        clone,
+        engine,
+        comment,
+        auto_increment_offset,
+        default_charset,
+        collation,
+        on_commit,
+        on_cluster,
+        primary_key,
+        order_by,
+        partition_by,
+        cluster_by,
+        options,
+        strict,
+        copy_grants,
+        enable_schema_evolution,
+        change_tracking,
+        data_retention_time_in_days,
+        max_data_extension_time_in_days,
+        default_ddl_collation,
+        with_aggregation_policy,
+        with_row_access_policy,
+        with_tags,
+    } = ct;
+    refuse_present(&[
+        (*or_replace, "CREATE OR REPLACE TABLE"),
+        (*temporary || global.is_some(), "CREATE TEMPORARY TABLE"),
+        (*external, "CREATE EXTERNAL TABLE"),
+        (*if_not_exists, "CREATE TABLE IF NOT EXISTS"),
+        (*transient, "CREATE TRANSIENT TABLE"),
+        (*volatile, "CREATE VOLATILE TABLE"),
+        (
+            *hive_distribution != ast::HiveDistributionStyle::NONE
+                || hive_formats
+                    .as_ref()
+                    .is_some_and(|h| *h != ast::HiveFormat::default())
+                || file_format.is_some()
+                || location.is_some(),
+            "a Hive table clause (PARTITIONED BY, STORED AS, LOCATION)",
+        ),
+        (
+            !table_properties.is_empty() || !with_options.is_empty() || options.is_some(),
+            "CREATE TABLE ... WITH / OPTIONS / TBLPROPERTIES",
+        ),
+        (query.is_some(), "CREATE TABLE ... AS"),
+        (*without_rowid, "WITHOUT ROWID"),
+        (like.is_some(), "CREATE TABLE ... LIKE"),
+        (clone.is_some(), "CREATE TABLE ... CLONE"),
+        (engine.is_some(), "CREATE TABLE ... ENGINE"),
+        (comment.is_some(), "CREATE TABLE ... COMMENT"),
+        (auto_increment_offset.is_some(), "AUTO_INCREMENT"),
+        (
+            default_charset.is_some() || collation.is_some(),
+            "CHARSET / COLLATE on a table",
+        ),
+        (on_commit.is_some(), "CREATE TABLE ... ON COMMIT"),
+        (on_cluster.is_some(), "CREATE TABLE ... ON CLUSTER"),
+        (
+            primary_key.is_some()
+                || order_by.is_some()
+                || partition_by.is_some()
+                || cluster_by.is_some(),
+            "CREATE TABLE ... PRIMARY KEY / ORDER BY / PARTITION BY / CLUSTER BY expression",
+        ),
+        (*strict, "CREATE TABLE ... STRICT"),
+        (*copy_grants, "COPY GRANTS"),
+        (
+            enable_schema_evolution.is_some()
+                || change_tracking.is_some()
+                || data_retention_time_in_days.is_some()
+                || max_data_extension_time_in_days.is_some()
+                || default_ddl_collation.is_some()
+                || with_aggregation_policy.is_some()
+                || with_row_access_policy.is_some()
+                || with_tags.is_some(),
+            "a Snowflake table option",
+        ),
+        (
+            constraints
+                .iter()
+                .any(|c| !matches!(c, TableConstraint::PrimaryKey { .. })),
+            "a table constraint other than PRIMARY KEY",
+        ),
+    ])?;
+    // The one accepted constraint kind still has fields the binder drops.
+    for constraint in constraints {
+        if let TableConstraint::PrimaryKey {
+            name: _, // The constraint name is not kept in the catalog; harmless.
+            index_name,
+            index_type,
+            columns: _,
+            index_options,
+            characteristics,
+        } = constraint
+        {
+            refuse_present(&[(
+                index_name.is_some()
+                    || index_type.is_some()
+                    || !index_options.is_empty()
+                    || characteristics.is_some(),
+                "a PRIMARY KEY index option or DEFERRABLE characteristic",
+            )])?;
+        }
+    }
+    Ok(())
+}
+
+/// Column fields and options the binder does not read. `NULL`, `NOT NULL`
+/// and an inline `PRIMARY KEY` are read by `bind_column_def`; everything else
+/// is refused, with the full set of option kinds matched so a new one fails to
+/// compile here. The optional `CONSTRAINT name` on an option is harmless: the
+/// catalog keeps no constraint names.
+fn refuse_unread_column_options(c: &AstColumnDef) -> Result<()> {
+    let AstColumnDef {
+        name: _,
+        data_type: _,
+        collation,
+        options,
+    } = c;
+    refuse_present(&[(collation.is_some(), "COLLATE on a column")])?;
+    for ast::ColumnOptionDef { name: _, option } in options {
+        let unread = match option {
+            ColumnOption::Null | ColumnOption::NotNull => None,
+            ColumnOption::Unique {
+                is_primary: true,
+                characteristics,
+            } => characteristics
+                .is_some()
+                .then_some("a DEFERRABLE characteristic on PRIMARY KEY"),
+            ColumnOption::Unique {
+                is_primary: false, ..
+            } => Some("UNIQUE"),
+            ColumnOption::Default(_) => Some("DEFAULT"),
+            ColumnOption::Materialized(_) => Some("MATERIALIZED"),
+            ColumnOption::Ephemeral(_) => Some("EPHEMERAL"),
+            ColumnOption::Alias(_) => Some("ALIAS"),
+            ColumnOption::ForeignKey { .. } => Some("REFERENCES (foreign key)"),
+            ColumnOption::Check(_) => Some("CHECK"),
+            ColumnOption::DialectSpecific(_) => Some("a dialect-specific column option"),
+            ColumnOption::CharacterSet(_) => Some("CHARACTER SET"),
+            ColumnOption::Comment(_) => Some("a column COMMENT"),
+            ColumnOption::OnUpdate(_) => Some("ON UPDATE"),
+            ColumnOption::Generated { .. } => Some("GENERATED / IDENTITY"),
+            ColumnOption::Options(_) => Some("a column OPTIONS list"),
+        };
+        if let Some(clause) = unread {
+            return Err(refused(clause));
+        }
+    }
+    Ok(())
+}
+
+/// `INSERT` fields the binder does not read. Exhaustive destructure, as for
+/// CREATE TABLE. `into` and `table` are only optional keywords (`INSERT INTO
+/// TABLE t`) and change nothing; `table_name`, `columns` and `source` are read
+/// by `bind_insert`.
+fn refuse_unread_insert_clauses(ins: &ast::Insert) -> Result<()> {
+    let ast::Insert {
+        or,
+        ignore,
+        into: _,
+        table_name: _,
+        table_alias,
+        columns: _,
+        overwrite,
+        source: _,
+        partitioned,
+        after_columns,
+        table: _,
+        on,
+        returning,
+        replace_into,
+        priority,
+        insert_alias,
+    } = ins;
+    refuse_present(&[
+        (or.is_some(), "INSERT OR ..."),
+        (*ignore, "INSERT IGNORE"),
+        (table_alias.is_some(), "an alias on the INSERT target"),
+        (*overwrite, "INSERT OVERWRITE"),
+        (
+            partitioned.is_some() || !after_columns.is_empty(),
+            "INSERT ... PARTITION",
+        ),
+        (on.is_some(), "ON CONFLICT / ON DUPLICATE KEY"),
+        (returning.is_some(), "INSERT ... RETURNING"),
+        (*replace_into, "REPLACE INTO"),
+        (priority.is_some(), "an INSERT priority"),
+        (insert_alias.is_some(), "an INSERT row alias"),
+    ])
+}
+
+/// The query behind `INSERT ... <source>`. Only a plain `VALUES` list is read;
+/// every other part of the query (and `INSERT ... SELECT`, which a later task
+/// builds) is refused, so `VALUES (1), (2) LIMIT 0` cannot insert both rows.
+fn refuse_unread_insert_source(q: &Query) -> Result<()> {
+    let Query {
+        with,
+        body,
+        order_by,
+        limit,
+        limit_by,
+        offset,
+        fetch,
+        locks,
+        for_clause,
+        settings,
+        format_clause,
+    } = q;
+    refuse_present(&[
+        (with.is_some(), "WITH on an INSERT source"),
+        (order_by.is_some(), "ORDER BY on an INSERT source"),
+        (
+            limit.is_some() || !limit_by.is_empty(),
+            "LIMIT on an INSERT source",
+        ),
+        (offset.is_some(), "OFFSET on an INSERT source"),
+        (fetch.is_some(), "FETCH on an INSERT source"),
+        (!locks.is_empty(), "FOR UPDATE/SHARE on an INSERT source"),
+        (
+            for_clause.is_some() || settings.is_some() || format_clause.is_some(),
+            "FOR / SETTINGS / FORMAT on an INSERT source",
+        ),
+    ])?;
+    match &**body {
+        // Each row is bound expression by expression in `bind_insert`.
+        SetExpr::Values(Values {
+            explicit_row,
+            rows: _,
+        }) => refuse_present(&[(*explicit_row, "ROW in VALUES")]),
+        _ => Err(refused("INSERT ... SELECT (or any non-VALUES source)")),
     }
 }
 
@@ -3812,34 +4226,83 @@ fn map_compare_op(op: &BinaryOperator) -> Result<CompareOp> {
 
 // -------- DataType mapping --------------------------------------------------
 
+/// One arm per type the engine stores; every modifier the parser can attach
+/// is either honored or refused here, never dropped. Arms, by parser variant:
+/// - `Int/Integer/Int4/BigInt/Int8(width)`: the MySQL display width has no
+///   effect in Postgres (which rejects it); refused when written.
+/// - `Varchar/CharacterVarying/CharVarying(length)`: `(n)` and `(n CHARACTERS)`
+///   honored up to u16; no length (unbounded in Postgres), `(MAX)`, an
+///   `OCTETS` unit and `(0)` refused.
+/// - `Char/Character(length)`: same; bare `CHAR` is refused (NOTE (DB-43) below).
+/// - `Decimal/Numeric(info)`: `(p)` is scale 0 and `(p, s)` exact, as in
+///   Postgres; bare `NUMERIC` is unconstrained there, so it is refused.
+/// - `Timestamp(precision, timezone)`: stored as UTC-free microseconds, so
+///   only precision 6 (or none) and no time zone are honored.
+/// - `Boolean/Bool`, `Date`: no modifiers.
+/// - everything else (SMALLINT, FLOAT, REAL, DOUBLE, TEXT, BYTEA, TIME,
+///   arrays, UNSIGNED, custom names): refused by the last arm.
 fn map_data_type(t: &AstDataType) -> Result<ColumnType> {
     match t {
         // NOTE: `int4`/`int8`/`character varying` are Postgres spellings; this
         // shared mapping serves CREATE TABLE too, so those spell the same types there.
-        AstDataType::Int(_) | AstDataType::Integer(_) | AstDataType::Int4(_) => {
+        AstDataType::Int(width) | AstDataType::Integer(width) | AstDataType::Int4(width) => {
+            refuse_display_width("INT", width)?;
             Ok(ColumnType::Int32)
         }
-        AstDataType::BigInt(_) | AstDataType::Int8(_) => Ok(ColumnType::Int64),
+        AstDataType::BigInt(width) | AstDataType::Int8(width) => {
+            refuse_display_width("BIGINT", width)?;
+            Ok(ColumnType::Int64)
+        }
         AstDataType::Int2(_) | AstDataType::SmallInt(_) => Err(Error::SqlParse(
             "binder: 16-bit integers (smallint/int2) are not supported; use INT".into(),
         )),
         AstDataType::Varchar(n)
         | AstDataType::CharacterVarying(n)
-        | AstDataType::CharVarying(n) => Ok(ColumnType::Varchar(character_length(n.as_ref())?)),
+        | AstDataType::CharVarying(n) => Ok(ColumnType::Varchar(character_length(
+            "VARCHAR",
+            n.as_ref(),
+        )?)),
+        // NOTE (DB-43): a bare CHAR is CHAR(1) in Postgres, but lengths here count
+        // UTF-8 bytes, so `'é'` would not fit. Refused until DB-43 makes lengths
+        // count characters; then allow the bare form as CHAR(1).
         AstDataType::Char(n) | AstDataType::Character(n) => {
-            Ok(ColumnType::Char(character_length(n.as_ref())?))
+            Ok(ColumnType::Char(character_length("CHAR", n.as_ref())?))
         }
         AstDataType::Boolean | AstDataType::Bool => Ok(ColumnType::Boolean),
         AstDataType::Decimal(info) | AstDataType::Numeric(info) => {
+            if matches!(info, ast::ExactNumberInfo::None) {
+                return Err(refused("NUMERIC without a precision"));
+            }
             let (precision, scale) = decimal_args(info)?;
             Ok(ColumnType::Decimal { precision, scale })
         }
-        AstDataType::Timestamp(_, _) => Ok(ColumnType::Timestamp),
+        AstDataType::Timestamp(precision, timezone) => {
+            if let Some(precision) = precision.filter(|p| *p != 6) {
+                return Err(Error::SqlParse(format!(
+                    "binder: TIMESTAMP({precision}) is not supported (only microsecond precision, 6)"
+                )));
+            }
+            match timezone {
+                ast::TimezoneInfo::None | ast::TimezoneInfo::WithoutTimeZone => {
+                    Ok(ColumnType::Timestamp)
+                }
+                ast::TimezoneInfo::WithTimeZone | ast::TimezoneInfo::Tz => {
+                    Err(refused("TIMESTAMP WITH TIME ZONE"))
+                }
+            }
+        }
         AstDataType::Date => Ok(ColumnType::Date),
         other => Err(Error::SqlParse(format!(
             "binder: data type {:?} unsupported",
             other
         ))),
+    }
+}
+
+fn refuse_display_width(type_name: &str, width: &Option<u64>) -> Result<()> {
+    match width {
+        None => Ok(()),
+        Some(width) => Err(refused(&format!("{type_name}({width})"))),
     }
 }
 
@@ -3906,11 +4369,6 @@ fn cast_target_type(kind: &ast::CastKind, t: &AstDataType, has_format: bool) -> 
     // An explicit length or precision must survive the narrowing to the column
     // types, so refuse what it cannot hold instead of wrapping or ignoring it.
     match t {
-        AstDataType::Timestamp(Some(precision), _) if *precision != 6 => {
-            return Err(Error::SqlParse(format!(
-                "binder: TIMESTAMP({precision}) is not supported (only microsecond precision, 6)"
-            )));
-        }
         AstDataType::Varchar(Some(ast::CharacterLength::IntegerLength { length, .. }))
         | AstDataType::CharacterVarying(Some(ast::CharacterLength::IntegerLength {
             length, ..
@@ -3932,16 +4390,23 @@ fn cast_target_type(kind: &ast::CastKind, t: &AstDataType, has_format: bool) -> 
         AstDataType::Varchar(None)
         | AstDataType::CharacterVarying(None)
         | AstDataType::CharVarying(None) => Ok(ColumnType::Varchar(u16::MAX)),
-        AstDataType::Char(None) | AstDataType::Character(None) => Ok(ColumnType::Char(1)),
         other => map_data_type(other),
     }
 }
 
 /// A declared length above what a `u16` holds is an error, never a wrap to a
-/// small limit (`VARCHAR(65537)` must not become `VARCHAR(1)`).
-fn character_length(n: Option<&ast::CharacterLength>) -> Result<u16> {
+/// small limit (`VARCHAR(65537)` must not become `VARCHAR(1)`). Called only
+/// with a written length for CHAR; a bare VARCHAR is refused (a CAST handles
+/// it before reaching here, as unbounded).
+fn character_length(type_name: &str, n: Option<&ast::CharacterLength>) -> Result<u16> {
     match n {
-        Some(ast::CharacterLength::IntegerLength { length, .. }) => {
+        Some(ast::CharacterLength::IntegerLength { length, unit }) => {
+            if let Some(unit) = unit {
+                return Err(refused(&format!("{type_name}({length} {unit})")));
+            }
+            if *length == 0 {
+                return Err(refused(&format!("{type_name}(0)")));
+            }
             u16::try_from(*length).map_err(|_| {
                 Error::SqlParse(format!(
                     "binder: string length {length} exceeds the maximum of {}",
@@ -3949,7 +4414,8 @@ fn character_length(n: Option<&ast::CharacterLength>) -> Result<u16> {
                 ))
             })
         }
-        Some(ast::CharacterLength::Max) | None => Ok(255),
+        Some(ast::CharacterLength::Max) => Err(refused(&format!("{type_name}(MAX)"))),
+        None => Err(refused(&format!("{type_name} without a length"))),
     }
 }
 

@@ -1,0 +1,330 @@
+# DB-00: "refuse what you do not read" for DML and DDL. The parser accepts
+# many clauses the binder does not implement; each must fail with
+# "not supported" instead of running and giving a wrong answer. Each task
+# that implements a clause removes its refusal row here.
+
+statement ok
+CREATE TABLE a (id INT PRIMARY KEY, v INT)
+
+statement ok
+CREATE TABLE b (id INT PRIMARY KEY, w INT)
+
+statement ok
+INSERT INTO a VALUES (1, 10), (2, 20)
+
+statement ok
+INSERT INTO b VALUES (1, 5)
+
+# The plain forms still work.
+statement ok
+UPDATE a SET v = 11 WHERE id = 1
+
+statement ok
+DELETE FROM a WHERE id = 2
+
+statement ok
+INSERT INTO a (id, v) VALUES (3, 30)
+
+statement ok
+BEGIN
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TABLE c (id INT NULL, k INT NOT NULL, PRIMARY KEY (k))
+
+statement ok
+EXPLAIN SELECT v FROM a
+
+# UPDATE: the joined table would be ignored, so v = 99 would hit every row.
+statement error UPDATE ... FROM is not supported
+UPDATE a SET v = 99 FROM b WHERE a.id = 1
+
+statement error UPDATE ... RETURNING is not supported
+UPDATE a SET v = 99 WHERE id = 1 RETURNING v
+
+statement error alias on the UPDATE target is not supported
+UPDATE a x SET v = 99 WHERE x.id = 1
+
+# INSERT source: a full query whose clauses were dropped (LIMIT 0 inserted
+# both rows; Postgres inserts none).
+statement error LIMIT on an INSERT source is not supported
+INSERT INTO a VALUES (7, 1), (8, 2) LIMIT 0
+
+statement error OFFSET on an INSERT source is not supported
+INSERT INTO a VALUES (7, 1), (8, 2) OFFSET 1
+
+statement error ORDER BY on an INSERT source is not supported
+INSERT INTO a VALUES (8, 2), (7, 1) ORDER BY 1
+
+statement error WITH in front of INSERT / UPDATE / DELETE is not supported
+WITH x AS (SELECT 1) INSERT INTO a VALUES (7, 1)
+
+statement error FETCH on an INSERT source is not supported
+INSERT INTO a VALUES (7, 1) FETCH FIRST 1 ROW ONLY
+
+statement error INSERT \.\.\. SELECT .* is not supported
+INSERT INTO a SELECT id, v FROM b
+
+statement error INSERT \.\.\. SELECT .* is not supported
+INSERT INTO a VALUES (7, 1) UNION ALL VALUES (8, 2)
+
+statement error ROW in VALUES is not supported
+INSERT INTO a VALUES ROW(7, 1)
+
+# CREATE TABLE: a second PRIMARY KEY was silently ignored.
+statement error multiple primary keys for table are not allowed
+CREATE TABLE p1 (a INT, b INT, PRIMARY KEY (a), PRIMARY KEY (b))
+
+statement error multiple primary keys for table are not allowed
+CREATE TABLE p2 (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))
+
+statement error multiple primary keys for table are not allowed
+CREATE TABLE p3 (a INT PRIMARY KEY, b INT PRIMARY KEY)
+
+statement error multiple primary keys for table are not allowed
+CREATE TABLE p4 (a INT PRIMARY KEY PRIMARY KEY, b INT)
+
+statement error appears twice in primary key
+CREATE TABLE p5 (a INT, PRIMARY KEY (a, a))
+
+# UPDATE: a column assigned twice (Postgres refuses; here the last would win silently).
+statement error multiple assignments to the same column
+UPDATE a SET v = 1, v = 2
+
+# INSERT: a column listed twice.
+statement error column .* specified more than once
+INSERT INTO a (id, id) VALUES (9, 9)
+
+# Duplicate column names in CREATE TABLE.
+statement error column .* specified more than once
+CREATE TABLE p6 (a INT PRIMARY KEY, a INT)
+
+# Q-107: moving a row to a new primary key is not built yet; the old code
+# left the row under its old key, so a lookup by the new key found nothing.
+statement ok
+UPDATE a SET v = 12 WHERE id = 1
+
+statement error UPDATE of a primary key column is not supported \(Q-107\)
+UPDATE a SET id = 4 WHERE id = 3
+
+statement error UPDATE of a primary key column is not supported \(Q-107\)
+UPDATE a SET id = id WHERE id = 3
+
+statement ok
+CREATE TABLE ck (x INT, y INT, z INT, PRIMARY KEY (x, y))
+
+statement ok
+INSERT INTO ck VALUES (1, 2, 3)
+
+statement error UPDATE of a primary key column is not supported \(Q-107\)
+UPDATE ck SET y = 9
+
+statement ok
+UPDATE ck SET z = 9
+
+# DELETE
+statement error DELETE ... USING is not supported
+DELETE FROM a USING b WHERE a.id = b.id
+
+statement error DELETE ... RETURNING is not supported
+DELETE FROM a WHERE id = 1 RETURNING v
+
+statement error alias on the DELETE target is not supported
+DELETE FROM a x WHERE x.id = 1
+
+statement error DELETE ... ORDER BY is not supported
+DELETE FROM a WHERE id > 0 ORDER BY id
+
+statement error DELETE ... LIMIT is not supported
+DELETE FROM a WHERE id > 0 LIMIT 1
+
+# INSERT
+statement error ON CONFLICT .* is not supported
+INSERT INTO a VALUES (1, 1) ON CONFLICT (id) DO NOTHING
+
+statement error ON CONFLICT .* is not supported
+INSERT INTO a VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = 1
+
+statement error INSERT ... RETURNING is not supported
+INSERT INTO a VALUES (4, 1) RETURNING id
+
+# The parser itself refuses this form (GenericDialect); the row pins that.
+statement error sql parser error
+INSERT INTO a AS x VALUES (4, 1)
+
+statement error sql parser error
+INSERT OR REPLACE INTO a VALUES (1, 1)
+
+statement error INSERT IGNORE is not supported
+INSERT IGNORE INTO a VALUES (1, 1)
+
+statement error INSERT OVERWRITE is not supported
+INSERT OVERWRITE TABLE a VALUES (1, 1)
+
+statement error REPLACE INTO is not supported
+REPLACE INTO a VALUES (1, 1)
+
+# CREATE TABLE
+statement error IF NOT EXISTS is not supported
+CREATE TABLE IF NOT EXISTS a (id INT PRIMARY KEY)
+
+statement error DEFAULT is not supported
+CREATE TABLE d1 (id INT PRIMARY KEY, v INT DEFAULT 5)
+
+statement error UNIQUE is not supported
+CREATE TABLE d2 (id INT PRIMARY KEY, v INT UNIQUE)
+
+statement error REFERENCES \(foreign key\) is not supported
+CREATE TABLE d3 (id INT PRIMARY KEY, v INT REFERENCES a (id))
+
+statement error CHECK is not supported
+CREATE TABLE d4 (id INT PRIMARY KEY, v INT CHECK (v > 0))
+
+statement error GENERATED / IDENTITY is not supported
+CREATE TABLE d5 (id INT PRIMARY KEY, v INT GENERATED ALWAYS AS IDENTITY)
+
+statement error GENERATED / IDENTITY is not supported
+CREATE TABLE d6 (id INT PRIMARY KEY, v INT GENERATED ALWAYS AS (id + 1) STORED)
+
+statement error a column COMMENT is not supported
+CREATE TABLE d7 (id INT PRIMARY KEY, v INT COMMENT 'x')
+
+statement error COLLATE on a column is not supported
+CREATE TABLE d8 (id INT PRIMARY KEY, v VARCHAR(5) COLLATE "C")
+
+statement error a table constraint other than PRIMARY KEY is not supported
+CREATE TABLE d9 (id INT PRIMARY KEY, v INT, UNIQUE (v))
+
+statement error a table constraint other than PRIMARY KEY is not supported
+CREATE TABLE d10 (id INT PRIMARY KEY, v INT, FOREIGN KEY (v) REFERENCES a (id))
+
+statement error a table constraint other than PRIMARY KEY is not supported
+CREATE TABLE d11 (id INT PRIMARY KEY, v INT, CHECK (v > 0))
+
+statement error CREATE TEMPORARY TABLE is not supported
+CREATE TEMPORARY TABLE d12 (id INT PRIMARY KEY)
+
+statement error CREATE OR REPLACE TABLE is not supported
+CREATE OR REPLACE TABLE d13 (id INT PRIMARY KEY)
+
+statement error CREATE TABLE ... AS is not supported
+CREATE TABLE d14 (id INT PRIMARY KEY) AS SELECT id FROM a
+
+statement error CREATE TABLE ... LIKE is not supported
+CREATE TABLE d15 LIKE a
+
+statement error CREATE TABLE ... WITH / OPTIONS / TBLPROPERTIES is not supported
+CREATE TABLE d16 (id INT PRIMARY KEY) WITH (fillfactor = 70)
+
+statement error CREATE TABLE ... ON COMMIT is not supported
+CREATE TABLE d17 (id INT PRIMARY KEY) ON COMMIT DROP
+
+# CREATE INDEX (a USING-less plain index still works)
+statement ok
+CREATE INDEX a_v ON a (v)
+
+# Transactions
+statement error a transaction mode .* is not supported
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement error a transaction mode .* is not supported
+BEGIN READ ONLY
+
+statement error AND CHAIN is not supported
+COMMIT AND CHAIN
+
+statement error AND CHAIN is not supported
+ROLLBACK AND CHAIN
+
+# EXPLAIN
+statement error EXPLAIN ANALYZE is not supported
+EXPLAIN ANALYZE SELECT v FROM a
+
+statement error EXPLAIN VERBOSE is not supported
+EXPLAIN VERBOSE SELECT v FROM a
+
+statement error EXPLAIN FORMAT is not supported
+EXPLAIN FORMAT JSON SELECT v FROM a
+
+# After every refusal above, the data is untouched.
+query II rowsort
+SELECT id, v FROM a
+----
+1 12
+3 30
+
+# Assignment targets other than a bare column are refused, not half-read.
+statement error qualified SET targets unsupported
+UPDATE a SET a.v = 1
+
+statement error SET target shape unsupported
+UPDATE a SET (v, id) = (1, 2)
+
+# Column type modifiers the engine does not honor (CREATE TABLE and CAST).
+# TIMESTAMP(0) used to be accepted and the precision dropped, so a stored
+# value kept its fractional seconds where Postgres rounds them away.
+statement error TIMESTAMP\(0\) is not supported
+CREATE TABLE ty1 (id INT PRIMARY KEY, ts TIMESTAMP(0))
+
+statement error TIMESTAMP\(3\) is not supported
+CREATE TABLE ty2 (id INT PRIMARY KEY, ts TIMESTAMP(3))
+
+statement error TIMESTAMP WITH TIME ZONE is not supported
+CREATE TABLE ty3 (id INT PRIMARY KEY, ts TIMESTAMP WITH TIME ZONE)
+
+statement error TIMESTAMP WITH TIME ZONE is not supported
+CREATE TABLE ty4 (id INT PRIMARY KEY, ts TIMESTAMPTZ)
+
+statement error TIMESTAMP WITH TIME ZONE is not supported
+SELECT CAST('1970-01-01 00:00:00' AS TIMESTAMP WITH TIME ZONE) FROM a
+
+statement error INT\(11\) is not supported
+CREATE TABLE ty5 (id INT(11) PRIMARY KEY)
+
+statement error BIGINT\(20\) is not supported
+CREATE TABLE ty6 (id INT PRIMARY KEY, n BIGINT(20))
+
+statement error INT\(4\) is not supported
+SELECT CAST(1 AS INT(4)) FROM a
+
+statement error VARCHAR without a length is not supported
+CREATE TABLE ty7 (id INT PRIMARY KEY, s VARCHAR)
+
+statement error VARCHAR\(MAX\) is not supported
+CREATE TABLE ty8 (id INT PRIMARY KEY, s VARCHAR(MAX))
+
+statement error VARCHAR\(5 OCTETS\) is not supported
+CREATE TABLE ty9 (id INT PRIMARY KEY, s VARCHAR(5 OCTETS))
+
+statement error CHAR\(3 CHARACTERS\) is not supported
+CREATE TABLE ty10 (id INT PRIMARY KEY, s CHAR(3 CHARACTERS))
+
+statement error VARCHAR\(0\) is not supported
+CREATE TABLE ty11 (id INT PRIMARY KEY, s VARCHAR(0))
+
+statement error NUMERIC without a precision is not supported
+CREATE TABLE ty12 (id INT PRIMARY KEY, n NUMERIC)
+
+statement error NUMERIC without a precision is not supported
+SELECT CAST(1 AS DECIMAL) FROM a
+
+# Forms that are honored still work.
+statement ok
+CREATE TABLE ty13 (id INT PRIMARY KEY, c CHAR(1), ts TIMESTAMP(6), t2 TIMESTAMP WITHOUT TIME ZONE, n NUMERIC(10), v VARCHAR(5))
+
+statement error CHAR without a length is not supported
+CREATE TABLE ty14 (id INT PRIMARY KEY, c CHAR)
+
+statement error CHAR without a length is not supported
+SELECT CAST('a' AS CHAR) FROM a
+
+statement ok
+INSERT INTO ty13 (id, c) VALUES (1, 'a')

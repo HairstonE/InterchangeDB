@@ -1,0 +1,174 @@
+{
+  "task": 195,
+  "message": "DB-00: the binder refuses every clause it does not read, with the upstream DOOMbench parse test",
+  "parent": "7f45ada9607f987949de7ad8868474bbe207aea8",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/sql/binder.rs",
+    "tests/doombench_upstream/LICENSE",
+    "tests/doombench_upstream/README.md",
+    "tests/doombench_upstream/sql/renderer.sql",
+    "tests/doombench_upstream/sql/schema.sql",
+    "tests/doombench_upstream/sql/seeds/complex_map.sql",
+    "tests/doombench_upstream/sql/seeds/replay_players.sql",
+    "tests/doombench_upstream/sql/seeds/static_players.sql",
+    "tests/doombench_upstream/sql/sprites/player.sql",
+    "tests/doombench_upstream/sql/sprites/slug.sql",
+    "tests/doombench_upstream/sql/tick.sql",
+    "tests/it/doombench_upstream_parse_test.rs",
+    "tests/it/main.rs",
+    "tests/it/planner_index_scan_test.rs",
+    "tests/slt/unread_clauses.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 195.6,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.9,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 166.6,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1516.4,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1007.7,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 56.0,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 120.1,
+      "command": "python3 scripts/factory/perf.py --base HEAD --head WORKTREE"
+    }
+  ],
+  "seconds_total": 3064.4,
+  "started_at": "2026-12-15T19:00:19Z",
+  "finished_at": "2026-12-15T19:56:11Z",
+  "diff_stat": {
+    "files": 15,
+    "insertions": 2171,
+    "deletions": 84
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T19:56:11+00:00",
+      "to": "2026-12-15T19:56:11+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {},
+      "usd": 0.0
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.0,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "pgserver/src/handlers.rs",
+        "line": 232,
+        "summary": "The existing failed-transaction handler bypasses the binder and silently drops AND CHAIN.",
+        "failure_scenario": "Over the PostgreSQL wire, create t, run BEGIN, and run SELECT missing_column FROM t to fail the transaction. COMMIT AND CHAIN then rolls back and reports an idle connection instead of refusing the clause or starting a new transaction. A subsequent INSERT INTO t VALUES (1) autocommits, so the row survives a following ROLLBACK."
+      },
+      {
+        "severity": "note",
+        "file": "src/session.rs",
+        "line": 189,
+        "summary": "A prepared UPDATE can still modify a primary key if the table is replaced after binding.",
+        "failure_scenario": "Create t with columns (id INT PRIMARY KEY, v INT) and prepare UPDATE t SET v = 20. Drop t through Catalog::drop_table, recreate it as (id INT, v INT PRIMARY KEY), and insert (1, 10). Executing the prepared statement writes v = 20 under the old key 10, so SELECT v FROM t WHERE v = 20 finds no row."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 1384,
+        "summary": "Existing case-sensitive name resolution lets differently cased spellings evade the duplicate-assignment check.",
+        "failure_scenario": "Create t with columns (id INT PRIMARY KEY, code INT, \"CODE\" INT) and insert (1, 10, 20). UPDATE t SET code = 11, CODE = 22 WHERE id = 1 updates both columns here. PostgreSQL folds the unquoted CODE to code, rejects the duplicate assignment, and leaves the row unchanged."
+      }
+    ],
+    "droid_file": "results/droid/20261215T190502Z-task195-review.json",
+    "factory_credits": 218295
+  },
+  "perf": {
+    "base_ms": null,
+    "head_ms": null,
+    "percent": null,
+    "pairs": null,
+    "verdict": "busy",
+    "load": 6.93,
+    "waited_seconds": 120
+  },
+  "batch": {
+    "tasks": [
+      233,
+      195
+    ],
+    "tested_tree": "56ae6e4ebffd18acf2f867244306e33957d440b5",
+    "position": 2
+  }
+}

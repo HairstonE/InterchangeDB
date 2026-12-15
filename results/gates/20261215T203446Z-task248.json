@@ -1,0 +1,98 @@
+{
+  "task": 248,
+  "message": "F-16: the gate speed check is paused until DOOMbench runs",
+  "parent": "4eaaa83aefcf2e24d5aebf8b7e9104a81c5c8981",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/gate.py",
+    "scripts/factory/test_gate.py",
+    "specs/01-software-factory-additions.md"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 27.8,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 27.8,
+  "started_at": "2026-12-15T20:34:46Z",
+  "finished_at": "2026-12-15T20:35:14Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 56,
+    "deletions": 2
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T19:56:14+00:00",
+      "to": "2026-12-15T20:35:14+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 102,
+          "output": 31112,
+          "cache_write_5m": 0,
+          "cache_write_1h": 121094,
+          "cache_read": 4083571,
+          "responses": 39,
+          "usd": 3.9995142
+        },
+        "claude-opus-5-5": {
+          "input": 100,
+          "output": 20718,
+          "cache_write_5m": 207505,
+          "cache_write_1h": 0,
+          "cache_read": 6157272,
+          "responses": 45,
+          "usd": 2.6837394000000003
+        },
+        "claude-sonnet-5-5": {
+          "input": 226,
+          "output": 108667,
+          "cache_write_5m": 293001,
+          "cache_write_1h": 0,
+          "cache_read": 16194542,
+          "responses": 106,
+          "usd": 3.4390787
+        }
+      },
+      "usd": 10.1223323
+    },
+    "droid": {
+      "runs": 2,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 640,
+          "output": 19412,
+          "cache_write_5m": 202405,
+          "cache_write_1h": 0,
+          "cache_read": 2024001,
+          "runs": 2,
+          "factory_credits": 361541,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 361541
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 10.1223323,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      248
+    ],
+    "tested_tree": "85c4bfcd525c80ba60a27ec3fc755edad1b2fdc8",
+    "position": 1
+  }
+}

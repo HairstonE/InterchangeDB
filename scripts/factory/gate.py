@@ -38,6 +38,9 @@ PERF_EXIT_BUSY = 3  # perf.py: the machine never became quiet. Nothing was measu
 PERF_WAIT_S = 120
 PERF_PAIRS = 5  # The task requires at least five interleaved pairs.
 PERF_PREFIXES = ("crates/", "src/")
+# Owner decision 2026-12-15: the perf stage is paused until DOOMbench runs (tracker task 248). Set to False to restore.
+PERF_PAUSED = True
+PERF_PAUSED_DETAIL = {"verdict": "paused"}
 TEETH_BUILD_S = 1800  # Added to the per-row limit: the patched rebuild runs outside run.sh's timeout.
 TEETH_LIMIT_DEFAULT_S = 300  # Same default as teeth/run.sh.
 SHUTTLE_PREFIXES = (
@@ -386,6 +389,8 @@ def run_perf(ctx):
     fail threshold, 3 busy machine (SKIPPED loudly, nothing measured), anything else is an error: the run is
     not a measurement, and it fails the gate."""
     start = ctx.clock()
+    if PERF_PAUSED:
+        return GateResult(SKIPPED, ctx.clock() - start, "paused", "", dict(PERF_PAUSED_DETAIL))
     command = ["python3", PERF_SCRIPT, "--base", "HEAD", "--head", "WORKTREE"]
     shown = " ".join(command)
     try:  # An OS error here is not a measurement either, and must not escape (a batch would skip its cleanup).
@@ -423,6 +428,8 @@ def run_perf_in(ctx, command, shown, tmp, start):
 
 def perf_line(result):
     d = result.detail
+    if d and d["verdict"] == "paused":
+        return "PERF PAUSED: owner decision 2026-12-15, until DOOMbench runs; this change was NOT measured against base"
     if d and d["verdict"] == "busy":
         waited = (f"1-minute load {d['load']:.2f}, waited {d['waited_seconds']} s"
                   if d["waited_seconds"] is not None

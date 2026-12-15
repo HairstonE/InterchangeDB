@@ -181,6 +181,9 @@ class PerfGateTest(unittest.TestCase):
         self.tmp, self.root = make_repo()
         self.addCleanup(self.tmp.cleanup)
         self.argv = ["commit", "--task", "7", "-m", "do it"]
+        patch = mock.patch.object(gate, "PERF_PAUSED", False)  # The paused tests below turn it on.
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def go(self, runner, path="crates/idb-core/src/a.rs", extra=()):
         stage(self.root, path)
@@ -323,6 +326,50 @@ class PerfGateTest(unittest.TestCase):
         self.assertEqual(len(self.perf_calls(runner)), 1)
         for record in Path(self.root, "results/gates").glob("*.json"):
             self.assertEqual(json.loads(record.read_text())["perf"]["pairs"], 3)
+
+    PAUSED_LINE = ("PERF PAUSED: owner decision 2026-12-15, until DOOMbench runs; "
+                   "this change was NOT measured against base")
+
+    def test_paused_crates_change_never_starts_perf_and_lands(self):
+        runner = PerfRunner(50.0)
+        with mock.patch.object(gate, "PERF_PAUSED", True):
+            code, out, _ = self.go(runner)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.perf_calls(runner), [])
+        self.assertEqual(out.splitlines()[0], self.PAUSED_LINE)
+        self.assertLess(out.index("PERF PAUSED"), out.index("tier: code"))
+        record = json.loads(next(Path(self.root, "results/gates").glob("*.json")).read_text())
+        self.assertEqual(record["perf"], {"verdict": "paused"})
+        self.assertEqual([g["status"] for g in record["gates"] if g["name"] == "perf"], ["skipped"])
+        self.assertEqual(sh(self.root, "git", "log", "-1", "--format=%s"), "do it")
+
+    def test_paused_docs_change_prints_no_perf_line(self):
+        runner = PerfRunner(50.0)
+        with mock.patch.object(gate, "PERF_PAUSED", True):
+            code, out, _ = self.go(runner, "docs/a.md")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("PERF", out)
+        self.assertEqual(self.perf_calls(runner), [])
+
+    def test_paused_batch_prints_the_line_once(self):
+        start = sh(self.root, "git", "rev-parse", "HEAD")
+        for name, path in (("b1", "src/a.rs"), ("b2", "src/b.rs")):
+            sh(self.root, "git", "checkout", "-q", "-b", name, start)
+            stage(self.root, path)
+            sh(self.root, "git", "commit", "-qm", name)
+            sh(self.root, "git", "checkout", "-q", "main")
+        plan = Path(self.root, ".git", "plan.json")
+        plan.write_text(json.dumps([{"task": 1, "branch": "b1", "message": "one"},
+                                    {"task": 2, "branch": "b2", "message": "two"}]))
+        runner = PerfRunner(3.0)
+        with mock.patch.object(gate, "PERF_PAUSED", True):
+            code, out, _ = run_main(["batch", "--plan", str(plan)], self.root, runner, perf_gates(),
+                                    tracker=lambda t, b: None)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.perf_calls(runner), [])
+        self.assertEqual(out.count("PERF PAUSED"), 1, out)
+        for record in Path(self.root, "results/gates").glob("*.json"):
+            self.assertEqual(json.loads(record.read_text())["perf"], {"verdict": "paused"})
 
 
 class TierTest(unittest.TestCase):
@@ -546,7 +593,7 @@ class DriverTest(unittest.TestCase):
         stage(self.root, "crates/idb-core/src/sync.rs")
         runner = PerfRunner()
         runner.script = {"droid": gate.RunResult(0, DROID_PASS)}
-        with patched_review():
+        with patched_review(), mock.patch.object(gate, "PERF_PAUSED", False):
             code, out, _ = run_main(self.argv, self.root, runner)
         self.assertEqual(code, 0, out)
         names = [g["name"] for g in self.read_record()["gates"]]

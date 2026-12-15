@@ -163,6 +163,16 @@ pub enum Error {
     // =========================================================================
     /// SQL parse failure. Message carries sqlparser's diagnostic verbatim.
     SqlParse(String),
+
+    // =========================================================================
+    // Recursive query limits (SQL-6)
+    // =========================================================================
+    /// One round of a recursive query produced more rows than the work table
+    /// holds in memory. `limit` is that bound.
+    RecursiveWorkTableLimit { limit: usize },
+    /// A recursive query produced more rows in total than it may. `limit` is
+    /// that bound.
+    RecursiveRowLimit { limit: usize },
 }
 
 /// Specific constraint rule violated, used inside `Error::ConstraintViolation`.
@@ -253,6 +263,13 @@ impl fmt::Display for Error {
             Error::NumericOverflow(msg) => write!(f, "Numeric overflow: {}", msg),
             Error::GroupLimit { limit } => {
                 write!(f, "GROUP BY exceeded the limit of {limit} distinct groups")
+            }
+            Error::RecursiveWorkTableLimit { limit } => write!(
+                f,
+                "recursive query exceeded the limit of {limit} rows in one round"
+            ),
+            Error::RecursiveRowLimit { limit } => {
+                write!(f, "recursive query exceeded the limit of {limit} rows in total")
             }
             Error::DerivedRowLimit { limit } => {
                 write!(f, "a derived table exceeded the limit of {limit} buffered rows")

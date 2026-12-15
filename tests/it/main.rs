@@ -45,6 +45,8 @@ mod config_equivalence;
 mod config_proptest;
 mod crash_recovery_test;
 mod cross_engine_differential;
+mod cte_equivalence_test;
+mod cte_recursive_test;
 mod database_test;
 mod deadlock_test;
 mod decode_fuzz_test;

@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-15T06:02:11Z",
+  "finished_at": "2026-12-15T06:05:53Z",
+  "model": "gpt-6.2-sol",
+  "task": 95,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 219500,
+    "num_turns": 77,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder/cte.rs\",\n      \"line\": 91,\n      \"summary\": \"Unused CTE definitions bypass the required refusal of nested WITH clauses.\",\n      \"failure_scenario\": \"Run `WITH outer_cte AS (WITH inner_cte AS (SELECT 1 AS n) SELECT n FROM inner_cte) SELECT 7`. The binder returns 7 without checking the nested WITH. It rejects the same definition if the main query reads outer_cte.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder/cte.rs\",\n      \"line\": 175,\n      \"summary\": \"The depth limit does not bound how many plans CTE inlining can allocate.\",\n      \"failure_scenario\": \"Start with `c1 AS (SELECT 1 AS n)`, then define c2 through c16 so each selects `a.n` from four cross-joined aliases of the preceding CTE. `SELECT n FROM c16` should return one row, but binding stays within the 16-level depth limit while trying to allocate over a billion copies of the leaf plan, exhausting memory before execution.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"tests/slt/cte_recursive.slt\",\n      \"line\": 7,\n      \"summary\": \"Neither recursive cap error is exercised through SQL in the six-configuration test matrix.\",\n      \"failure_scenario\": \"The lowered-cap tests construct RecursiveUnion directly with stub rows. If the Push bridge turned a cap error into end-of-stream, those tests and the SQL matrix would still pass.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder.rs\",\n      \"line\": 1575,\n      \"summary\": \"The existing qualified-column resolver can select an unnamed expression instead of a real column named expr.\",\n      \"failure_scenario\": \"With a table t containing one row whose expr column is 9, `WITH c AS (SELECT 42, expr FROM t) SELECT c.expr FROM c` returns 42 instead of 9 because both outputs are named expr internally and the resolver picks the first. The equivalent FROM-subquery already behaves this way on main.\"\n    }\n  ]\n}",
+    "session_id": "dbc67b8a-222f-4e4c-a144-f837dfe22a8c",
+    "usage": {
+      "input_tokens": 380,
+      "output_tokens": 11322,
+      "cache_read_input_tokens": 1394194,
+      "cache_creation_input_tokens": 115940,
+      "factory_credits": 217307,
+      "thinking_tokens": 7751,
+      "ttft_ms": 9812.105263157895
+    }
+  }
+}

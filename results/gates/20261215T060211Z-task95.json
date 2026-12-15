@@ -1,0 +1,235 @@
+{
+  "task": 95,
+  "message": "SQL-6: WITH and WITH RECURSIVE (UNION ALL) as a plan operator",
+  "parent": "291a223692116ca50a3966fa970cad9ffae3a90b",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-core/src/common/error.rs",
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/mod.rs",
+    "crates/idb-sql/src/execution/operators/mod.rs",
+    "crates/idb-sql/src/execution/operators/recursive_union.rs",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/binder/cte.rs",
+    "crates/idb-sql/src/sql/ir/logical.rs",
+    "crates/idb-sql/src/sql/ir/physical.rs",
+    "crates/idb-sql/src/sql/optimizer/selinger.rs",
+    "crates/idb-sql/src/sql/planner.rs",
+    "tests/it/cte_equivalence_test.rs",
+    "tests/it/cte_recursive_test.rs",
+    "tests/it/main.rs",
+    "tests/it/slt.rs",
+    "tests/slt/cte.slt",
+    "tests/slt/cte_recursive.slt",
+    "tests/slt/select_shapes.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 221.4,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.0,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 25.1,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 278.7,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 419.1,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 37.0,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "pass",
+      "seconds": 479.7,
+      "command": "python3 scripts/factory/perf.py --base HEAD --head WORKTREE"
+    }
+  ],
+  "seconds_total": 1462.0,
+  "started_at": "2026-12-15T06:02:11Z",
+  "finished_at": "2026-12-15T06:26:33Z",
+  "diff_stat": {
+    "files": 18,
+    "insertions": 2072,
+    "deletions": 20
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T05:18:22+00:00",
+      "to": "2026-12-15T06:26:33+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 100,
+          "output": 26402,
+          "cache_write_5m": 0,
+          "cache_write_1h": 47331,
+          "cache_read": 8618620,
+          "responses": 45,
+          "usd": 3.5379
+        }
+      },
+      "usd": 3.5379
+    },
+    "droid": {
+      "runs": 6,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 2300,
+          "output": 77159,
+          "cache_write_5m": 784368,
+          "cache_write_1h": 0,
+          "cache_read": 8470133,
+          "runs": 6,
+          "factory_credits": 1433700,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1433700
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 3.5379,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder/cte.rs",
+        "line": 91,
+        "summary": "Unused CTE definitions bypass the required refusal of nested WITH clauses.",
+        "failure_scenario": "Run `WITH outer_cte AS (WITH inner_cte AS (SELECT 1 AS n) SELECT n FROM inner_cte) SELECT 7`. The binder returns 7 without checking the nested WITH. It rejects the same definition if the main query reads outer_cte."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder/cte.rs",
+        "line": 175,
+        "summary": "The depth limit does not bound how many plans CTE inlining can allocate.",
+        "failure_scenario": "Start with `c1 AS (SELECT 1 AS n)`, then define c2 through c16 so each selects `a.n` from four cross-joined aliases of the preceding CTE. `SELECT n FROM c16` should return one row, but binding stays within the 16-level depth limit while trying to allocate over a billion copies of the leaf plan, exhausting memory before execution."
+      },
+      {
+        "severity": "note",
+        "file": "tests/slt/cte_recursive.slt",
+        "line": 7,
+        "summary": "Neither recursive cap error is exercised through SQL in the six-configuration test matrix.",
+        "failure_scenario": "The lowered-cap tests construct RecursiveUnion directly with stub rows. If the Push bridge turned a cap error into end-of-stream, those tests and the SQL matrix would still pass."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 1575,
+        "summary": "The existing qualified-column resolver can select an unnamed expression instead of a real column named expr.",
+        "failure_scenario": "With a table t containing one row whose expr column is 9, `WITH c AS (SELECT 42, expr FROM t) SELECT c.expr FROM c` returns 42 instead of 9 because both outputs are named expr internally and the resolver picks the first. The equivalent FROM-subquery already behaves this way on main."
+      }
+    ],
+    "droid_file": "results/droid/20261215T060211Z-task95-review.json",
+    "factory_credits": 217307
+  },
+  "perf": {
+    "base_ms": 41.292581,
+    "head_ms": 41.240586,
+    "percent": -0.12591850337472976,
+    "pairs": 5,
+    "verdict": "pass",
+    "warn_percent": 5.0,
+    "workloads": {
+      "a": {
+        "frames": 100,
+        "summary": {
+          "base": {
+            "frame_ms_p50": {
+              "median": 41.292581,
+              "run_median_min": 40.793267,
+              "run_median_max": 41.897011
+            },
+            "frames_per_second": {
+              "median": 21.280978752425366,
+              "run_median_min": 20.478332392447133,
+              "run_median_max": 21.58145747934382
+            }
+          },
+          "head": {
+            "frame_ms_p50": {
+              "median": 41.240586,
+              "run_median_min": 40.903275,
+              "run_median_max": 42.176140000000004
+            },
+            "frames_per_second": {
+              "median": 21.290137712747814,
+              "run_median_min": 20.25471113901797,
+              "run_median_max": 21.430818893856546
+            }
+          }
+        },
+        "slowdown_percent": -0.12591850337472976,
+        "verdict": "pass"
+      },
+      "b": {
+        "verdict": "not_measured",
+        "reason": "base does not support --workload"
+      }
+    },
+    "fail_percent": 10.0
+  },
+  "batch": {
+    "tasks": [
+      95
+    ],
+    "tested_tree": "7c0526140c1506ab71a9c488111a02e434c11e59",
+    "position": 1
+  }
+}

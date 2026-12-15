@@ -53,9 +53,13 @@ type BoundSelectItems = (
     Vec<Option<String>>,
 );
 
+mod cte;
+
 /// Bind one SQL statement against the catalog.
 pub struct Binder<E: StorageEngine> {
     catalog: Arc<Catalog<E>>,
+    /// The WITH names of the statement being bound (empty between statements).
+    cte: RefCell<cte::CteState>,
 }
 
 /// A scope a statement's expressions resolve against. May span multiple
@@ -297,7 +301,10 @@ impl Scope {
 
 impl<E: StorageEngine> Binder<E> {
     pub fn new(catalog: Arc<Catalog<E>>) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            cte: RefCell::default(),
+        }
     }
 
     pub fn bind(&self, stmt: Statement) -> Result<LogicalPlan> {
@@ -532,6 +539,9 @@ impl<E: StorageEngine> Binder<E> {
     // -----------------------------------------------------------------------
 
     fn bind_query(&self, q: Query) -> Result<LogicalPlan> {
+        if q.with.is_some() {
+            return self.bind_with_query(q);
+        }
         // Top-level: bind at depth 0 and keep only the plan. The derived-table
         // schema ingredients (`input` / `output_aliases`) are discarded, so a
         // top-level query never runs the output-typing pass — its type errors
@@ -554,6 +564,13 @@ impl<E: StorageEngine> Binder<E> {
     ) -> Result<BoundSelect> {
         // Forms the plan IR cannot carry are refused before anything is
         // dropped: a silently ignored OFFSET or NULLS clause is a wrong answer.
+        // A top-level WITH was taken off by `bind_with_query`, so one seen
+        // here sits inside a subquery or a derived table.
+        if q.with.is_some() {
+            return Err(Error::SqlParse(
+                "binder: WITH inside a subquery or derived table is not supported".into(),
+            ));
+        }
         if q.offset.is_some() {
             return Err(Error::SqlParse("binder: OFFSET not supported".into()));
         }
@@ -647,8 +664,11 @@ impl<E: StorageEngine> Binder<E> {
 
             // Explicit joins attached to this entry.
             for j in twj.joins {
+                let derived_before = derived.len();
                 let (right_name, right_alias, right_schema) =
                     self.resolve_from_factor(j.relation, depth, &mut derived)?;
+                let right_is_work_table = derived.len() > derived_before
+                    && matches!(derived.last(), Some(d) if matches!(*d.plan, LogicalPlan::WorkTable));
                 // The ON predicate (when present) must bind against a scope
                 // that already includes the right side, so push first.
                 scope.push(right_name.clone(), right_alias.clone(), right_schema)?;
@@ -689,6 +709,15 @@ impl<E: StorageEngine> Binder<E> {
                         )))
                     }
                 };
+                // The work table of a recursive step must not be padded with
+                // NULLs: rows it lacks would be re-fed to the next round.
+                if right_is_work_table && kind == JoinKind::LeftOuter {
+                    return Err(Error::SqlParse(
+                        "binder: the recursive name must not be on the nullable side of an \
+                         outer join in its step"
+                            .into(),
+                    ));
+                }
                 joined_tables.push((right_name, right_alias, on_expr, kind));
             }
         }
@@ -1050,10 +1079,26 @@ impl<E: StorageEngine> Binder<E> {
         match factor {
             TableFactor::Table { name, alias, .. } => {
                 let table_name = object_name_to_string(&name);
+                // A WITH name shadows a catalog table of the same name.
+                if let Some(entry) =
+                    self.resolve_cte_use(&table_name, alias.as_ref(), depth, derived)?
+                {
+                    return Ok(entry);
+                }
+                // A WITH name reads the alias column list (above); a catalog
+                // table does not, so refuse it there.
+                if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+                    return Err(Error::SqlParse(
+                        "binder: a column list on a table alias is not supported".into(),
+                    ));
+                }
                 let alias = alias.as_ref().map(|a| a.name.value.clone());
                 refuse_empty_name(&table_name)?;
                 refuse_empty_name(alias.as_deref().unwrap_or("x"))?;
-                let schema = self.catalog.get_table(&table_name)?;
+                let schema = self
+                    .catalog
+                    .get_table(&table_name)
+                    .map_err(|e| self.explain_missing_table(e, &table_name))?;
                 Ok((table_name, alias, schema))
             }
             TableFactor::Derived {
@@ -1061,6 +1106,12 @@ impl<E: StorageEngine> Binder<E> {
                 subquery,
                 alias,
             } => {
+                if self.in_recursive_step() {
+                    return Err(Error::SqlParse(
+                        "binder: a subquery is not supported in the step of a recursive WITH query"
+                            .into(),
+                    ));
+                }
                 // LATERAL is correlated (the subquery may reference columns of
                 // earlier FROM items) — out of scope for uncorrelated H4a.
                 if lateral {
@@ -1353,7 +1404,6 @@ fn refuse_unread_clauses(q: &Query) -> Result<()> {
             unread.push(clause);
         }
     };
-    flag(q.with.is_some(), "WITH");
     flag(q.fetch.is_some(), "FETCH (use LIMIT)");
     flag(!q.limit_by.is_empty(), "LIMIT BY");
     flag(q.for_clause.is_some(), "FOR XML/JSON/BROWSE");
@@ -1395,7 +1445,6 @@ fn refuse_unread_clauses(q: &Query) -> Result<()> {
         });
         for factor in factors {
             if let TableFactor::Table {
-                alias,
                 args,
                 with_hints,
                 version,
@@ -1411,10 +1460,6 @@ fn refuse_unread_clauses(q: &Query) -> Result<()> {
                         || *with_ordinality
                         || !partitions.is_empty(),
                     "a table function, hint, version, ordinality or partition clause",
-                );
-                flag(
-                    alias.as_ref().is_some_and(|a| !a.columns.is_empty()),
-                    "a column list on a table alias",
                 );
             }
         }
@@ -3579,6 +3624,8 @@ fn plan_contains_any_subquery(plan: &LogicalPlan) -> bool {
             || !in_subqueries.is_empty()
             || !correlated_subqueries.is_empty()
             || derived.iter().any(|d| plan_contains_any_subquery(&d.plan))
+    } else if let LogicalPlan::RecursiveUnion { start, step } = plan {
+        plan_contains_any_subquery(start) || plan_contains_any_subquery(step)
     } else {
         false
     }

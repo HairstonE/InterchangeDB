@@ -127,6 +127,13 @@ fn collect_select_tables(logical: &LogicalPlan) -> Vec<String> {
             names
         }
         LogicalPlan::Explain(inner) => collect_select_tables(inner),
+        // The tables of both parts of a recursive query need stats too (the
+        // step's joins pick their algorithm from them).
+        LogicalPlan::RecursiveUnion { start, step } => {
+            let mut names = collect_select_tables(start);
+            names.extend(collect_select_tables(step));
+            names
+        }
         _ => Vec::new(),
     }
 }

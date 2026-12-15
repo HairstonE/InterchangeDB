@@ -1,0 +1,384 @@
+# SQL-6 part 2: WITH RECURSIVE name [(columns)] AS (start UNION ALL step).
+# Rounds run until one is empty; rows flow out as each round makes them, so a
+# LIMIT stops an endless query. Expected rows were checked against PostgreSQL 18
+# (psql, TEMP tables only); the count is in the closing note. The whole file
+# runs under every planner and both execution models
+# (cte_equivalence_test.rs); EXPLAIN records are pinned for the rule-based
+# planner only. The two row caps are tested in cte_recursive_test.rs with
+# lowered limits.
+
+statement ok
+CREATE TABLE nodes (id INT PRIMARY KEY, parent INT, name VARCHAR(8))
+
+statement ok
+INSERT INTO nodes VALUES (1, NULL, 'root'), (2, 1, 'a'), (3, 1, 'b'), (4, 2, 'c'), (5, 2, 'd'), (6, 4, 'e'), (7, NULL, 'r2'), (8, 7, 'f')
+
+statement ok
+CREATE TABLE edges (src INT, dst INT, PRIMARY KEY (src, dst))
+
+statement ok
+INSERT INTO edges VALUES (1, 2), (1, 3), (2, 4), (3, 4), (4, 5)
+
+# ---- counters --------------------------------------------------------------
+
+# No ORDER BY: rows come out in the order the rounds make them.
+query I
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10) SELECT n FROM c
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+# 3000 rounds.
+query IIII
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3000) SELECT COUNT(*), MIN(n), MAX(n), SUM(n) FROM c
+----
+3000 1 3000 4501500
+
+# A start that already fails the step's test gives one row.
+query I
+WITH RECURSIVE c(n) AS (SELECT 5 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
+----
+5
+
+# ---- tree walk ---------------------------------------------------------------
+
+query II
+WITH RECURSIVE tree(id, depth) AS (SELECT id, 0 FROM nodes WHERE parent IS NULL UNION ALL SELECT n.id, tree.depth + 1 FROM nodes n JOIN tree ON n.parent = tree.id) SELECT id, depth FROM tree ORDER BY id
+----
+1 0
+2 1
+3 1
+4 2
+5 2
+6 3
+7 0
+8 1
+
+# The subtree of node 2, with the name of each node.
+query IT
+WITH RECURSIVE sub(id) AS (SELECT id FROM nodes WHERE id = 2 UNION ALL SELECT n.id FROM sub JOIN nodes n ON n.parent = sub.id) SELECT nodes.id, nodes.name FROM sub JOIN nodes ON nodes.id = sub.id ORDER BY nodes.id
+----
+2 a
+4 c
+5 d
+6 e
+
+# ---- a join with a table in the step -----------------------------------------
+
+# Paths from node 1: node 4 is reached twice, node 5 twice.
+query II
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT e.dst FROM r JOIN edges e ON e.src = r.n) SELECT n, COUNT(*) FROM r GROUP BY n ORDER BY n
+----
+1 1
+2 1
+3 1
+4 2
+5 2
+
+# The table first, the work table second.
+query II
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT e.dst FROM edges e JOIN r ON e.src = r.n) SELECT n, COUNT(*) FROM r GROUP BY n ORDER BY n
+----
+1 1
+2 1
+3 1
+4 2
+5 2
+
+# The step joins an earlier plain WITH name.
+query I
+WITH RECURSIVE base AS (SELECT 5 AS lim), c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c, base WHERE n < lim) SELECT COUNT(*) FROM c
+----
+5
+
+# ---- two columns, arithmetic ----------------------------------------------------
+
+query I
+WITH RECURSIVE f(a, b) AS (SELECT 0, 1 UNION ALL SELECT b, a + b FROM f WHERE b < 100) SELECT a FROM f ORDER BY a
+----
+0
+1
+1
+2
+3
+5
+8
+13
+21
+34
+55
+89
+
+query III
+WITH RECURSIVE p(n, sq, total) AS (SELECT 1, 1, 1 UNION ALL SELECT n + 1, (n + 1) * (n + 1), total + (n + 1) * (n + 1) FROM p WHERE n < 6) SELECT n, sq, total FROM p ORDER BY n
+----
+1 1 1
+2 4 5
+3 9 14
+4 16 30
+5 25 55
+6 36 91
+
+# ---- LIMIT over an endless query ---------------------------------------------
+
+query I
+WITH RECURSIVE endless(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM endless) SELECT n FROM endless LIMIT 10
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+query I
+WITH RECURSIVE endless(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM endless) SELECT n FROM endless WHERE n > 5 LIMIT 3
+----
+6
+7
+8
+
+query I
+WITH RECURSIVE endless(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM endless) SELECT n FROM endless LIMIT 0
+----
+
+# ---- aggregates and ORDER BY over the result ---------------------------------
+
+query IIII
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10) SELECT SUM(n), MIN(n), MAX(n), COUNT(*) FROM c
+----
+55 1 10 10
+
+query II
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10) SELECT n, n * n FROM c WHERE n > 6 ORDER BY n DESC
+----
+10 100
+9 81
+8 64
+7 49
+
+query II
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10) SELECT n * 2 AS d, COUNT(*) FROM c GROUP BY n * 2 ORDER BY d DESC LIMIT 3
+----
+20 1
+18 1
+16 1
+
+# ---- the recursive name twice in the main query ---------------------------------
+
+query II
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT a.n, b.n FROM c a JOIN c b ON a.n = b.n - 1 ORDER BY a.n
+----
+1 2
+2 3
+3 4
+4 5
+
+query I
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT COUNT(*) FROM c a, c b
+----
+25
+
+query I
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT n FROM c WHERE n IN (SELECT n FROM c WHERE n > 3) ORDER BY n
+----
+4
+5
+
+# Two recursive names, the second built on the first.
+query I
+WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a WHERE n < 3), b(m) AS (SELECT n FROM a UNION ALL SELECT m + 10 FROM b WHERE m < 10) SELECT m FROM b ORDER BY m
+----
+1
+2
+3
+11
+12
+13
+
+# ---- NULLs and types -------------------------------------------------------------
+
+query II
+WITH RECURSIVE r(a, b) AS (SELECT 1, CAST(NULL AS INT) UNION ALL SELECT a + 1, b FROM r WHERE a < 3) SELECT a, b FROM r ORDER BY a
+----
+1 NULL
+2 NULL
+3 NULL
+
+# A NULL start row ends the recursion at once: NULL < 3 is not true.
+query I
+WITH RECURSIVE r(n) AS (SELECT CAST(NULL AS INT) UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r
+----
+NULL
+
+query I
+WITH RECURSIVE c(n) AS (SELECT CAST(1 AS INT) UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT SUM(n) FROM c
+----
+15
+
+# A bare integer literal in the step takes the start's type.
+query II
+WITH RECURSIVE c(n, k) AS (SELECT CAST(1 AS INT), CAST(7 AS INT) UNION ALL SELECT n + 1, 7 FROM c WHERE n < 3) SELECT n, k FROM c ORDER BY n
+----
+1 7
+2 7
+3 7
+
+# WITH RECURSIVE over a body that is not recursive is a plain WITH.
+query I
+WITH RECURSIVE x AS (SELECT 4 AS a) SELECT a FROM x
+----
+4
+
+# ---- EXPLAIN ----------------------------------------------------------------------
+
+query T
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10) SELECT n FROM c
+----
+Projection([0])
+RecursiveUnion(c)
+Start
+Compute[1]
+OneRow
+Step
+Compute[(c0 + 1)]
+Filter
+WorkTableScan(c)
+
+# ---- refusals ----------------------------------------------------------------------
+
+statement error only UNION ALL
+WITH RECURSIVE c(n) AS (SELECT 1 UNION SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
+
+statement error ORDER BY / LIMIT
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 ORDER BY n) SELECT n FROM c
+
+statement error ORDER BY / LIMIT
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 5) SELECT n FROM c
+
+statement error DISTINCT, GROUP BY or HAVING
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT DISTINCT n + 1 FROM c WHERE n < 3) SELECT n FROM c
+
+statement error DISTINCT, GROUP BY or HAVING
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 GROUP BY n) SELECT n FROM c
+
+statement error DISTINCT, GROUP BY or HAVING
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 HAVING n > 1) SELECT n FROM c
+
+statement error must not use aggregates
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT MAX(n) + 1 FROM c) SELECT n FROM c
+
+statement error subquery
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < (SELECT 3)) SELECT n FROM c
+
+statement error subquery
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n IN (SELECT id FROM nodes)) SELECT n FROM c
+
+statement error subquery
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c, (SELECT 1 AS z) d WHERE n < 3) SELECT n FROM c
+
+statement error subquery
+WITH RECURSIVE c(n) AS (SELECT 1 WHERE 1 IN (SELECT id FROM nodes) UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
+
+statement error must not refer to it
+WITH RECURSIVE c(n) AS (SELECT n FROM c UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
+
+statement error exactly once
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT a.n + 1 FROM c a, c b WHERE a.n < 3) SELECT n FROM c
+
+statement error exactly once
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT 2) SELECT n FROM c
+
+statement error exactly once
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT id FROM nodes) SELECT n FROM c
+
+statement error nullable side
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT e.dst FROM edges e LEFT JOIN c ON c.n = e.src) SELECT n FROM c
+
+statement error column 'n' has type
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT 'x' FROM c) SELECT n FROM c
+
+statement error start has 2 columns but the step 1
+WITH RECURSIVE c(n, m) AS (SELECT 1, 2 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
+
+statement error column list
+WITH RECURSIVE c(n, m) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
+
+statement error plain SELECT
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 UNION ALL SELECT 9) SELECT n FROM c
+
+statement error WITH inside a subquery or derived table
+WITH RECURSIVE c(n) AS (WITH d AS (SELECT 1 AS a) SELECT a FROM d UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
+
+# Without RECURSIVE a UNION body is refused.
+statement error only a WITH RECURSIVE
+WITH c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
+
+# Gate review round 1: a WITH name cannot take the name of a catalog table as
+# its alias (the planner would see two leaves of one name).
+statement ok
+CREATE TABLE edge1 (v INT PRIMARY KEY)
+
+statement ok
+INSERT INTO edge1 VALUES (1)
+
+statement error a table has that name
+WITH RECURSIVE r(n) AS (SELECT CAST(1 AS INT) UNION ALL SELECT n + 1 FROM r AS edge1 CROSS JOIN edge1 AS e WHERE n < 2) SELECT n FROM r ORDER BY n
+
+query I
+WITH RECURSIVE r(n) AS (SELECT CAST(1 AS INT) UNION ALL SELECT n + 1 FROM r AS w CROSS JOIN edge1 AS e WHERE n < 2) SELECT n FROM r ORDER BY n
+----
+1
+2
+
+# Gate review round 3: a write inside a WITH query is refused (never dropped),
+# and a name used before its definition never falls through to a table.
+statement ok
+CREATE TABLE audit3 (id INT PRIMARY KEY)
+
+statement error only SELECT is supported
+WITH log AS (INSERT INTO audit3 VALUES (1)) SELECT 1
+
+query I
+SELECT count(*) FROM audit3
+----
+0
+
+statement ok
+CREATE TABLE walk3 (n BIGINT PRIMARY KEY)
+
+statement ok
+INSERT INTO walk3 VALUES (99)
+
+statement error used before its definition
+WITH RECURSIVE result AS (SELECT n FROM walk3), walk3(n) AS (SELECT CAST(1 AS BIGINT) UNION ALL SELECT n + 1 FROM walk3 WHERE n < 3) SELECT n FROM result ORDER BY n
+
+# Gate review round 5: a NULL from an outer join in the step travels from
+# column to column in later rounds (every recursive column can be NULL).
+statement ok
+CREATE TABLE seed5 (i INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL)
+
+statement ok
+INSERT INTO seed5 VALUES (0, 10, 20)
+
+statement ok
+CREATE TABLE opt5 (v INT PRIMARY KEY)
+
+query I
+WITH RECURSIVE w(i, a, b) AS (SELECT i, a, b FROM seed5 UNION ALL SELECT w.i + 1, opt5.v, w.a FROM w LEFT JOIN opt5 ON opt5.v = w.i WHERE w.i < 2) SELECT b FROM w ORDER BY i
+----
+20
+10
+NULL

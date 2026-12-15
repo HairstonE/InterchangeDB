@@ -12,12 +12,14 @@
 
 use std::sync::Arc;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Schema};
 use crate::common::{Error, Result};
+use crate::execution::operators::recursive_union::{StepSource, WorkSlot};
 use crate::execution::{
     AggregateFn, Compute, Delete, DerivedScan, Executor, Filter, HashAggregate, HashJoin,
     IndexNestedLoopJoin, IndexScan, Insert, JoinPredicate, Limit, MergeJoin, NestedLoopJoin,
-    OneRow, PkLookup, Projection, SeqScan, SetExpr, Sort, SortDir, Tuple, Update,
+    OneRow, PkLookup, Projection, RecursiveUnion, SeqScan, SetExpr, Sort, SortDir, Tuple, Update,
+    WorkTableScan,
 };
 use crate::layout::RowLayout;
 use crate::sql::ir::expr::{
@@ -30,6 +32,30 @@ use crate::table::{IndexHandle, Table};
 
 /// A resolved `RowLayout` table handle paired with its index handles.
 type ResolvedTable<E> = (Arc<Table<E, RowLayout>>, Vec<IndexHandle>);
+
+/// Where the builder finds tables. The catalog is the usual source; a
+/// recursive step (SQL-6) is rebuilt every round and so reads from an owned
+/// record of what round one resolved. `dyn` keeps `build_executor` from being
+/// instantiated once per nesting level of recursive queries.
+pub(crate) trait TableSource {
+    /// The schema and index handles of table `name`.
+    fn resolve(&self, name: &str) -> Result<(Arc<Schema>, Vec<IndexHandle>)>;
+
+    /// The rows a `WorkTableScan` reads; only a recursive step has them.
+    fn work_slot(&self) -> Result<WorkSlot> {
+        Err(Error::Internal(
+            "WorkTableScan built outside a recursive step".into(),
+        ))
+    }
+}
+
+impl<CatE: StorageEngine> TableSource for Catalog<CatE> {
+    fn resolve(&self, name: &str) -> Result<(Arc<Schema>, Vec<IndexHandle>)> {
+        let schema = self.get_table(name)?;
+        let indexes = self.indexes_for_table(schema.table_id, &schema)?;
+        Ok((schema, indexes))
+    }
+}
 
 /// Compile a physical plan into a runnable pull-operator tree, with no
 /// materialized subquery sets or correlated evaluators — a test convenience for
@@ -57,18 +83,17 @@ where
 /// on a correlated EXISTS / scalar). A `Filter` carrying a correlated form
 /// compiles through `compile_correlated` with a shared fault cell it also holds,
 /// surfacing a correlated evaluation error loudly.
-pub(crate) fn build_executor_with_subqueries<E, CatE>(
+pub(crate) fn build_executor_with_subqueries<E>(
     plan: &PhysOp,
     engine: &Arc<E>,
-    catalog: &Catalog<CatE>,
+    catalog: &dyn TableSource,
     subqueries: &[InSubquerySet],
     correlated: &[CorrelatedEvaluator],
 ) -> Result<Box<dyn Executor>>
 where
     E: StorageEngine + 'static,
-    CatE: StorageEngine,
 {
-    let build_executor = |plan: &PhysOp, engine: &Arc<E>, catalog: &Catalog<CatE>| {
+    let build_executor = |plan: &PhysOp, engine: &Arc<E>, catalog: &dyn TableSource| {
         build_executor_with_subqueries(plan, engine, catalog, subqueries, correlated)
     };
     match plan {
@@ -279,6 +304,36 @@ where
             Ok(Box::new(Limit::new(child, *max_rows)))
         }
         PhysOp::OneRow => Ok(Box::new(OneRow::new())),
+        PhysOp::WorkTableScan { alias, schema } => Ok(Box::new(WorkTableScan::new(
+            alias,
+            schema.clone(),
+            catalog.work_slot()?,
+        ))),
+        PhysOp::RecursiveUnion {
+            alias,
+            start,
+            step,
+            schema,
+        } => {
+            // Subqueries are bound out of a recursive query, so the step is
+            // built with none. A trial build now records the tables the step
+            // resolves; each round then rebuilds from the record (see the
+            // `recursive_union` module comment for the cost).
+            let start_ex = build_executor(start, engine, catalog)?;
+            let source = StepSource::new(catalog);
+            build_executor_with_subqueries(step, engine, &source, &[], &[])?;
+            let slot = source.slot();
+            let source = source.detach();
+            let (engine, step) = (engine.clone(), (**step).clone());
+            let rebuild = move || build_executor_with_subqueries(&step, &engine, &source, &[], &[]);
+            Ok(Box::new(RecursiveUnion::new(
+                alias,
+                schema.clone(),
+                slot,
+                start_ex,
+                Box::new(rebuild),
+            )))
+        }
         PhysOp::Insert { table, rows } => {
             let (tbl, _indexes) = resolve_table(table, engine, catalog)?;
             Ok(Box::new(Insert::new(tbl, rows.clone())))
@@ -303,17 +358,15 @@ where
 /// Resolve a table name to a `RowLayout` table handle plus its index handles.
 /// Returns the indexes alongside so callers that need a specific index can
 /// pick it without a second catalog read.
-fn resolve_table<E, CatE>(
+fn resolve_table<E>(
     name: &str,
     engine: &Arc<E>,
-    catalog: &Catalog<CatE>,
+    catalog: &dyn TableSource,
 ) -> Result<ResolvedTable<E>>
 where
     E: StorageEngine + 'static,
-    CatE: StorageEngine,
 {
-    let schema = catalog.get_table(name)?;
-    let indexes = catalog.indexes_for_table(schema.table_id, &schema)?;
+    let (schema, indexes) = catalog.resolve(name)?;
     let table = Arc::new(Table::with_indexes(
         engine.clone(),
         schema,

@@ -14,6 +14,7 @@ pub mod limit;
 pub mod one_row;
 pub mod pk_lookup;
 pub mod projection;
+pub mod recursive_union;
 pub mod seq_scan;
 pub mod sort;
 pub mod update;

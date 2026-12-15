@@ -177,6 +177,26 @@ pub enum PhysOp {
     /// The source of a `SELECT` with no FROM clause: exactly one row with no
     /// columns. Appended last for bincode discriminant stability.
     OneRow,
+
+    /// `start UNION ALL step` of a `WITH RECURSIVE` name (SQL-6), the leaf a
+    /// FROM-list use of that name lowers to. Rows are produced lazily, one
+    /// round at a time: the `start` rows first, then, per round, the `step`
+    /// rows computed from the previous round's rows (the work table, read by
+    /// the `WorkTableScan` inside `step`), until a round is empty. `schema`
+    /// names the output columns, as for `DerivedScan`.
+    RecursiveUnion {
+        alias: String,
+        start: Box<PhysOp>,
+        step: Box<PhysOp>,
+        schema: Vec<crate::catalog::ColumnDef>,
+    },
+
+    /// The previous round's rows of the enclosing `RecursiveUnion`; a leaf of
+    /// its `step` only.
+    WorkTableScan {
+        alias: String,
+        schema: Vec<crate::catalog::ColumnDef>,
+    },
 }
 
 impl PhysOp {
@@ -205,6 +225,14 @@ impl PhysOp {
                 // one level — the materialized subquery reads as a subtree.
                 format!("{pad}DerivedScan({alias})\n{}", subplan.explain(indent + 1))
             }
+            PhysOp::RecursiveUnion {
+                alias, start, step, ..
+            } => format!(
+                "{pad}RecursiveUnion({alias})\n{inner_pad}Start\n{}{inner_pad}Step\n{}",
+                start.explain(indent + 2),
+                step.explain(indent + 2)
+            ),
+            PhysOp::WorkTableScan { alias, .. } => format!("{pad}WorkTableScan({alias})\n"),
             PhysOp::Filter { input, .. } => {
                 format!("{pad}Filter\n{}", input.explain(indent + 1))
             }

@@ -319,6 +319,16 @@ fn slt_select_shapes() {
 }
 
 #[test]
+fn slt_cte() {
+    run_slt("cte.slt");
+}
+
+#[test]
+fn slt_cte_recursive() {
+    run_slt("cte_recursive.slt");
+}
+
+#[test]
 fn slt_aggregates_more() {
     run_slt("aggregates_more.slt");
 }

@@ -287,6 +287,13 @@ where
             let physop = plan_delete(table, filter, catalog)?;
             Ok(PhysicalPlan::Query(physop))
         }
+        // Planned through `plan_derived_leaves`, which knows the alias and
+        // schema of the FROM-list use these belong to.
+        LogicalPlan::RecursiveUnion { .. } | LogicalPlan::WorkTable => {
+            Err(crate::common::Error::Internal(
+                "recursive plan nodes plan only as derived tables".into(),
+            ))
+        }
     }
 }
 
@@ -1149,6 +1156,38 @@ where
 {
     let mut leaves = HashMap::with_capacity(derived.len());
     for d in derived {
+        // A recursive name's leaf is not materialized (it must stay lazy), so
+        // it replaces the `DerivedScan` wrapper altogether.
+        // NOTE (plan deviation): the owner's design asks for an estimate of ten
+        // times the start query's. No planner reads an estimate off a derived
+        // leaf: every derived alias is a synthetic `TableId(0)` relation that the
+        // cost-based planners price at `DEFAULT_ROW_COUNT`. So the recursive leaf
+        // is priced like any derived table, and the 10x rule has no consumer yet.
+        match &*d.plan {
+            LogicalPlan::WorkTable => {
+                leaves.insert(
+                    d.alias.clone(),
+                    PhysOp::WorkTableScan {
+                        alias: d.alias.clone(),
+                        schema: d.schema.clone(),
+                    },
+                );
+                continue;
+            }
+            LogicalPlan::RecursiveUnion { start, step } => {
+                leaves.insert(
+                    d.alias.clone(),
+                    PhysOp::RecursiveUnion {
+                        alias: d.alias.clone(),
+                        start: Box::new(plan_query_op(start, catalog, selection)?),
+                        step: Box::new(plan_query_op(step, catalog, selection)?),
+                        schema: d.schema.clone(),
+                    },
+                );
+                continue;
+            }
+            _ => {}
+        }
         let subplan = match plan_inner((*d.plan).clone(), catalog, selection)? {
             PhysicalPlan::Query(op) => op,
             // A derived table's inner query is always a SELECT, which lowers to
@@ -1169,6 +1208,23 @@ where
         );
     }
     Ok(leaves)
+}
+
+/// Lower one SELECT of a recursive union to its operator tree.
+fn plan_query_op<CatE>(
+    plan: &LogicalPlan,
+    catalog: &Catalog<CatE>,
+    selection: &JoinSelection,
+) -> Result<PhysOp>
+where
+    CatE: StorageEngine,
+{
+    match plan_inner(plan.clone(), catalog, selection)? {
+        PhysicalPlan::Query(op) => Ok(op),
+        _ => Err(crate::common::Error::Internal(
+            "recursive query part did not lower to a query".into(),
+        )),
+    }
 }
 
 /// Resolve a FROM relation name to its schema. A derived alias (H4a) resolves

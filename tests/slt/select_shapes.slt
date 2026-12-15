@@ -534,8 +534,11 @@ SELECT id FROM t ORDER BY a + 1 LIMIT 1 FOR UPDATE SKIP LOCKED
 statement error SELECT INTO is not supported
 SELECT 1 AS id INTO saved
 
-statement error WITH is not supported
+# WITH is read since SQL-6: the name shadows the catalog table t.
+query I
 WITH t AS (SELECT 2 AS id) SELECT DISTINCT id FROM t
+----
+2
 
 statement error TOP \(use LIMIT\) is not supported
 SELECT TOP (0) 1

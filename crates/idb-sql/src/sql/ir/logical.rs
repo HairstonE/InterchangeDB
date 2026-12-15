@@ -201,6 +201,20 @@ pub enum LogicalPlan {
     /// `EXPLAIN <stmt>` — wraps any other plan; planner returns the
     /// child's executor-tree explain string instead of executing it.
     Explain(Box<LogicalPlan>),
+
+    // --- Recursive queries (SQL-6) -----------------------------------------
+    /// `start UNION ALL step` of a `WITH RECURSIVE` name. Appears only as the
+    /// `plan` of a `DerivedTable` (the use of the name in a FROM list). Both
+    /// sides are SELECTs; `step` reads the previous round's rows through a
+    /// derived table whose plan is `WorkTable`.
+    RecursiveUnion {
+        start: Box<LogicalPlan>,
+        step: Box<LogicalPlan>,
+    },
+
+    /// The previous round's rows of the enclosing `RecursiveUnion`. Appears
+    /// only as the `plan` of a `DerivedTable` inside the `step`.
+    WorkTable,
 }
 
 /// Whether a join preserves unmatched rows of its left input (H3b). `Inner`
@@ -546,6 +560,11 @@ impl LogicalPlan {
                 };
                 Ok(LogicalPlan::Delete { table, filter })
             }
+            // Parameters may sit in the start and in the step.
+            LogicalPlan::RecursiveUnion { start, step } => Ok(LogicalPlan::RecursiveUnion {
+                start: Box::new(start.substitute_params(params)?),
+                step: Box::new(step.substitute_params(params)?),
+            }),
             // No parameters in DDL or TC.
             other => Ok(other),
         }

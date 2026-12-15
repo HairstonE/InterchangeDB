@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-14T23:44:52Z",
+  "finished_at": "2026-12-14T23:47:37Z",
+  "model": "gpt-6.2-sol",
+  "task": 89,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 162527,
+    "num_turns": 67,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"minor\",\n      \"file\": \"scripts/factory/perf.py\",\n      \"line\": 255,\n      \"summary\": \"If a retry times out waiting for quiet, the busy result reports only that wait's peak and drops higher samples from discarded attempts.\",\n      \"failure_scenario\": \"The first attempt observes a load of 7.5 and is discarded. The load falls to 4.2 and stays there throughout the 120-second retry wait. The gate correctly skips the measurement, but reports 4.2 instead of the observed peak of 7.5.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"file\": \"scripts/factory/perf.py\",\n      \"line\": 103,\n      \"summary\": \"The quiet wait can exceed the requested limit and accept a load sample taken after the deadline.\",\n      \"failure_scenario\": \"Run standalone perf with --wait-seconds 30. If the machine is busy at 0 and 20 seconds but becomes quiet at 35 seconds, the function polls at 40 seconds and starts the benchmark instead of returning busy at the requested deadline.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"scripts/factory/gate.py\",\n      \"line\": 92,\n      \"summary\": \"On timeout, the runner no longer guarantees a group-wide SIGKILL if the leader exits and the captured output pipe closes during the grace period.\",\n      \"failure_scenario\": \"In a subprocess fixture, the leader launches a same-group child that ignores SIGTERM and redirects its output away from the captured pipe. On timeout, SIGTERM kills the leader, communicate returns, and the runner reports the timeout without killing the child. The previous unconditional group SIGKILL would kill both.\"\n    }\n  ]\n}",
+    "session_id": "b0b540ca-f32d-45a2-9770-e2a04b467181",
+    "usage": {
+      "input_tokens": 300,
+      "output_tokens": 9047,
+      "cache_read_input_tokens": 809931,
+      "cache_creation_input_tokens": 82899,
+      "factory_credits": 151732,
+      "thinking_tokens": 5964,
+      "ttft_ms": 1432.2
+    }
+  }
+}

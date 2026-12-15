@@ -21,6 +21,10 @@
 # test_batch_refuse_*     bad plans, a staged change, and a dirty tree exit 2 and change nothing.
 # test_batch_dry_run      a batch dry run runs the gates and commits nothing.
 # test_batch_docs_item    a docs item beside a code item gets no review and no review entry.
+# test_perf_*             the perf gate (fake perf.py runner, fake timings): +3% silent pass, +7% pass with a PERF WARNING
+#                         line, +12% fail, faster pass, a build or run failure fails as "not a measurement", docs and
+#                         scripts changes skip it, crates/ and src/ select it, the record holds the numbers, the perf
+#                         line is first in the summary, a batch runs it once.
 import contextlib
 import io
 import json
@@ -28,6 +32,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -115,6 +120,205 @@ def data_gate(name, status, applies=True, calls=None):
             calls.append(name)
         return result(status)
     return gate.Gate(name, lambda changed, tier: applies, run)
+
+
+class RealRunnerTimeoutTest(unittest.TestCase):
+    def test_timeout_kills_the_whole_process_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp, "grandchild.pid")
+            script = f"sleep 300 & echo $! > {pidfile}; wait"
+            with mock.patch.object(gate, "KILL_GRACE_S", 1):
+                done = gate.default_runner(["sh", "-c", script], timeout=1)
+            self.assertTrue(done.timed_out)
+            pid = int(pidfile.read_text())
+            time.sleep(0.2)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_sigterm_ignoring_child_is_killed_after_the_grace(self):
+        with mock.patch.object(gate, "KILL_GRACE_S", 1):
+            done = gate.default_runner(["sh", "-c", "trap '' TERM; sleep 300 & wait"], timeout=1)
+        self.assertTrue(done.timed_out)
+
+
+class PerfRunner(FakeRunner):
+    """Answers `perf.py` like the real one: writes its JSON file to --out and exits 0, 1 or 2."""
+
+    def __init__(self, percent=0.0, code=None, write=True, base_ms=40.0, busy=False):
+        super().__init__()
+        self.percent, self.code, self.write, self.base_ms, self.busy = percent, code, write, base_ms, busy
+
+    def __call__(self, argv, timeout=None, cwd=None, env=None):
+        if "scripts/factory/perf.py" not in argv:
+            return super().__call__(argv, timeout, cwd, env)
+        self.calls.append((list(argv), timeout, cwd))
+        verdict = "fail" if self.percent > 10 else "warn" if self.percent > 5 else "pass"
+        if self.write:
+            side = lambda ms: {"frame_ms_p50": {"median": ms}}  # noqa: E731
+            data = {"summary": {"base": side(self.base_ms), "head": side(self.base_ms * (1 + self.percent / 100))},
+                    "slowdown_percent": self.percent, "verdict": verdict, "pairs": 3,
+                    "band_percent": 5.0, "fail_factor": 2.0}
+            Path(argv[argv.index("--out") + 1]).write_text(json.dumps(data))
+        code = self.code if self.code is not None else (1 if verdict == "fail" else 0)
+        if self.busy:
+            Path(argv[argv.index("--out") + 1]).write_text(
+                json.dumps({"verdict": "busy", "load": 4.25, "waited_seconds": 120}))
+            return gate.RunResult(3, "perf: busy\n")
+        return gate.RunResult(code, "perf output\n" if code != 2 else "build failed in head (exit 101)\n")
+
+
+def perf_gates(calls=None):
+    """A gate before perf, to see that the perf line still comes first in the summary."""
+    return [data_gate("fmt", gate.PASS, calls=calls), next(g for g in gate.GATES if g.name == "perf")]
+
+
+class PerfGateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp, self.root = make_repo()
+        self.addCleanup(self.tmp.cleanup)
+        self.argv = ["commit", "--task", "7", "-m", "do it"]
+
+    def go(self, runner, path="crates/idb-core/src/a.rs", extra=()):
+        stage(self.root, path)
+        return run_main(self.argv + list(extra), self.root, runner, perf_gates())
+
+    def perf_calls(self, runner):
+        return [c for c in runner.calls if "scripts/factory/perf.py" in c[0]]
+
+    def test_perf_plus_3_percent_passes_silently(self):
+        runner = PerfRunner(3.0)
+        code, out, _ = self.go(runner)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("PERF WARNING", out)
+        self.assertIn("perf pass: base 40.00 ms, head 41.20 ms, +3.00% (3 pairs", out)
+        command, timeout, cwd = self.perf_calls(runner)[0]
+        self.assertEqual(command[:6], ["python3", "scripts/factory/perf.py", "--base", "HEAD", "--head", "WORKTREE"])
+        self.assertEqual((timeout, cwd), (gate.TIMEOUT_PERF_S, self.root))
+
+    def test_perf_plus_7_percent_passes_with_warning_line(self):
+        code, out, _ = self.go(PerfRunner(7.0))
+        self.assertEqual(code, 0, out)
+        warnings = [line for line in out.splitlines() if line.startswith("PERF WARNING")]
+        self.assertEqual(len(warnings), 1, out)
+        self.assertIn("+7.00%", warnings[0])
+
+    def test_perf_plus_12_percent_fails(self):
+        before = sh(self.root, "git", "rev-parse", "HEAD")
+        code, out, _ = self.go(PerfRunner(12.0))
+        self.assertEqual(code, 1, out)
+        self.assertIn("GATE FAILED: perf", out)
+        self.assertIn("perf fail: base 40.00 ms, head 44.80 ms, +12.00%", out)
+        self.assertEqual(sh(self.root, "git", "rev-parse", "HEAD"), before)
+
+    def test_perf_faster_passes(self):
+        code, out, _ = self.go(PerfRunner(-8.0))
+        self.assertEqual(code, 0, out)
+        self.assertIn("perf pass:", out)
+        self.assertNotIn("PERF WARNING", out)
+
+    def test_perf_busy_machine_skips_loudly_and_lands(self):
+        runner = PerfRunner(busy=True)
+        code, out, _ = self.go(runner)
+        self.assertEqual(code, 0, out)
+        first = out.splitlines()[0]
+        self.assertTrue(first.startswith("PERF SKIPPED: machine busy"), out)
+        self.assertIn("load 4.25", first)
+        self.assertIn("waited 120 s", first)
+        self.assertEqual(sum(line.startswith("PERF SKIPPED") for line in out.splitlines()), 1)
+        command = self.perf_calls(runner)[0][0]
+        self.assertEqual(command[command.index("--wait-seconds") + 1], "120")
+        record = json.loads(next(Path(self.root, "results/gates").glob("*.json")).read_text())
+        self.assertEqual([g["status"] for g in record["gates"] if g["name"] == "perf"], ["skipped"])
+        self.assertEqual(record["perf"]["verdict"], "busy")
+        self.assertEqual([record["perf"][k] for k in ("base_ms", "head_ms", "percent", "pairs")], [None] * 4)
+        self.assertEqual(sh(self.root, "git", "log", "-1", "--format=%s"), "do it")
+
+    def test_perf_passes_five_pairs(self):
+        runner = PerfRunner(1.0)
+        self.go(runner)
+        command = self.perf_calls(runner)[0][0]
+        self.assertEqual(command[command.index("--pairs") + 1], "5")
+
+    def test_perf_os_error_is_a_fail_result_not_an_exception(self):
+        import errno
+        failure = OSError(errno.ENOSPC, "No space left on device")
+        runner = PerfRunner()
+        ctx = gate.Context(self.root, runner, ["src/a.rs"], "code")
+        with mock.patch.object(gate.tempfile, "TemporaryDirectory", side_effect=failure):
+            result = gate.run_perf(ctx)
+        self.assertEqual(result.status, gate.FAIL)
+        self.assertIn("PERF ERROR: this was not a measurement", result.output_tail)
+        self.assertIn("No space left", result.output_tail)
+        self.assertEqual(self.perf_calls(runner), [])
+
+    def test_perf_build_failure_is_not_a_measurement(self):
+        code, out, _ = self.go(PerfRunner(code=2, write=False))
+        self.assertEqual(code, 1, out)
+        self.assertIn("GATE FAILED: perf", out)
+        self.assertIn("this was not a measurement", out)
+        self.assertIn("perf: not a measurement", out.splitlines()[0])
+
+    def test_perf_timeout_and_missing_file_are_not_a_measurement(self):
+        class Slow(PerfRunner):
+            def __call__(self, argv, timeout=None, cwd=None, env=None):
+                if "scripts/factory/perf.py" in argv:
+                    return gate.RunResult(-1, "", timed_out=True)
+                return super().__call__(argv, timeout, cwd, env)
+
+        code, out, _ = self.go(Slow())
+        self.assertEqual(code, 1)
+        self.assertIn("this was not a measurement (timed out", out)
+        stage(self.root, "crates/idb-core/src/b.rs")
+        code, out, _ = run_main(self.argv, self.root, PerfRunner(code=0, write=False), perf_gates())
+        self.assertEqual(code, 1)
+        self.assertIn("this was not a measurement (exit 0)", out)
+
+    def test_perf_skipped_for_docs_and_scripts_changes(self):
+        for path in ("docs/a.md", "scripts/factory/x.py"):
+            runner = PerfRunner(50.0)
+            code, out, _ = self.go(runner, path)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.perf_calls(runner), [])
+            self.assertNotIn("perf", out)
+            sh(self.root, "git", "reset", "-q", "--hard")
+
+    def test_perf_selected_by_crates_and_src_only(self):
+        perf = next(g for g in gate.GATES if g.name == "perf")
+        for path in ("crates/idb-wal/src/a.rs", "src/database.rs"):
+            self.assertTrue(perf.applies([path], "code"), path)
+        self.assertFalse(perf.applies(["tests/it/a.rs"], "code"))
+        self.assertFalse(perf.applies(["crates/idb-wal/src/a.rs"], "scripts"))
+
+    def test_perf_line_first_and_record_holds_numbers(self):
+        code, out, _ = self.go(PerfRunner(7.0))
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.splitlines()[0].startswith("perf pass:"), out)
+        self.assertTrue(out.splitlines()[1].startswith("PERF WARNING"), out)
+        self.assertLess(out.index("perf pass:"), out.index("tier: code"))
+        record = json.loads(next(Path(self.root, "results/gates").glob("*.json")).read_text())
+        perf = record["perf"]
+        self.assertEqual((perf["base_ms"], perf["pairs"], perf["verdict"]), (40.0, 3, "warn"))
+        self.assertAlmostEqual(perf["head_ms"], 42.8)
+        self.assertAlmostEqual(perf["percent"], 7.0)
+        self.assertEqual([g["status"] for g in record["gates"] if g["name"] == "perf"], ["pass"])
+
+    def test_perf_batch_runs_it_once(self):
+        start = sh(self.root, "git", "rev-parse", "HEAD")
+        for name, path in (("b1", "src/a.rs"), ("b2", "src/b.rs")):
+            sh(self.root, "git", "checkout", "-q", "-b", name, start)
+            stage(self.root, path)
+            sh(self.root, "git", "commit", "-qm", name)
+            sh(self.root, "git", "checkout", "-q", "main")
+        plan = Path(self.root, ".git", "plan.json")
+        plan.write_text(json.dumps([{"task": 1, "branch": "b1", "message": "one"},
+                                    {"task": 2, "branch": "b2", "message": "two"}]))
+        runner = PerfRunner(3.0)
+        code, out, _ = run_main(["batch", "--plan", str(plan)], self.root, runner, perf_gates(),
+                                tracker=lambda t, b: None)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.perf_calls(runner)), 1)
+        for record in Path(self.root, "results/gates").glob("*.json"):
+            self.assertEqual(json.loads(record.read_text())["perf"]["pairs"], 3)
 
 
 class TierTest(unittest.TestCase):
@@ -300,7 +504,7 @@ class DriverTest(unittest.TestCase):
         record = self.read_record()
         self.assertEqual(set(record), {"task", "message", "parent", "tier", "changed_paths", "gates",
                                        "seconds_total", "started_at", "finished_at", "diff_stat",
-                                       "cost", "review"})
+                                       "cost", "review", "perf"})
         self.assertEqual((record["task"], record["message"], record["parent"], record["tier"]),
                          (7, "do it", parent, "docs"))
         self.assertEqual(record["changed_paths"], ["docs/a.md"])
@@ -336,7 +540,8 @@ class DriverTest(unittest.TestCase):
         sh(self.root, "git", "add", "-A")
         sh(self.root, "git", "commit", "-qm", "teeth")
         stage(self.root, "crates/idb-core/src/sync.rs")
-        runner = FakeRunner({"droid": gate.RunResult(0, DROID_PASS)})
+        runner = PerfRunner()
+        runner.script = {"droid": gate.RunResult(0, DROID_PASS)}
         with patched_review():
             code, out, _ = run_main(self.argv, self.root, runner)
         self.assertEqual(code, 0, out)
@@ -348,6 +553,7 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(by_name["shuttle"], "pass")
         self.assertEqual(by_name["teeth"], "skipped")  # No guards.tsv rows match: none exist here.
         self.assertEqual(by_name["review"], "pass")
+        self.assertEqual(by_name["perf"], "pass")
         self.assertIn(["cargo", "test", "--release", "--features", "shuttle", "--test", "it", "shuttle", "-j", "2"],
                       [c[0] for c in runner.calls])
 

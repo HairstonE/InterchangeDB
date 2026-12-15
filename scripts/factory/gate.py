@@ -24,8 +24,20 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 PASS, FAIL, SKIPPED, NOT_BUILT = "pass", "fail", "skipped", "not_built"
 TAIL_LINES = 40
+KILL_GRACE_S = 5  # Between SIGTERM and SIGKILL of a timed out command's process group.
 TIMEOUT_FAST_S = 600  # fmt and clippy.
 TIMEOUT_TEST_S = 3600
+# One perf run measures 300 to 330 s (results/perf/aa-100-pairs3.json, slow10ms-100-pairs3.json).
+# The limit allows two cold builds (perf.py's BUILD_TIMEOUT_S, 1200 s each) and one repeated attempt
+# after a busy end (perf.py repeats up to three times), so a hung run is killed and a slow honest one is not.
+TIMEOUT_PERF_S = 3600
+PERF_SCRIPT = "scripts/factory/perf.py"
+PERF_EXIT_BUSY = 3  # perf.py: the machine never became quiet. Nothing was measured.
+# perf.py waits up to 600 s for a quiet machine by default. The gate waits 120 s, so a landing is not held
+# for ten minutes while agents build; the nightly job can use the long wait.
+PERF_WAIT_S = 120
+PERF_PAIRS = 5  # The task requires at least five interleaved pairs.
+PERF_PREFIXES = ("crates/", "src/")
 TEETH_BUILD_S = 1800  # Added to the per-row limit: the patched rebuild runs outside run.sh's timeout.
 TEETH_LIMIT_DEFAULT_S = 300  # Same default as teeth/run.sh.
 SHUTTLE_PREFIXES = (
@@ -58,19 +70,29 @@ class GateResult:
     detail: object = None  # Data for the record, such as the review result.
 
 
-def default_runner(argv, timeout=None, cwd=None, env=None):
-    """The one place that executes commands. Tests replace it."""
+def default_runner(argv, timeout=None, cwd=None, env=None, new_session=True):
+    """The one place that executes commands. Tests replace it.
+
+    On a timeout the whole process group gets SIGTERM, then SIGKILL after KILL_GRACE_S, so no child
+    survives. `new_session=False` keeps the child in the caller's group (perf.py uses it, so that the gate's
+    kill of perf.py's group reaches cargo and doombench); a timeout then kills the child alone.
+    """
     merged = {**os.environ, **(env or {})}
     proc = subprocess.Popen(
         argv, cwd=cwd, env=merged, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, errors="replace", start_new_session=True,
+        text=True, errors="replace", start_new_session=new_session,
     )
     try:
         output, _ = proc.communicate(timeout=timeout)
         return RunResult(proc.returncode, output)
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        output, _ = proc.communicate()
+        send = (lambda number: os.killpg(proc.pid, number)) if new_session else proc.send_signal
+        send(signal.SIGTERM)
+        try:
+            output, _ = proc.communicate(timeout=KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            send(signal.SIGKILL)
+            output, _ = proc.communicate()
         return RunResult(-1, output or "", timed_out=True)
 
 
@@ -282,6 +304,60 @@ def run_review(ctx):
                       outcome["output_tail"], outcome["detail"])
 
 
+def run_perf(ctx):
+    """DoomBench, the staged tree against HEAD (its base), interleaved. Exit 0 pass or warn, 1 slower than the
+    fail threshold, 3 busy machine (SKIPPED loudly, nothing measured), anything else is an error: the run is
+    not a measurement, and it fails the gate."""
+    start = ctx.clock()
+    command = ["python3", PERF_SCRIPT, "--base", "HEAD", "--head", "WORKTREE"]
+    shown = " ".join(command)
+    try:  # An OS error here is not a measurement either, and must not escape (a batch would skip its cleanup).
+        with tempfile.TemporaryDirectory(prefix="idb-perf-") as tmp:
+            return run_perf_in(ctx, command, shown, tmp, start)
+    except OSError as error:
+        note = f"PERF ERROR: this was not a measurement (OS error: {error}); the change was not compared with its base."
+        return GateResult(FAIL, ctx.clock() - start, shown, note)
+
+
+def run_perf_in(ctx, command, shown, tmp, start):
+    out = str(Path(tmp) / "perf.json")
+    done = ctx.runner(command + ["--pairs", str(PERF_PAIRS), "--wait-seconds", str(PERF_WAIT_S), "--out", out],
+                      timeout=TIMEOUT_PERF_S, cwd=ctx.root)
+    try:
+        data = json.loads(Path(out).read_text())
+        if done.code == PERF_EXIT_BUSY and data["verdict"] == "busy":
+            detail = {"base_ms": None, "head_ms": None, "percent": None, "pairs": None, "verdict": "busy",
+                      "load": data["load"], "waited_seconds": data.get("waited_seconds")}
+            return GateResult(SKIPPED, ctx.clock() - start, shown, "", detail)
+        detail = {"base_ms": data["summary"]["base"]["frame_ms_p50"]["median"],
+                  "head_ms": data["summary"]["head"]["frame_ms_p50"]["median"],
+                  "percent": data["slowdown_percent"], "pairs": data["pairs"], "verdict": data["verdict"],
+                  "warn_percent": data["band_percent"],
+                  "fail_percent": data["band_percent"] * data["fail_factor"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        detail = None
+    if done.timed_out or done.code not in (0, 1) or detail is None:
+        why = f"timed out after {TIMEOUT_PERF_S} s" if done.timed_out else f"exit {done.code}"
+        note = f"PERF ERROR: this was not a measurement ({why}); the change was not compared with its base."
+        return GateResult(FAIL, ctx.clock() - start, shown, tail_of(done.output + "\n" + note))
+    status = FAIL if done.code == 1 else PASS
+    return GateResult(status, ctx.clock() - start, shown, tail_of(done.output) if status == FAIL else "", detail)
+
+
+def perf_line(result):
+    d = result.detail
+    if d and d["verdict"] == "busy":
+        waited = (f"1-minute load {d['load']:.2f}, waited {d['waited_seconds']} s"
+                  if d["waited_seconds"] is not None
+                  else f"a load sample was above the limit in every attempt, highest {d['load']:.2f}")
+        return (f"PERF SKIPPED: machine busy ({waited}); "
+                "this change was NOT measured against base")
+    if d is None:
+        return "perf: not a measurement (see the error below)"
+    return (f"perf {result.status}: base {d['base_ms']:.2f} ms, head {d['head_ms']:.2f} ms, "
+            f"{d['percent']:+.2f}% ({d['pairs']} pairs, DoomBench p50 frame time)")
+
+
 def plugin_slot(name):
     """A gate that is not built yet. Replace this entry in GATES to fill the slot."""
     return Gate(name, lambda changed, tier: tier == "code",
@@ -319,7 +395,8 @@ GATES = [
     Gate("teeth", lambda changed, tier: tier == "code", run_teeth),
     plugin_slot("answers"),
     plugin_slot("mutants"),
-    plugin_slot("perf"),
+    Gate("perf", lambda changed, tier: tier == "code" and any(p.startswith(PERF_PREFIXES) for p in changed),
+         run_perf),
 ]
 
 
@@ -377,6 +454,13 @@ def default_tracker(task, body):
 
 
 def print_summary(results, tier):
+    for name, result in results:
+        if name == "perf" and (result.status != SKIPPED or result.detail):  # The numbers come first.
+            print(perf_line(result))
+            if result.detail and result.detail["verdict"] == "warn":
+                print(f"PERF WARNING: head is slower than base by {result.detail['percent']:+.2f}% "
+                      f"(warn above {result.detail['warn_percent']:.0f}%, fail above "
+                      f"{result.detail['fail_percent']:.0f}%)")
     print(f"tier: {tier}")
     for name, result in results:
         print(f"  {name:<13}{result.status:<10}{result.seconds:8.1f}s")
@@ -475,6 +559,7 @@ def record_and_commit(args, root, runner, tracker, tier, changed, results, start
         # in exactly one record; work that ran in parallel for another task is counted here too.
         "cost": cost_block(root, parent_time(runner, root), iso(finished)),
         "review": next((r.detail for n, r in results if n == "review" and r.detail), None),
+        "perf": next((r.detail for n, r in results if n == "perf" and r.detail), None),
     }
     record.update(extra or {})
     relative = f"results/gates/{started.strftime('%Y%m%dT%H%M%SZ')}-task{args.task}.json"

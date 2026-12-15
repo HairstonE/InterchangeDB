@@ -1,0 +1,181 @@
+{
+  "task": 89,
+  "message": "F-8: the gate measures DoomBench against the base, warns at 5%, blocks at 10%, and skips loudly on a busy machine",
+  "parent": "4fbb22015cde3ea575e89929f5664dc8210adc24",
+  "tier": "code",
+  "changed_paths": [
+    "results/perf/aa-100-pairs3.json",
+    "results/perf/aa-300-pairs3.json",
+    "results/perf/slow10ms-100-pairs3.json",
+    "scripts/factory/gate.py",
+    "scripts/factory/perf.py",
+    "scripts/factory/test_gate.py",
+    "scripts/factory/test_perf.py",
+    "specs/01-software-factory-additions.md"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 165.1,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 28.6,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.2,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 12.1,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 249.9,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 568.2,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 1025.2,
+  "started_at": "2026-12-14T23:44:52Z",
+  "finished_at": "2026-12-15T00:01:58Z",
+  "diff_stat": {
+    "files": 8,
+    "insertions": 1570,
+    "deletions": 9
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-14T23:14:53+00:00",
+      "to": "2026-12-15T00:01:58+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 140,
+          "output": 45704,
+          "cache_write_5m": 0,
+          "cache_write_1h": 85666,
+          "cache_read": 16533536,
+          "responses": 53,
+          "usd": 6.5066432
+        },
+        "claude-sonnet-5-5": {
+          "input": 352,
+          "output": 147418,
+          "cache_write_5m": 741101,
+          "cache_write_1h": 0,
+          "cache_read": 20322674,
+          "responses": 168,
+          "usd": 5.3599039
+        }
+      },
+      "usd": 11.8665471
+    },
+    "droid": {
+      "runs": 8,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 2020,
+          "output": 73868,
+          "cache_write_5m": 746256,
+          "cache_write_1h": 0,
+          "cache_read": 6089387,
+          "runs": 8,
+          "factory_credits": 1286967,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1286967
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 11.8665471,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "scripts/factory/perf.py",
+        "line": 255,
+        "summary": "If a retry times out waiting for quiet, the busy result reports only that wait's peak and drops higher samples from discarded attempts.",
+        "failure_scenario": "The first attempt observes a load of 7.5 and is discarded. The load falls to 4.2 and stays there throughout the 120-second retry wait. The gate correctly skips the measurement, but reports 4.2 instead of the observed peak of 7.5."
+      },
+      {
+        "severity": "minor",
+        "file": "scripts/factory/perf.py",
+        "line": 103,
+        "summary": "The quiet wait can exceed the requested limit and accept a load sample taken after the deadline.",
+        "failure_scenario": "Run standalone perf with --wait-seconds 30. If the machine is busy at 0 and 20 seconds but becomes quiet at 35 seconds, the function polls at 40 seconds and starts the benchmark instead of returning busy at the requested deadline."
+      },
+      {
+        "severity": "note",
+        "file": "scripts/factory/gate.py",
+        "line": 92,
+        "summary": "On timeout, the runner no longer guarantees a group-wide SIGKILL if the leader exits and the captured output pipe closes during the grace period.",
+        "failure_scenario": "In a subprocess fixture, the leader launches a same-group child that ignores SIGTERM and redirects its output away from the captured pipe. On timeout, SIGTERM kills the leader, communicate returns, and the runner reports the timeout without killing the child. The previous unconditional group SIGKILL would kill both."
+      }
+    ],
+    "droid_file": "results/droid/20261214T234452Z-task89-review.json",
+    "factory_credits": 151732
+  },
+  "batch": {
+    "tasks": [
+      89
+    ],
+    "tested_tree": "ef305999d60d8848873c8a57bf65ff2f56906f44",
+    "position": 1
+  }
+}

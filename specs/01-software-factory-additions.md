@@ -74,7 +74,7 @@ One script, `scripts/factory/gate.sh`, runs the gates, makes the commit, and wri
 4. The planted-bug corpus `teeth/`: every planted bug is still caught.
 5. The answer check against the reference database (Addition 1).
 6. Mutation testing (`cargo-mutants`) on the changed module, with a minimum kill share. Run whole modules. Scoped runs create false survivors.
-7. A performance check: a short fixed benchmark set compared with `main`. It blocks when the change is slower by more than measured noise.
+7. A performance check (built 2026-12-14, `scripts/factory/perf.py`): DoomBench frame time of the staged tree against its base commit, in interleaved pairs, after a wait for a quiet machine. It runs for the code tier when a path under `crates/` or `src/` changed, and once on the union in a batch. It prints a `PERF WARNING` line when the change is slower by more than 5% and blocks when it is slower by more than 10%. Its numbers print first in the summary and go into the gate record. A build or run error also blocks, and the message says it was not a measurement. A busy machine skips the check loudly (a `PERF SKIPPED: machine busy` line first in the summary, and `verdict: busy` in the record, after a 120 s wait); the nightly job measures on a quiet machine.
 8. A blind review by a different model that sees only the task, the diff, and the test output (Addition 3).
 
 Order of the run (changed 2026-12-13): gate 1 first, then gate 8, then gates 2 to 7. The review reads the task and the diff. A block then costs minutes and not a full suite run. The numbers above are names, not the order.

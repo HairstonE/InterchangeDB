@@ -229,6 +229,83 @@ def command_gate(name, commands, timeout_s, applies=None):
     )
 
 
+# Paths that every package can see. A change here runs the whole workspace.
+WORKSPACE_INPUTS = ("Cargo.toml", "Cargo.lock", "build.rs")
+WORKSPACE_INPUT_PREFIXES = ("rust-toolchain", ".cargo/", "scripts/", "teeth/", "fuzz/", ".github/", ".forgejo/")
+
+
+def workspace_graph(ctx):
+    """({member: directory relative to the root, "" for the root package}, {member: set of members it
+    depends on, of any kind}) from `cargo metadata`, or None if the metadata is not understood."""
+    done = ctx.runner(["cargo", "metadata", "--format-version", "1"], timeout=TIMEOUT_FAST_S, cwd=ctx.root)
+    if done.code != 0 or done.timed_out:
+        return None
+    try:
+        metadata = json.loads(done.output)
+        member_ids = set(metadata["workspace_members"])
+        members = [p for p in metadata["packages"] if p["id"] in member_ids]
+        root = Path(ctx.root).resolve()
+        directories = {p["name"]: Path(p["manifest_path"]).resolve().parent.relative_to(root).as_posix()
+                       for p in members}
+        dependencies = {p["name"]: {d["name"] for d in p["dependencies"]} & directories.keys() for p in members}
+    except (ValueError, KeyError, TypeError):  # Not JSON, a missing key, or a member outside the root.
+        return None
+    assert members and len(directories) == len(members), "member names are unique"
+    return {n: ("" if d == "." else d) for n, d in directories.items()}, dependencies
+
+
+def affected_packages(ctx):
+    """(packages to test, packages skipped). Packages to test is None when the whole workspace runs.
+
+    A package can behave differently only if it is, or depends on, a package that owns a changed path.
+    Owner of a path: the member with the longest directory that contains it; the root package owns the rest.
+    """
+    if any(p in WORKSPACE_INPUTS or p.startswith(WORKSPACE_INPUT_PREFIXES) for p in ctx.changed):
+        return None, []
+    graph = workspace_graph(ctx)
+    if graph is None:
+        return None, []
+    directories, dependencies = graph
+    assert "" in directories.values(), "the root package is a member"
+    owners = set()
+    for path in ctx.changed:
+        inside = [n for n, d in directories.items() if d == "" or path == d or path.startswith(d + "/")]
+        assert inside, f"no member owns {path}"
+        owners.add(max(inside, key=lambda n: len(directories[n])))
+    affected, frontier = set(owners), list(owners)
+    while frontier:  # Reverse dependency closure; it ends because each member joins once.
+        reached = frontier.pop()
+        for name, needs in dependencies.items():
+            if reached in needs and name not in affected:
+                affected.add(name)
+                frontier.append(name)
+    if affected == directories.keys():
+        return None, []
+    return sorted(affected), sorted(directories.keys() - affected)
+
+
+def test_gate(name, flags):
+    """`cargo test` on the packages the change can reach, with the same other flags as the workspace run."""
+    def run(ctx):
+        ran, skipped = affected_packages(ctx)
+        scope = ["--workspace"] if ran is None else [a for package in ran for a in ("-p", package)]
+        result = run_commands(ctx, [["cargo", "test", *scope, *flags]], TIMEOUT_TEST_S)
+        result.detail = {"ran": "workspace" if ran is None else ran, "skipped": skipped}
+        if skipped:  # Loud: the record and the summary name every skipped package.
+            result.command += f"  # skipped, the change cannot reach them: {', '.join(skipped)}"
+        return result
+    return Gate(name, lambda changed, tier: tier == "code", run)
+
+
+def package_note(name, result):
+    """A summary suffix for a test gate that skipped packages, else an empty string."""
+    detail = result.detail if name.startswith("test-") else None
+    if not detail or not detail["skipped"]:
+        return ""
+    total = len(detail["ran"]) + len(detail["skipped"])
+    return f" ({len(detail['ran'])} of {total} packages; skipped: {', '.join(detail['skipped'])})"
+
+
 def run_shuttle(ctx):
     return run_commands(
         ctx, [["cargo", "test", "--release", "--features", "shuttle", "--test", "it", "shuttle", "-j", "2"]],
@@ -385,12 +462,8 @@ GATES = [
     # task and the diff, and a block here costs two minutes, not a whole suite run. It still
     # runs after fmt and clippy, so no credits go to a change that does not compile.
     Gate("review", lambda changed, tier: tier == "code", run_review),
-    command_gate("test-debug", [["cargo", "test", "--workspace", "--no-fail-fast", "-j", "2"]], TIMEOUT_TEST_S),
-    command_gate(
-        "test-release",
-        [["cargo", "test", "--workspace", "--release", "--no-fail-fast", "-j", "2"]],
-        TIMEOUT_TEST_S,
-    ),
+    test_gate("test-debug", ["--no-fail-fast", "-j", "2"]),
+    test_gate("test-release", ["--release", "--no-fail-fast", "-j", "2"]),
     Gate("shuttle", lambda changed, tier: tier == "code" and touches_shuttle(changed), run_shuttle),
     Gate("teeth", lambda changed, tier: tier == "code", run_teeth),
     plugin_slot("answers"),
@@ -475,7 +548,7 @@ def print_summary(results, tier):
             print_other_workloads(result.detail.get("workloads", {}) if result.detail else {})
     print(f"tier: {tier}")
     for name, result in results:
-        print(f"  {name:<13}{result.status:<10}{result.seconds:8.1f}s")
+        print(f"  {name:<13}{result.status:<10}{result.seconds:8.1f}s{package_note(name, result)}")
     not_built = [name for name, r in results if r.status == NOT_BUILT]
     if not_built:
         print("not built (do not block): " + ", ".join(not_built))
@@ -559,7 +632,8 @@ def record_and_commit(args, root, runner, tracker, tier, changed, results, start
         "tier": tier,
         "changed_paths": changed,
         "gates": [
-            {"name": n, "status": r.status, "seconds": round(r.seconds, 1), "command": r.command}
+            {"name": n, "status": r.status, "seconds": round(r.seconds, 1), "command": r.command,
+             **({"packages": r.detail} if n.startswith("test-") and r.detail else {})}
             for n, r in results
         ],
         "seconds_total": round(seconds_total, 1),
@@ -589,7 +663,7 @@ def record_and_commit(args, root, runner, tracker, tier, changed, results, start
     sha = git_out(runner, root, "rev-parse", "HEAD")[1].strip()
     print(f"committed {sha} ({relative})")
     lines = [f"Commit {sha}", f"Tier: {tier}"]
-    lines += [f"- {n}: {r.status} ({r.seconds:.1f} s)" for n, r in results]
+    lines += [f"- {n}: {r.status} ({r.seconds:.1f} s){package_note(n, r)}" for n, r in results]
     lines.append(f"Total: {seconds_total:.1f} s")
     if "batch" in record:
         lines.append(f"Batch: tasks {record['batch']['tasks']}, position {record['batch']['position']}")

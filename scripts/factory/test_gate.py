@@ -21,6 +21,10 @@
 # test_batch_refuse_*     bad plans, a staged change, and a dirty tree exit 2 and change nothing.
 # test_batch_dry_run      a batch dry run runs the gates and commits nothing.
 # test_batch_docs_item    a docs item beside a code item gets no review and no review entry.
+# test_scope_*            the test gates run `cargo test -p ...` for the packages the change can reach (owner = longest
+#                         directory prefix, plus dependents over normal, dev and build edges), and the whole workspace
+#                         for workspace inputs, bad metadata, or when every package is reached; the record, the command
+#                         and the summary name what was skipped; a batch scopes on the union.
 # test_perf_*             the perf gate (fake perf.py runner, fake timings): +3% silent pass, +7% pass with a PERF WARNING
 #                         line, +12% fail, faster pass, a build or run failure fails as "not a measurement", docs and
 #                         scripts changes skip it, crates/ and src/ select it, the record holds the numbers, the perf
@@ -912,6 +916,113 @@ class ReviewGateTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("review unavailable", out)
         self.assertEqual(len(self.droid_calls(runner)), 2)
+
+
+def metadata_json(root):
+    """Workspace: app (root) -> core, sql; sql -> core; testkit -> app (dev); tool alone; core/sub nested in core."""
+    layout = {"app": (".", ["core", "sql", "serde"]), "core": ("crates/core", []), "sql": ("crates/sql", ["core"]),
+              "sub": ("crates/core/sub", []), "testkit": ("testkit", ["app"]), "tool": ("tools/tool", [])}
+    packages = [{"name": n, "id": f"{n} 0.1.0", "manifest_path": str(Path(root, d, "Cargo.toml")).replace("/./", "/"),
+                 "dependencies": [{"name": x} for x in deps]} for n, (d, deps) in layout.items()]
+    packages.append({"name": "serde", "id": "serde 1.0", "manifest_path": "/registry/serde/Cargo.toml",
+                     "dependencies": []})
+    return json.dumps({"packages": packages, "workspace_members": [f"{n} 0.1.0" for n in layout]})
+
+
+class ScopeTest(unittest.TestCase):
+    ALL = ["app", "core", "sql", "sub", "testkit", "tool"]
+
+    def setUp(self):
+        self.tmp, self.root = make_repo()
+        self.addCleanup(self.tmp.cleanup)
+        self.metadata = gate.RunResult(0, metadata_json(self.root))
+
+    def runner(self):
+        return FakeRunner({"cargo metadata": self.metadata, "droid": gate.RunResult(0, DROID_PASS)})
+
+    def affected(self, changed):
+        ctx = gate.Context(self.root, self.runner(), changed, "code")
+        return gate.affected_packages(ctx)
+
+    def test_scope_leaf_runs_only_itself(self):
+        self.assertEqual(self.affected(["tools/tool/src/lib.rs"]), (["tool"], [p for p in self.ALL if p != "tool"]))
+
+    def test_scope_dependents_are_transitive_with_dev_edge(self):
+        ran, skipped = self.affected(["crates/core/src/a.rs"])
+        self.assertEqual(ran, ["app", "core", "sql", "testkit"])  # sql by a normal edge, testkit by app's dev edge.
+        self.assertEqual(skipped, ["sub", "tool"])
+
+    def test_scope_longest_prefix_owns_the_path(self):
+        self.assertEqual(self.affected(["crates/core/sub/src/a.rs"])[0], ["sub"])
+
+    def test_scope_root_files_belong_to_the_root_package(self):
+        for path in ("tests/it/a.rs", "src/lib.rs", "benches/b.rs", "README.md"):
+            self.assertEqual(self.affected([path])[0], ["app", "testkit"], path)
+
+    def test_scope_workspace_inputs_run_everything(self):
+        for path in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "build.rs",
+                     "scripts/x.py", "teeth/run.sh", "fuzz/a.rs", ".github/w.yml", ".forgejo/w.yml"):
+            self.assertEqual(self.affected([path, "tools/tool/src/lib.rs"]), (None, []), path)
+        self.assertEqual(self.affected(["crates/core/Cargo.toml"])[0], ["app", "core", "sql", "testkit"])
+
+    def test_scope_bad_metadata_runs_everything(self):
+        for bad in (gate.RunResult(1, "error"), gate.RunResult(0, "warning: x\n{"), gate.RunResult(0, "{}"),
+                    gate.RunResult(-1, "", timed_out=True)):
+            self.metadata = bad
+            self.assertEqual(self.affected(["tools/tool/src/lib.rs"]), (None, []))
+
+    def test_scope_all_members_reached_uses_the_workspace_command(self):
+        stage(self.root, "src/a.rs")
+        runner = self.runner()
+        run_main(["commit", "--task", "7", "-m", "m", "--dry-run"], self.root, runner,
+                 [gate.test_gate("test-debug", ["--no-fail-fast", "-j", "2"])])
+        tests = [c[0] for c in runner.calls if c[0][:2] == ["cargo", "test"]]
+        self.assertEqual(tests, [["cargo", "test", "-p", "app", "-p", "testkit", "--no-fail-fast", "-j", "2"]])
+        self.metadata = gate.RunResult(0, "nope")
+        runner = self.runner()
+        run_main(["commit", "--task", "7", "-m", "m", "--dry-run"], self.root, runner,
+                 [gate.test_gate("test-release", ["--release", "--no-fail-fast", "-j", "2"])])
+        tests = [c[0] for c in runner.calls if c[0][:2] == ["cargo", "test"]]
+        self.assertEqual(tests, [["cargo", "test", "--workspace", "--release", "--no-fail-fast", "-j", "2"]])
+
+    def test_scope_everything_reached_by_closure_is_the_workspace(self):
+        self.assertEqual(self.affected(["crates/core/src/a.rs", "tools/tool/src/a.rs", "crates/core/sub/a.rs"]),
+                         (None, []))
+
+    def test_scope_record_summary_and_tracker_name_ran_and_skipped(self):
+        stage(self.root, "tools/tool/src/lib.rs")
+        seen = []
+        with patched_review():
+            code, out, _ = run_main(["commit", "--task", "7", "-m", "m"], self.root, self.runner(),
+                                    [gate.test_gate("test-release", ["--release", "--no-fail-fast", "-j", "2"])],
+                                    tracker=lambda t, b: seen.append(b))
+        self.assertEqual(code, 0, out)
+        self.assertIn("(1 of 6 packages; skipped: app, core, sql, sub, testkit)", out)
+        self.assertIn("(1 of 6 packages; skipped: app, core, sql, sub, testkit)", seen[0])
+        record = json.loads(next(Path(self.root, "results/gates").glob("*-task7.json")).read_text())
+        entry = record["gates"][0]
+        self.assertEqual(entry["packages"], {"ran": ["tool"], "skipped": ["app", "core", "sql", "sub", "testkit"]})
+        self.assertIn("cargo test -p tool --release", entry["command"])
+        self.assertIn("skipped, the change cannot reach them: app, core, sql, sub, testkit", entry["command"])
+
+    def test_scope_batch_uses_the_union(self):
+        start = sh(self.root, "git", "rev-parse", "HEAD")
+        for name, path in (("b1", "tools/tool/src/a.rs"), ("b2", "crates/sql/src/b.rs")):
+            sh(self.root, "git", "checkout", "-q", "-b", name, start)
+            stage(self.root, path)
+            sh(self.root, "git", "commit", "-qm", name)
+            sh(self.root, "git", "checkout", "-q", "main")
+        plan = Path(self.root, ".git", "plan.json")
+        plan.write_text(json.dumps([{"task": 1, "branch": "b1", "message": "one"},
+                                    {"task": 2, "branch": "b2", "message": "two"}]))
+        runner = self.runner()
+        code, out, err = run_main(["batch", "--plan", str(plan), "--dry-run"], self.root, runner,
+                                  [gate.test_gate("test-debug", ["--no-fail-fast", "-j", "2"])])
+        self.assertEqual(code, 0, out + err)
+        tests = [c[0] for c in runner.calls if c[0][:2] == ["cargo", "test"]]
+        self.assertEqual(tests, [["cargo", "test", "-p", "app", "-p", "sql", "-p", "testkit", "-p", "tool",
+                                  "--no-fail-fast", "-j", "2"]])
+        self.assertIn("(4 of 6 packages; skipped: core, sub)", out)
 
 
 class HookTest(unittest.TestCase):

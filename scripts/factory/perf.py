@@ -10,6 +10,10 @@ rebuild everything. `git read-tree -u --reset <tree>` in a worktree touches only
 Exit codes: 0 pass or WARN, 1 slower than the fail threshold, 2 could not measure (build or run failure),
 3 the machine never became quiet (the load wait ran out, or every attempt ended busy and was discarded);
 the JSON then has verdict `busy`. Nothing was measured, so the gate skips loudly.
+
+Workloads (owner decision 2026-12-14): A is the default DoomBench workload and keeps the top-level JSON fields;
+B (`--workload b`, a recursive ray walk) is measured too when both binaries have that flag, and the result holds
+a `workloads` map with one entry per workload. The verdict fails if any measured workload fails.
 """
 import argparse
 import functools
@@ -47,6 +51,10 @@ RUN_TIMEOUT_S = 600
 BUILD_JOBS = "2"
 CACHE_DEFAULT = Path.home() / ".cache" / "idb-perf"
 SIDES = ("base", "head")
+WORKLOADS_ALL, WORKLOADS_DEFAULT = ("a", "b"), "a,b"
+# One B frame takes about 150 ms against 75 ms for A, so B runs half the frames: a B run lasts as long as an A run.
+B_FRAMES_DIVISOR = 2
+HELP_TIMEOUT_S = 60
 WORKTREE = "WORKTREE"
 
 
@@ -181,22 +189,43 @@ def build_binary(runner, work):
     return work / "target" / "release" / "doombench"
 
 
-def run_once(runner, binary, frames, json_path):
-    """One doombench run. Returns its measurements (one per round)."""
+def frames_for(workload, frames):
+    return max(FRAMES_MIN, frames // B_FRAMES_DIVISOR) if workload == "b" else frames
+
+
+def supports_workload(runner, binary):
+    """True if `binary --help` lists `--workload`. Asked, not guessed: main's binary does not have the flag."""
+    done = runner([str(binary), "--help"], timeout=HELP_TIMEOUT_S)
+    if done.timed_out:
+        raise PerfError(f"`{binary} --help` timed out after {HELP_TIMEOUT_S} s")
+    return "--workload" in done.output
+
+
+def run_once(runner, binary, workload, frames, json_path):
+    """One doombench run. Returns its measurements (one per round).
+
+    Workload A gets no `--workload` flag, so its command line is the same as before and works on any base.
+    """
     command = [str(binary), "--preset", "default", "--planner", "rule-based", "--exec-model", "volcano",
-               "--frames", str(frames), "--json", str(json_path)]
+               "--frames", str(frames_for(workload, frames)), "--json", str(json_path)]
+    if workload != "a":
+        command += ["--workload", workload]
     done = runner(command, timeout=RUN_TIMEOUT_S)
     if done.timed_out or done.code != 0:
         why = f"timed out after {RUN_TIMEOUT_S} s" if done.timed_out else f"exit {done.code}"
         raise PerfError(f"doombench failed ({why}):\n{gate.tail_of(done.output)}")
     try:
-        measurements = json.loads(Path(json_path).read_text())["measurements"]
+        document = json.loads(Path(json_path).read_text())
+        measurements = document["measurements"]
         rounds = [{key: m[key] for key in ("round", "frame_ms_p50", "frame_ms_p99", "frames_per_second", "seconds")}
                   for m in measurements]
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise PerfError(f"doombench wrote no usable JSON: {error}") from error
     if not rounds:
         raise PerfError("doombench JSON has no measurements")
+    reported = document.get("workload", "a")  # Old files have no such field: they are workload A.
+    if reported != workload:
+        raise PerfError(f"asked for workload {workload}, doombench reports {reported}")
     return rounds
 
 
@@ -207,15 +236,16 @@ def summarize(runs, key):
             "run_median_min": min(per_run), "run_median_max": max(per_run)}
 
 
-def report(result):
-    lines = [f"{'':6} {'p50 ms':>8} {'run-median min':>15} {'max':>8} {'fps':>7}"]
+def report(result, workload):
+    entry = result["workloads"][workload]
+    lines = [f"workload {workload}", f"{'':6} {'p50 ms':>8} {'run-median min':>15} {'max':>8} {'fps':>7}"]
     for side in SIDES:
-        s = result["summary"][side]
+        s = entry["summary"][side]
         lines.append(f"{side:6} {s['frame_ms_p50']['median']:8.2f} {s['frame_ms_p50']['run_median_min']:15.2f} "
                      f"{s['frame_ms_p50']['run_median_max']:8.2f} {s['frames_per_second']['median']:7.2f}")
-    lines.append(f"slowdown {result['slowdown_percent']:+.2f}%  band {result['band_percent']:.1f}%  "
+    lines.append(f"slowdown {entry['slowdown_percent']:+.2f}%  band {result['band_percent']:.1f}%  "
                  f"threshold {result['band_percent'] * result['fail_factor']:.1f}%  "
-                 f"verdict {result['verdict'].upper()}" + ("  WARN" if result["verdict"] == "warn" else ""))
+                 f"verdict {entry['verdict'].upper()}" + ("  WARN" if entry["verdict"] == "warn" else ""))
     return "\n".join(lines)
 
 
@@ -227,7 +257,7 @@ def write_new(path, result):
         handle.write("\n")
 
 
-def attempt_once(runner, binaries, pairs, frames, allow_busy, load_reader, sleeper, wait_seconds_max):
+def attempt_once(runner, binaries, workloads, pairs, frames, allow_busy, load_reader, sleeper, wait_seconds_max):
     """One whole interleaved comparison. Valid only if the load after every single run is at most LOAD_MAX.
 
     A burst in the middle would make a false regression, so the load is sampled after each run, and the
@@ -236,19 +266,20 @@ def attempt_once(runner, binaries, pairs, frames, allow_busy, load_reader, sleep
     load_start = wait_for_quiet(load_reader, sleeper, allow_busy, wait_seconds_max)
     runs, load_samples = [], []
     with tempfile.TemporaryDirectory() as scratch:
-        for index, side in enumerate(interleave(pairs)):
-            rounds = run_once(runner, binaries[side], frames, Path(scratch) / f"run{index}.json")
-            runs.append({"side": side, "rounds": rounds})
+        sequence = [(w, side) for w in workloads for side in interleave(pairs)]
+        for index, (workload, side) in enumerate(sequence):
+            rounds = run_once(runner, binaries[side], workload, frames, Path(scratch) / f"run{index}.json")
+            runs.append({"side": side, "workload": workload, "rounds": rounds})
             load_samples.append(load_reader())
     return {"runs": runs, "load_start": load_start, "load_samples": load_samples, "load_end": load_samples[-1],
             "valid": allow_busy or max(load_samples) <= LOAD_MAX}
 
 
-def measure(base, head, pairs, frames, out, allow_busy, runner, root, cache, load_reader, clock, sleeper,
+def measure(base, head, workloads, pairs, frames, out, allow_busy, runner, root, cache, load_reader, clock, sleeper,
             wait_seconds_max=LOAD_WAIT_SECONDS_MAX):
     """Raises BusyError after writing a `busy` result file; the gate searches those later."""
     try:
-        return measure_once(base, head, pairs, frames, out, allow_busy, runner, root, cache, load_reader, clock,
+        return measure_once(base, head, workloads, pairs, frames, out, allow_busy, runner, root, cache, load_reader, clock,
                             sleeper, wait_seconds_max)
     except BusyError as error:
         if not Path(out).exists():  # The wait ran out before any attempt wrote a file.
@@ -257,9 +288,10 @@ def measure(base, head, pairs, frames, out, allow_busy, runner, root, cache, loa
         raise
 
 
-def measure_once(base, head, pairs, frames, out, allow_busy, runner, root, cache, load_reader, clock, sleeper,
-                 wait_seconds_max):
+def measure_once(base, head, workloads, pairs, frames, out, allow_busy, runner, root, cache, load_reader, clock,
+                 sleeper, wait_seconds_max):
     check_args(pairs, frames)
+    check_workloads(workloads)
     if Path(out).exists():  # Fail before the minutes of measuring, not after.
         raise PerfError(f"{out} already exists; results are never overwritten")
     began = clock()
@@ -268,9 +300,11 @@ def measure_once(base, head, pairs, frames, out, allow_busy, runner, root, cache
     for side, rev in zip(SIDES, (base, head)):
         ids[side], tree = resolve_tree(runner, root, rev)
         binaries[side] = build(runner, root, cache, side, tree)
+    skipped = unsupported(runner, binaries, workloads)
+    measured = [w for w in workloads if w not in skipped]
     attempts, chosen = [], None
     for _ in range(ATTEMPTS_MAX):
-        attempts.append(attempt_once(runner, binaries, pairs, frames, allow_busy, load_reader, sleeper, wait_seconds_max))
+        attempts.append(attempt_once(runner, binaries, measured, pairs, frames, allow_busy, load_reader, sleeper, wait_seconds_max))
         if attempts[-1]["valid"]:
             chosen = len(attempts) - 1
             break
@@ -285,16 +319,47 @@ def measure_once(base, head, pairs, frames, out, allow_busy, runner, root, cache
         write_new(out, result)
         raise BusyError(f"busy: a load sample was above the limit {LOAD_MAX} in all {ATTEMPTS_MAX} attempts "
                         f"(highest {highest:.2f}); wrote {out}", highest, 0)
-    runs = attempts[chosen]["runs"]
-    summary = {side: {key: summarize([r for r in runs if r["side"] == side], key)
+    results = {w: judge(attempts[chosen]["runs"], w, frames_for(w, frames)) for w in measured}
+    results.update({w: {"verdict": "not_measured", "reason": reason} for w, reason in skipped.items()})
+    result.update(workloads=results, load_start=attempts[chosen]["load_start"], load_end=attempts[chosen]["load_end"],
+                  runs=[r for r in attempts[chosen]["runs"] if r["workload"] == "a"],
+                  **{key: results["a"][key] for key in ("summary", "slowdown_percent", "verdict")})
+    write_new(out, result)
+    for workload in measured:
+        print(report(result, workload))
+    for workload, reason in skipped.items():
+        print(f"PERF NOTE: workload {workload} not measured: {reason}")
+    failed = [w for w in measured if results[w]["verdict"] == "fail"]
+    status = "fail" if failed else "warn" if any(results[w]["verdict"] == "warn" for w in measured) else "pass"
+    print(f"perf: {status}{' (workload ' + ', '.join(failed) + ')' if failed else ''} in "
+          f"{result['total_seconds']:.0f}s (attempt {chosen + 1} of {len(attempts)}), wrote {out}")
+    return 1 if failed else 0
+
+
+def check_workloads(workloads):
+    """Workload A is required: its numbers are the top-level fields that gate.py and old records read."""
+    if "a" not in workloads or not set(workloads) <= set(WORKLOADS_ALL) or len(set(workloads)) != len(workloads):
+        raise PerfError(f"--workloads must be a list of {', '.join(WORKLOADS_ALL)} without repeats, including a")
+
+
+def unsupported(runner, binaries, workloads):
+    """Workloads that cannot be measured, with the reason. A is always measurable; B needs the flag on both sides."""
+    skipped = {}
+    for workload in workloads:
+        if workload == "a":
+            continue
+        for side in SIDES:
+            if not supports_workload(runner, binaries[side]):
+                skipped[workload] = f"{side} does not support --workload"
+                break
+    return skipped
+
+
+def judge(runs, workload, frames):
+    summary = {side: {key: summarize([r for r in runs if r["side"] == side and r["workload"] == workload], key)
                       for key in ("frame_ms_p50", "frames_per_second")} for side in SIDES}
     slowdown, status = verdict(summary["base"]["frame_ms_p50"]["median"], summary["head"]["frame_ms_p50"]["median"])
-    result.update(runs=runs, summary=summary, slowdown_percent=slowdown, verdict=status,
-                  load_start=attempts[chosen]["load_start"], load_end=attempts[chosen]["load_end"])
-    write_new(out, result)
-    print(report(result))
-    print(f"perf: {status} in {result['total_seconds']:.0f}s (attempt {chosen + 1} of {len(attempts)}), wrote {out}")
-    return 1 if status == "fail" else 0
+    return {"frames": frames, "summary": summary, "slowdown_percent": slowdown, "verdict": status}
 
 
 # Children stay in perf.py's process group, so the gate's kill on a timeout reaches cargo and doombench.
@@ -307,7 +372,9 @@ def main(argv=None, runner=CHILD_RUNNER, root=None, cache=None, load_reader=read
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", required=True, help=f"commit-ish or {WORKTREE} (the staged tree)")
     parser.add_argument("--pairs", type=int, default=PAIRS_DEFAULT)
-    parser.add_argument("--frames", type=int, default=FRAMES_DEFAULT)
+    parser.add_argument("--frames", type=int, default=FRAMES_DEFAULT,
+                        help="frames per run of workload A; workload B runs half as many")
+    parser.add_argument("--workloads", default=WORKLOADS_DEFAULT, help="comma list of a, b")
     parser.add_argument("--out")
     parser.add_argument("--allow-busy", action="store_true")
     parser.add_argument("--wait-seconds", type=int, default=LOAD_WAIT_SECONDS_MAX,
@@ -324,7 +391,7 @@ def main(argv=None, runner=CHILD_RUNNER, root=None, cache=None, load_reader=read
             root = done.output.strip()
         out = args.out or str(Path(root) / "results" / "perf" /
                               (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + ".json"))
-        return measure(args.base, args.head, args.pairs, args.frames, out, args.allow_busy,
+        return measure(args.base, args.head, args.workloads.split(","), args.pairs, args.frames, out, args.allow_busy,
                        runner, root, cache or CACHE_DEFAULT, load_reader, clock, sleeper, args.wait_seconds)
     except BusyError as error:
         print(f"perf: busy: {error}", file=sys.stderr)

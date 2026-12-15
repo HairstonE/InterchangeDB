@@ -332,7 +332,7 @@ def run_perf_in(ctx, command, shown, tmp, start):
         detail = {"base_ms": data["summary"]["base"]["frame_ms_p50"]["median"],
                   "head_ms": data["summary"]["head"]["frame_ms_p50"]["median"],
                   "percent": data["slowdown_percent"], "pairs": data["pairs"], "verdict": data["verdict"],
-                  "warn_percent": data["band_percent"],
+                  "warn_percent": data["band_percent"], "workloads": data.get("workloads", {}),
                   "fail_percent": data["band_percent"] * data["fail_factor"]}
     except (OSError, ValueError, KeyError, TypeError):
         detail = None
@@ -453,6 +453,17 @@ def default_tracker(task, body):
     return factory.request("POST", f"{factory.API}/issues/{task}/comments", {"body": body})
 
 
+def print_other_workloads(workloads):
+    """Workload A has its own lines above. The others (B) are named in every line, and a skipped B says why."""
+    for name, entry in workloads.items():
+        if name == "a":
+            continue
+        if entry["verdict"] == "not_measured":
+            print(f"PERF NOTE: workload {name} not measured: {entry['reason']}")
+        elif entry["verdict"] == "warn":
+            print(f"PERF WARNING: workload {name}: head is slower than base by {entry['slowdown_percent']:+.2f}%")
+
+
 def print_summary(results, tier):
     for name, result in results:
         if name == "perf" and (result.status != SKIPPED or result.detail):  # The numbers come first.
@@ -461,6 +472,7 @@ def print_summary(results, tier):
                 print(f"PERF WARNING: head is slower than base by {result.detail['percent']:+.2f}% "
                       f"(warn above {result.detail['warn_percent']:.0f}%, fail above "
                       f"{result.detail['fail_percent']:.0f}%)")
+            print_other_workloads(result.detail.get("workloads", {}) if result.detail else {})
     print(f"tier: {tier}")
     for name, result in results:
         print(f"  {name:<13}{result.status:<10}{result.seconds:8.1f}s")

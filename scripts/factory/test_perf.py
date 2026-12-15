@@ -14,6 +14,8 @@
 # test_build_failure_*    a failed or timed out build is exit 2 and no run starts.
 # test_run_failure_*      a failed, timed out, or JSON-less run is exit 2.
 # test_end_to_end_*       fake runner: runs alternate, medians, verdict exit codes, JSON content.
+# test_workload_*        B is measured only when both binaries list --workload; judged like A; a missing JSON field is A.
+# test_busy_during_workload_b   a busy B run discards the attempt (exit 3).
 # test_out_never_overwritten   an existing result file is not replaced.
 import contextlib
 import io
@@ -29,10 +31,17 @@ import perf  # noqa: E402
 from perf import gate  # noqa: E402
 
 
+SIDES = perf.SIDES
+
+
 class FakeRunner:
     """git and cargo succeed. A doombench run writes its JSON with the next timing for its side."""
 
-    def __init__(self, timings, build_code=0, build_timeout=False, run_code=0, run_timeout=False, write_json=True):
+    def __init__(self, timings, build_code=0, build_timeout=False, run_code=0, run_timeout=False, write_json=True,
+                 flag_sides=(), b_timings=None, workload_field=True):
+        # `flag_sides`: the sides whose --help lists --workload. `b_timings`: like `timings`, for workload B.
+        self.flag_sides, self.workload_field = set(flag_sides), workload_field
+        self.timings_b = {side: list(values) for side, values in (b_timings or {}).items()}
         self.timings = {side: list(values) for side, values in timings.items()}
         self.build_code, self.build_timeout = build_code, build_timeout
         self.run_code, self.run_timeout, self.write_json = run_code, run_timeout, write_json
@@ -45,15 +54,22 @@ class FakeRunner:
         if argv[0] == "cargo":
             return gate.RunResult(self.build_code, "build log", self.build_timeout)
         side = "base" if "/base/" in argv[0] else "head"
-        self.order.append(side)
+        if argv[1:] == ["--help"]:
+            return gate.RunResult(0, "--frames N" + (" --workload W" if side in self.flag_sides else ""))
+        workload = argv[argv.index("--workload") + 1] if "--workload" in argv else "a"
+        self.order.append(side if workload == "a" else f"{side}:{workload}")
         if self.run_code or self.run_timeout:
             return gate.RunResult(self.run_code, "run log", self.run_timeout)
         if self.write_json:
-            ms = self.timings[side].pop(0)
+            ms = (self.timings if workload == "a" else self.timings_b)[side].pop(0)
             rounds = [{"round": i + 1, "frame_ms_p50": ms, "frame_ms_p99": ms * 2,
                        "frames_per_second": 1000 / ms, "seconds": 5.0} for i in range(3)]
-            Path(argv[argv.index("--json") + 1]).write_text(json.dumps({"measurements": rounds}))
+            Path(argv[argv.index("--json") + 1]).write_text(json.dumps({"measurements": rounds, **self.extra(workload)}))
         return gate.RunResult(0, "")
+
+
+    def extra(self, workload):
+        return {"workload": workload} if self.workload_field and (workload != "a" or self.flag_sides) else {}
 
 
 class PerfTest(unittest.TestCase):
@@ -324,6 +340,80 @@ class PerfTest(unittest.TestCase):
         script = Path(perf.__file__).resolve()
         done = subprocess.run([sys.executable, str(script), "--help"], cwd=self.dir, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
+
+    def both(self, **kwargs):
+        """Both sides have the flag; A runs 40 ms base and head, B runs the given timings."""
+        return FakeRunner({"base": [40] * 2, "head": [40] * 2}, flag_sides=SIDES, **kwargs)
+
+    def test_workload_b_not_measured_when_base_lacks_flag(self):
+        runner = FakeRunner({"base": [40] * 2, "head": [41] * 2}, flag_sides={"head"})
+        code, text, _, out = self.go(runner)
+        self.assertEqual(code, 0)
+        self.assertIn("PERF NOTE: workload b not measured: base does not support --workload", text)
+        self.assertEqual(runner.order, ["base", "head"] * 2)  # No B run, and A has no --workload flag.
+        runs = [c[0] for c in runner.calls if "--json" in c[0]]
+        self.assertTrue(all("--workload" not in argv for argv in runs))
+        b = json.loads(out.read_text())["workloads"]["b"]
+        self.assertEqual((b["verdict"], b["reason"]), ("not_measured", "base does not support --workload"))
+
+    def test_workload_b_not_measured_does_not_hide_an_a_regression(self):
+        code, *_ = self.go(FakeRunner({"base": [100] * 2, "head": [120] * 2}))
+        self.assertEqual(code, 1)
+
+    def test_both_workloads_measured_and_pass(self):
+        runner = self.both(b_timings={"base": [150] * 2, "head": [152] * 2})
+        code, text, _, out = self.go(runner)
+        self.assertEqual(code, 0)
+        self.assertEqual(runner.order, ["base", "head"] * 2 + ["base:b", "head:b"] * 2)
+        data = json.loads(out.read_text())
+        self.assertEqual(set(data["workloads"]), {"a", "b"})
+        self.assertEqual(data["workloads"]["b"]["verdict"], "pass")
+        self.assertEqual(data["workloads"]["b"]["frames"], perf.FRAMES_DEFAULT // 2)
+        self.assertEqual(data["verdict"], data["workloads"]["a"]["verdict"])  # Top level is workload A.
+        self.assertIn("workload b", text)
+        b_runs = [c[0] for c in runner.calls if "--workload" in c[0] and "--json" in c[0]]
+        self.assertEqual(b_runs[0][b_runs[0].index("--frames") + 1], "50")
+
+    def test_workload_b_regression_fails_with_a_fine(self):
+        runner = self.both(b_timings={"base": [150] * 2, "head": [180] * 2})
+        code, text, _, out = self.go(runner)
+        self.assertEqual(code, 1)
+        self.assertIn("fail (workload b)", text)
+        data = json.loads(out.read_text())
+        self.assertEqual((data["verdict"], data["workloads"]["b"]["verdict"]), ("pass", "fail"))
+
+    def test_workload_b_warn_exits_zero_and_names_the_workload(self):
+        runner = self.both(b_timings={"base": [100] * 2, "head": [107] * 2})
+        code, text, _, out = self.go(runner)
+        self.assertEqual(code, 0)
+        self.assertIn("workload b", text)
+        self.assertIn("WARN", text)
+        self.assertEqual(json.loads(out.read_text())["workloads"]["b"]["verdict"], "warn")
+
+    def test_busy_during_workload_b_is_exit_3(self):
+        runner = FakeRunner({"base": [40] * 6, "head": [40] * 6}, flag_sides=SIDES,
+                            b_timings={"base": [150] * 6, "head": [150] * 6})
+        # Per attempt: start, 4 A runs, then B run 1 is busy. Three attempts are all discarded.
+        load = [1.0] + [1.0, 1.0, 1.0, 1.0, 1.0, 5.0, 1.0, 1.0] * 3
+        code, _, err, out = self.go(runner, load=load)
+        self.assertEqual(code, perf.EXIT_BUSY)
+        self.assertEqual(json.loads(out.read_text())["verdict"], "busy")
+
+    def test_missing_workload_field_reads_as_a(self):
+        runner = FakeRunner({"base": [40] * 2, "head": [40] * 2}, workload_field=False)
+        self.assertEqual(self.go(runner)[0], 0)
+        self.dir = Path(tempfile.mkdtemp(dir=self.dir))
+        runner = self.both(b_timings={"base": [150] * 2, "head": [150] * 2}, workload_field=False)
+        code, _, err, _ = self.go(runner)  # B asked for, but the JSON says nothing: it is read as A, so refused.
+        self.assertEqual(code, perf.EXIT_ERROR)
+        self.assertIn("asked for workload b, doombench reports a", err)
+
+    def test_workloads_option_checked(self):
+        for bad in ("b", "a,c", "a,a", ""):
+            code, _, err, _ = self.go(FakeRunner({"base": [], "head": []}), "--workloads", bad)
+            self.assertEqual(code, perf.EXIT_ERROR, bad)
+        code, *_ = self.go(self.both(), "--workloads", "a")
+        self.assertEqual(code, 0)
 
     def test_out_never_overwritten(self):
         out = self.dir / "out" / "r.json"

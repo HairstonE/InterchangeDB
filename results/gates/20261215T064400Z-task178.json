@@ -1,0 +1,170 @@
+{
+  "task": 178,
+  "message": "D-2: DoomBench workload B walks the rays in SQL with WITH RECURSIVE",
+  "parent": "bc06eabab03c8d4f1d07f6ba1693752b440180a1",
+  "tier": "code",
+  "changed_paths": [
+    "docs/doombench-phase2.md",
+    "src/bin/doombench.rs",
+    "src/doombench.rs",
+    "tests/it/doombench_test.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 96.4,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.0,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 36.5,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1606.1,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 959.3,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 531.0,
+      "command": "teeth/run.sh Q-63; teeth/run.sh T-4"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 120.1,
+      "command": "python3 scripts/factory/perf.py --base HEAD --head WORKTREE"
+    }
+  ],
+  "seconds_total": 3351.3,
+  "started_at": "2026-12-15T06:44:00Z",
+  "finished_at": "2026-12-15T07:39:51Z",
+  "diff_stat": {
+    "files": 4,
+    "insertions": 524,
+    "deletions": 8
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T06:26:36+00:00",
+      "to": "2026-12-15T07:39:51+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 34,
+          "output": 6809,
+          "cache_write_5m": 0,
+          "cache_write_1h": 12117,
+          "cache_read": 3111613,
+          "responses": 14,
+          "usd": 1.0888266000000002
+        }
+      },
+      "usd": 1.0888266000000002
+    },
+    "droid": {
+      "runs": 2,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 380,
+          "output": 13012,
+          "cache_write_5m": 121510,
+          "cache_write_1h": 0,
+          "cache_read": 768826,
+          "runs": 2,
+          "factory_credits": 204623,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 204623
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 1.0888266000000002,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "docs/doombench-phase2.md",
+        "line": 110,
+        "summary": "The recorded run lacks an A frames-per-second result for the lsm-rows preset.",
+        "failure_scenario": "A reader comparing A and B across every preset finds three B measurements for lsm-rows but no A measurement."
+      },
+      {
+        "severity": "note",
+        "file": "docs/doombench-phase2.md",
+        "line": 126,
+        "summary": "The report says the perf gate measures only A and does not record the time added by B.",
+        "failure_scenario": "On a quiet run with both base and head supporting --workload, the gate measures B as well as A, but the report gives no measured gate-time increase for that run."
+      }
+    ],
+    "droid_file": "results/droid/20261215T064400Z-task178-review.json",
+    "factory_credits": 91165
+  },
+  "perf": {
+    "base_ms": null,
+    "head_ms": null,
+    "percent": null,
+    "pairs": null,
+    "verdict": "busy",
+    "load": 4.96,
+    "waited_seconds": 120
+  },
+  "batch": {
+    "tasks": [
+      178
+    ],
+    "tested_tree": "95dfdd1f2ea7acb58d59314b01be05454e17c33d",
+    "position": 1
+  }
+}

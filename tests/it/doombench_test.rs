@@ -673,3 +673,211 @@ fn result_json_has_one_entry_per_cell_and_round() {
     let none = results_json(serde_json::json!({}), &configurations, &[], &[], None);
     assert!(none["recorded"].is_null());
 }
+
+// ---------------------------------------------------------------------------
+// Workload B (D-2): the ray walk in SQL.
+// ---------------------------------------------------------------------------
+
+/// Player positions for the workload B tests: all in open map cells, away
+/// from each other, so rays meet walls at different distances.
+const WALK_POSITIONS: [(i32, i32); 4] = [(2560, 2560), (5000, 1500), (9000, 10000), (13000, 13500)];
+
+/// Plain Rust reference of workload B: the same integer walk rule, with no
+/// `rays` table and no SQL. Ray `(angle, col)` takes steps `i = 1..=64`, reads
+/// the cell at `(x + i*320*cos/1024, y + i*320*sin/1024)` and stops at the
+/// first wall; the distance is `i*320*cos(offset)/1024`. The picture is drawn
+/// with the same rules as the render step of the query.
+fn reference_frame(x: i32, y: i32, angle: i32) -> String {
+    let mut dists = Vec::with_capacity(SCREEN_COLUMNS);
+    for col in 0..SCREEN_COLUMNS as i64 {
+        let offset = (col - 40) * 2;
+        let view = i64::from(angle) * 16 + offset;
+        let dist = (1..=64i64)
+            .find_map(|i| {
+                let length = i * 320;
+                let cell_x = (i64::from(x) + length * doombench::cos_1024(view) / 1024) / 1024;
+                let cell_y = (i64::from(y) + length * doombench::sin_1024(view) / 1024) / 1024;
+                (MAP_TEXT[cell_y as usize].as_bytes()[cell_x as usize] == b'#')
+                    .then(|| length * doombench::cos_1024(offset) / 1024)
+            })
+            .expect("a ray meets a wall within 64 steps");
+        dists.push(dist);
+    }
+    let mut text = String::new();
+    for r in 0..SCREEN_ROWS as i64 {
+        for dist in &dists {
+            let lh = 32768 / dist;
+            text.push(if r < 12 - lh {
+                ' '
+            } else if r >= 12 + lh {
+                '.'
+            } else if *dist < 3072 {
+                '#'
+            } else if *dist < 6144 {
+                '='
+            } else {
+                '-'
+            });
+        }
+        text.push('\n');
+    }
+    text
+}
+
+fn place_player(session: &mut AnySession, x: i32, y: i32, angle: i32) {
+    session
+        .execute(&format!(
+            "UPDATE player SET x = {x}, y = {y}, angle = {angle} WHERE id = 1"
+        ))
+        .expect("place player");
+}
+
+/// Under every planner and execution model, B (and A where `angles_a` lists
+/// the angle) must equal the reference for each position and angle.
+fn check_walk_matrix(session: &mut AnySession, preset: &str, angles: &[i32], compare_a: bool) {
+    for planner_name in doombench::PLANNER_NAMES {
+        for model_name in doombench::EXEC_MODEL_NAMES {
+            session.set_planner(doombench::planner_by_name(planner_name).expect("planner"));
+            session.set_execution_model(doombench::exec_model_by_name(model_name).expect("model"));
+            for (x, y) in WALK_POSITIONS {
+                for &angle in angles {
+                    let config =
+                        format!("{preset}/{planner_name}/{model_name} at {x},{y} angle {angle}");
+                    place_player(session, x, y, angle);
+                    let want = reference_frame(x, y, angle);
+                    let got =
+                        doombench::frame_b(session).unwrap_or_else(|e| panic!("{config}: {e}"));
+                    assert_eq!(got, want, "{config}: B differs from the reference");
+                    if compare_a {
+                        let a =
+                            doombench::frame(session).unwrap_or_else(|e| panic!("{config}: {e}"));
+                        assert_eq!(a, want, "{config}: A differs from the reference");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Path 2 (equivalence), reduced scale, always on. Goal: B draws the same
+/// frame as its plain Rust reference AND as A, for every loaded angle of the
+/// small scene at 4 positions, under 3 planners x 2 execution models on every
+/// preset. Method: one load per preset (4 angles of `rays` plus `raydirs`),
+/// move the player with an UPDATE, compare the three texts; a failure names
+/// the preset, planner, model, position and angle.
+#[test]
+fn walk_frames_equal_the_reference_and_workload_a_small() {
+    for preset in Preset::all() {
+        let (_db, mut session) = loaded_session(preset, SMALL_ANGLES);
+        doombench::load_walk(&mut session).expect("load walk");
+        let angles: Vec<i32> = (0..SMALL_ANGLES as i32).collect();
+        check_walk_matrix(&mut session, preset.name, &angles, true);
+    }
+}
+
+/// Path 2 (equivalence), full size. Goal: the same equality on the default
+/// scene (64 angles of `rays`) at 4 positions for 8 angles spread over the
+/// turn, on every B+Tree preset (`lsm-rows` is too slow to load, Q-65).
+/// Method: as the small test.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full-size load takes minutes in debug; runs under --release"
+)]
+fn walk_frames_equal_the_reference_and_workload_a_full() {
+    for preset in Preset::all() {
+        if preset.engine == EngineKind::Lsm {
+            continue;
+        }
+        let (_db, mut session) = loaded_session(preset, doombench::ANGLES);
+        doombench::load_walk(&mut session).expect("load walk");
+        check_walk_matrix(
+            &mut session,
+            preset.name,
+            &[0, 9, 18, 27, 36, 45, 54, 63],
+            true,
+        );
+    }
+}
+
+/// Path 2 (equivalence) for the walk alone. Goal: B equals the reference at
+/// every one of the 64 angles at the start position, on the default preset
+/// under all 6 planner and model pairs, without loading `rays`.
+#[test]
+fn walk_frames_equal_the_reference_at_every_angle() {
+    let preset = Preset::by_name("default").expect("default preset");
+    let db = open_scratch(preset, SyncMode::NoSync).expect("open");
+    let mut session = db.session();
+    doombench::load(&mut session, 1).expect("load");
+    doombench::load_walk(&mut session).expect("load walk");
+    let angles: Vec<i32> = (0..doombench::ANGLES as i32).collect();
+    for planner_name in doombench::PLANNER_NAMES {
+        for model_name in doombench::EXEC_MODEL_NAMES {
+            session.set_planner(doombench::planner_by_name(planner_name).expect("planner"));
+            session.set_execution_model(doombench::exec_model_by_name(model_name).expect("model"));
+            for &angle in &angles {
+                let config = format!("{}/{planner_name}/{model_name} angle {angle}", preset.name);
+                place_player(&mut session, 2560, 2560, angle);
+                let got =
+                    doombench::frame_b(&mut session).unwrap_or_else(|e| panic!("{config}: {e}"));
+                assert_eq!(got, reference_frame(2560, 2560, angle), "{config}");
+            }
+        }
+    }
+}
+
+/// Goal: the round bound holds. Method: open every map cell (no border
+/// walls), so no ray ever meets a wall; the walk must stop at round 64 with
+/// at most 80 columns x 64 rounds = 5,120 rows, and the frame query must return no
+/// rows (every ray lacks a hit) instead of running to the row cap, under every
+/// planner and execution model.
+#[test]
+fn the_walk_stops_at_the_round_bound_on_a_map_without_walls() {
+    let db = open_scratch(
+        Preset::by_name("default").expect("default"),
+        SyncMode::NoSync,
+    )
+    .expect("open");
+    let mut session = db.session();
+    doombench::load(&mut session, 1).expect("load");
+    doombench::load_walk(&mut session).expect("load walk");
+    session
+        .execute("UPDATE map SET wall = 0 WHERE cell >= 0")
+        .expect("open the map");
+    let count_sql = format!("{} SELECT COUNT(*), MAX(i) FROM walk", doombench::WALK_SQL);
+    for planner_name in doombench::PLANNER_NAMES {
+        for model_name in doombench::EXEC_MODEL_NAMES {
+            session.set_planner(doombench::planner_by_name(planner_name).expect("planner"));
+            session.set_execution_model(doombench::exec_model_by_name(model_name).expect("model"));
+            let config = format!("{planner_name}/{model_name}");
+            match session
+                .execute(&count_sql)
+                .unwrap_or_else(|e| panic!("{config}: {e}"))
+            {
+                interchangedb::session::QueryResult::Rows { rows, .. } => {
+                    // Rays that leave the map find no cell and end earlier,
+                    // so the count is at most 5,120; some rays reach round 64.
+                    let [Value::Int64(count), Value::Int32(last)] = rows[0].as_slice() else {
+                        panic!("{config}: unexpected row {:?}", rows[0]);
+                    };
+                    assert!((1..=5120).contains(count), "{config}: {count} walk rows");
+                    assert_eq!(*last, 64, "{config}: last round");
+                }
+                other => panic!("{config}: expected rows, got {other:?}"),
+            }
+            match session
+                .execute(doombench::FRAME_SQL_B)
+                .unwrap_or_else(|e| panic!("{config}: {e}"))
+            {
+                interchangedb::session::QueryResult::Rows { rows, .. } => {
+                    assert!(
+                        rows.is_empty(),
+                        "{config}: {} frame rows without any wall",
+                        rows.len()
+                    )
+                }
+                other => panic!("{config}: expected rows, got {other:?}"),
+            }
+        }
+    }
+}

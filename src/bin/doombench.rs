@@ -27,7 +27,7 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use interchangedb::doombench::{
-    self, BenchConfig as Config, Configuration, Measurement, Parsed, RoundStats, ROUNDS,
+    self, BenchConfig as Config, Configuration, Measurement, Parsed, RoundStats, Workload, ROUNDS,
     SCREEN_ROWS, WARMUP_FRAMES,
 };
 use interchangedb::preset::{open_scratch, AnySession, OpenDb};
@@ -60,14 +60,14 @@ fn run_frames(
     reset(session, updates)?;
     let keys: Vec<char> = config.script.chars().collect();
     for n in 0..WARMUP_FRAMES {
-        doombench::frame(session)?;
+        doombench::frame_of(config.workload, session)?;
         step(session, keys[n % keys.len()], updates)?;
     }
     reset(session, updates)?;
     let mut frame_ms = Vec::with_capacity(config.frames);
     for n in 0..config.frames {
         let start = Instant::now();
-        let text = doombench::frame(session)?;
+        let text = doombench::frame_of(config.workload, session)?;
         frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
         if let Some(sink) = sink.as_mut() {
             sink(n, &text)?;
@@ -182,7 +182,7 @@ fn run(
         let db =
             open_scratch(preset, SyncMode::NoSync).map_err(|e| format!("open scratch: {e}"))?;
         let mut session = db.session();
-        doombench::load(&mut session, doombench::ANGLES).map_err(|e| format!("load game: {e}"))?;
+        load_game(&mut session, config.workload).map_err(|e| format!("load game: {e}"))?;
         eprintln!(
             "{}: loaded in {:.1}s",
             preset.name,
@@ -196,15 +196,19 @@ fn run(
     for &(preset_index, planner, model) in &order {
         let (db, session) = &mut databases[preset_index];
         select(session, planner, model);
+        let explains = match config.workload {
+            Workload::A => doombench::explain_frame_as_written(session)
+                .and_then(|written| Ok((written, doombench::explain_frame(session)?))),
+            Workload::B => doombench::explain_frame_b(session).map(|text| (text.clone(), text)),
+        }
+        .map_err(|e| format!("explain: {e}"))?;
         configurations.push(Configuration {
             preset: db.preset().name.to_string(),
             engine: db.engine_name().to_string(),
             planner: session.planner_name().to_string(),
             execution_model: session.execution_model_name().to_string(),
-            explain: doombench::explain_frame_as_written(session)
-                .map_err(|e| format!("explain: {e}"))?,
-            explain_with_angle_literal: doombench::explain_frame(session)
-                .map_err(|e| format!("explain: {e}"))?,
+            explain: explains.0,
+            explain_with_angle_literal: explains.1,
         });
     }
 
@@ -281,6 +285,19 @@ fn run(
     )
 }
 
+/// Workload A loads the 327,680 `rays` rows. Workload B needs only the tables
+/// around the walk, so it loads one angle of `rays` (5,120 rows, never read)
+/// and then the `raydirs` table.
+fn load_game(session: &mut AnySession, workload: Workload) -> interchangedb::Result<()> {
+    match workload {
+        Workload::A => doombench::load(session, doombench::ANGLES),
+        Workload::B => {
+            doombench::load(session, 1)?;
+            doombench::load_walk(session)
+        }
+    }
+}
+
 /// Switch the session to one configuration (no reload needed).
 fn select(session: &mut AnySession, planner: &str, model: &str) {
     session.set_planner(doombench::planner_by_name(planner).expect("known planner"));
@@ -305,6 +322,7 @@ fn write_json(
         "rounds": ROUNDS,
         "script": config.script,
         "screen_rows": SCREEN_ROWS,
+        "workload": config.workload.name(),
     });
     let document = doombench::results_json(
         facts,

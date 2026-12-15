@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-15T06:44:00Z",
+  "finished_at": "2026-12-15T06:45:36Z",
+  "model": "gpt-6.2-sol",
+  "task": 178,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 91926,
+    "num_turns": 46,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"note\",\n      \"file\": \"docs/doombench-phase2.md\",\n      \"line\": 110,\n      \"summary\": \"The recorded run lacks an A frames-per-second result for the lsm-rows preset.\",\n      \"failure_scenario\": \"A reader comparing A and B across every preset finds three B measurements for lsm-rows but no A measurement.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"docs/doombench-phase2.md\",\n      \"line\": 126,\n      \"summary\": \"The report says the perf gate measures only A and does not record the time added by B.\",\n      \"failure_scenario\": \"On a quiet run with both base and head supporting --workload, the gate measures B as well as A, but the report gives no measured gate-time increase for that run.\"\n    }\n  ]\n}",
+    "session_id": "9cff4455-3494-4207-959b-f25359d92d72",
+    "usage": {
+      "input_tokens": 200,
+      "output_tokens": 4562,
+      "cache_read_input_tokens": 392416,
+      "cache_creation_input_tokens": 57057,
+      "factory_credits": 91165,
+      "thinking_tokens": 2111,
+      "ttft_ms": 1482.9
+    }
+  }
+}

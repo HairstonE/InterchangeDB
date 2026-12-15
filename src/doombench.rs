@@ -104,6 +104,64 @@ GROUP BY g.col) x) h, \
 rows sc \
 ORDER BY sc.r, h.col";
 
+/// The walk of workload B: `WITH RECURSIVE` over the ray directions. Round `i`
+/// (1..=`STEPS`) looks at the map cell that ray `(angle, col)` reaches after `i`
+/// steps, with the same integer formula as the `rays` table. A ray with a wall
+/// under it stops (`wall = 0` in the step). `i < 64` is the round bound: a map
+/// without border walls ends after 64 rounds, at most 80 * 64 = 5,120 rows.
+/// The distance of the first wall cell is `i * STEP_UNITS * dc / 1024`.
+macro_rules! walk_sql {
+    () => {
+        "WITH RECURSIVE walk(col, i, cx, sy, dc, wall) AS (\
+SELECT rd.col, CAST(1 AS INT), rd.cx, rd.sy, rd.dc, m.wall \
+FROM raydirs rd JOIN player pl ON pl.angle = rd.angle \
+JOIN map m ON m.cell = (pl.x + 320 * rd.cx / 1024) / 1024 + ((pl.y + 320 * rd.sy / 1024) / 1024) * 16 \
+WHERE pl.id = 1 \
+UNION ALL \
+SELECT w.col, w.i + 1, w.cx, w.sy, w.dc, m.wall \
+FROM walk w JOIN player pl ON pl.id = 1 \
+JOIN map m ON m.cell = (pl.x + (w.i + 1) * 320 * w.cx / 1024) / 1024 \
++ ((pl.y + (w.i + 1) * 320 * w.sy / 1024) / 1024) * 16 \
+WHERE w.wall = 0 AND w.i < 64) "
+    };
+}
+
+/// The walk alone, for tests that look at its rows.
+pub const WALK_SQL: &str = walk_sql!();
+
+/// The frame query of workload B. Result: 25 rows `(r, line)`, `line` is 80
+/// characters, joined with `string_agg(.. ORDER BY col)`. The render step is
+/// the one of `FRAME_SQL`.
+pub const FRAME_SQL_B: &str = concat!(
+    walk_sql!(),
+    "\
+SELECT sc.r, string_agg(CASE WHEN sc.r < 12 - h.lh THEN ' ' \
+WHEN sc.r >= 12 + h.lh THEN '.' \
+WHEN h.dist < 3072 THEN '#' \
+WHEN h.dist < 6144 THEN '=' \
+ELSE '-' END, '' ORDER BY h.col) AS line \
+FROM (SELECT x.col AS col, x.dist AS dist, 32768 / x.dist AS lh \
+FROM (SELECT w.col AS col, w.i * 320 * w.dc / 1024 AS dist FROM walk w WHERE w.wall = 1) x) h, \
+rows sc \
+GROUP BY sc.r ORDER BY sc.r"
+);
+
+/// Which frame query a run uses: A reads the precomputed `rays`, B walks in SQL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Workload {
+    A,
+    B,
+}
+
+impl Workload {
+    pub fn name(self) -> &'static str {
+        match self {
+            Workload::A => "a",
+            Workload::B => "b",
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pure parts: tables built from fixed integer formulas.
 // ---------------------------------------------------------------------------
@@ -272,6 +330,53 @@ pub fn load(session: &mut AnySession, angles: usize) -> crate::Result<()> {
     Ok(())
 }
 
+/// The `raydirs` table rows `(angle, col, cx, sy, dc)` for workload B: the
+/// cosine and sine of the ray's view and the cosine of the column offset, all
+/// in 1/1024 fixed point, for all `ANGLES` angles. These are the factors of the
+/// `rays` formula; the walk itself is SQL.
+pub fn raydir_rows() -> Vec<[i32; 5]> {
+    let mut rows = Vec::with_capacity(ANGLES * SCREEN_COLUMNS);
+    for angle in 0..ANGLES as i64 {
+        for col in 0..SCREEN_COLUMNS as i64 {
+            let offset = (col - 40) * 2;
+            let view = angle * 16 + offset;
+            rows.push([
+                angle as i32,
+                col as i32,
+                cos_1024(view) as i32,
+                sin_1024(view) as i32,
+                cos_1024(offset) as i32,
+            ]);
+        }
+    }
+    rows
+}
+
+/// The statements that add workload B's table to a loaded game.
+pub fn load_walk_statements() -> Vec<String> {
+    let mut statements = vec![
+        "CREATE TABLE raydirs (angle INT, col INT, cx INT, sy INT, dc INT, \
+         PRIMARY KEY (angle, col))"
+            .to_string(),
+    ];
+    let tuples = raydir_rows()
+        .iter()
+        .map(|[a, c, cx, sy, dc]| format!("({a}, {c}, {cx}, {sy}, {dc})"))
+        .collect();
+    statements.extend(insert_statements("raydirs", tuples));
+    statements
+}
+
+/// Add the `raydirs` table to a game loaded with `load`. Workload B needs
+/// nothing else; `load(session, 1)` gives it the tables around the walk
+/// without the 327,680 `rays` rows.
+pub fn load_walk(session: &mut AnySession) -> crate::Result<()> {
+    for statement in load_walk_statements() {
+        session.execute(&statement)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Frame time: SQL in, rows out, concatenate, print.
 // ---------------------------------------------------------------------------
@@ -343,10 +448,58 @@ pub fn frame(session: &mut AnySession) -> crate::Result<String> {
     Ok(assemble_frame(&rows).unwrap_or_else(|error| panic!("frame shape: {error}")))
 }
 
+/// Join the `(r, line)` rows of workload B into the same text `frame` gives:
+/// 25 lines of 80 characters, each ending in a newline. A wrong row count,
+/// row number or line width is an error.
+pub fn assemble_lines(rows: &[Vec<Value>]) -> Result<String, String> {
+    if rows.len() != SCREEN_ROWS {
+        return Err(format!("frame has {} rows, want {SCREEN_ROWS}", rows.len()));
+    }
+    let mut text = String::with_capacity(SCREEN_ROWS * (SCREEN_COLUMNS + 1));
+    for (index, row) in rows.iter().enumerate() {
+        let (r, line) = match row.as_slice() {
+            [r, Value::Varchar(line) | Value::Char(line)] => (as_integer(r)?, line),
+            other => return Err(format!("row {index} is {other:?}, want (r, line)")),
+        };
+        if r != index as i64 || line.chars().count() != SCREEN_COLUMNS {
+            return Err(format!(
+                "row {index} is r {r} with {} characters",
+                line.chars().count()
+            ));
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// One frame of workload B as text (the same shape as `frame`).
+pub fn frame_b(session: &mut AnySession) -> crate::Result<String> {
+    let rows = query_rows(session, FRAME_SQL_B)?;
+    Ok(assemble_lines(&rows).unwrap_or_else(|error| panic!("frame shape: {error}")))
+}
+
+/// One frame of `workload`.
+pub fn frame_of(workload: Workload, session: &mut AnySession) -> crate::Result<String> {
+    match workload {
+        Workload::A => frame(session),
+        Workload::B => frame_b(session),
+    }
+}
+
 /// Plain `EXPLAIN` of `FRAME_SQL` exactly as written (Q-67: it does not show
 /// the plan that runs, see `explain_frame`).
 pub fn explain_frame_as_written(session: &mut AnySession) -> crate::Result<String> {
     match session.execute(&format!("EXPLAIN {FRAME_SQL}"))? {
+        QueryResult::Explain(text) => Ok(text),
+        other => panic!("expected an EXPLAIN result, got {other:?}"),
+    }
+}
+
+/// `EXPLAIN` of workload B's query. It has no scalar subquery, so this is also
+/// the plan that runs.
+pub fn explain_frame_b(session: &mut AnySession) -> crate::Result<String> {
+    match session.execute(&format!("EXPLAIN {FRAME_SQL_B}"))? {
         QueryResult::Explain(text) => Ok(text),
         other => panic!("expected an EXPLAIN result, got {other:?}"),
     }
@@ -714,6 +867,7 @@ pub struct BenchConfig {
     pub planners: Vec<&'static str>,
     pub exec_models: Vec<&'static str>,
     pub skipped: Vec<(&'static str, &'static str)>,
+    pub workload: Workload,
     pub frames: usize,
     pub script: String,
     pub print: bool,
@@ -753,6 +907,7 @@ pub fn parse_bench_args(args: Vec<OsString>) -> Result<Parsed, String> {
         planners: Vec::new(),
         exec_models: Vec::new(),
         skipped: Vec::new(),
+        workload: Workload::A,
         frames: DEFAULT_FRAMES,
         script: DEFAULT_SCRIPT.to_string(),
         print: false,
@@ -801,6 +956,13 @@ pub fn parse_bench_args(args: Vec<OsString>) -> Result<Parsed, String> {
                     &EXEC_MODEL_NAMES,
                     "exec model",
                 )?;
+            }
+            "--workload" => {
+                config.workload = match text_value()?.as_str() {
+                    "a" => Workload::A,
+                    "b" => Workload::B,
+                    other => return Err(format!("unknown workload '{other}' (a or b)")),
+                };
             }
             "--frames" => {
                 config.frames = text_value()?
@@ -877,6 +1039,7 @@ doombench: draw a text frame of a 3D map with one SQL query and time it.
   --preset <name|all>    preset to run (repeatable); `all` skips slow presets
   --planner <name|all>   rule-based, selinger, memo (default all)
   --exec-model <name|all>  volcano, push (default all)
+  --workload <a|b>       a: precomputed rays (default); b: the ray walk in SQL
   --frames N             timed frames per run, 1 to 300 (default 100)
   --script <keys>        keys w a s d for the run (default fixed script)
   --print                print the recorded frames

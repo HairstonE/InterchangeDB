@@ -195,6 +195,8 @@ impl<E: StorageEngine + 'static> Session<E> {
     // -----------------------------------------------------------------------
 
     fn execute_logical(&mut self, logical: LogicalPlan) -> Result<QueryResult> {
+        // A fault parked by an earlier use of this thread must not reach this statement.
+        crate::sql::ir::cast::clear_cast_fault();
         match logical {
             LogicalPlan::BeginTxn => self.handle_begin(),
             LogicalPlan::CommitTxn => self.handle_commit(),

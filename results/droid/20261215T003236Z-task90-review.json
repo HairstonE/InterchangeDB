@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-15T00:32:36Z",
+  "finished_at": "2026-12-15T00:35:47Z",
+  "model": "gpt-6.2-sol",
+  "task": 90,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 188757,
+    "num_turns": 78,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"minor\",\n      \"file\": \"tests/it/cast_equivalence_test.rs\",\n      \"line\": 212,\n      \"summary\": \"The no-residue assertion cannot detect a cast fault left behind by the direct execution API.\",\n      \"failure_scenario\": \"If Volcano returns the cast error without clearing it, the test still passes because the follow-up uses Session, which clears the fault before execution. A second direct Volcano call could return the stale error without this test catching it.\"\n    },\n    {\n      \"severity\": \"minor\",\n      \"file\": \"tests/slt/cast.slt\",\n      \"line\": 7,\n      \"summary\": \"The PostgreSQL provenance header says all 44 query blocks were checked, but the file contains 46.\",\n      \"failure_scenario\": \"A reviewer auditing the PostgreSQL comparison cannot reconcile the stated count with the current corpus or tell from the header whether the two additional blocks were checked.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder.rs\",\n      \"line\": 1728,\n      \"summary\": \"The existing grouped SELECT placeholder limitation also rejects a bare parameter inside a cast.\",\n      \"failure_scenario\": \"Preparing `SELECT COUNT(*), CAST($1 AS INT) FROM t` rejects `$1` as an unsupported literal, while the ungrouped `SELECT CAST($1 AS INT) FROM t` accepts it. Before the diff, `SELECT COUNT(*), $1 FROM t` already failed in the same grouped value-binding path.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-core/src/types/civil.rs\",\n      \"line\": 33,\n      \"summary\": \"The existing civil date conversion overflows on day counts near the edge of the internal DATE representation.\",\n      \"failure_scenario\": \"With a nonempty table `t`, `SELECT CAST(DATE '1970-01-01' + INTERVAL '2147483647' DAY AS TEXT) FROM t` reaches `ymd_from_days(i32::MAX)`, which panics with overflow checks enabled and wraps otherwise. This date is outside the documented calendar domain, and the existing `EXTRACT(YEAR FROM ...)` path already reaches the same overflow.\"\n    }\n  ]\n}",
+    "session_id": "f5615629-9818-4605-9ded-419095c99493",
+    "usage": {
+      "input_tokens": 360,
+      "output_tokens": 10658,
+      "cache_read_input_tokens": 1487177,
+      "cache_creation_input_tokens": 125261,
+      "factory_credits": 227677,
+      "thinking_tokens": 7169,
+      "ttft_ms": 1586.7222222222222
+    }
+  }
+}

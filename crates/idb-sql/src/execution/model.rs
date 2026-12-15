@@ -17,6 +17,7 @@ use crate::catalog::{Catalog, Schema};
 use crate::common::Result;
 use crate::execution::build::build_executor_with_subqueries;
 use crate::execution::Tuple;
+use crate::sql::ir::cast::take_cast_fault;
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
 use crate::sql::ir::physical::PhysOp;
 use crate::storage::StorageEngine;
@@ -47,6 +48,17 @@ pub trait ExecutionModel {
     fn name(&self) -> &'static str;
 }
 
+/// NOTE: expression closures are infallible, so a failing CAST parks its error
+/// in a thread-local cell (see `sql::ir::cast`). Each model's `execute` raises
+/// it through here, so the public model API never returns a NULL for a failed
+/// cast; it outranks any operator error it caused.
+pub(crate) fn raise_cast_fault<T>(result: Result<T>) -> Result<T> {
+    match take_cast_fault() {
+        Some(fault) => Err(fault),
+        None => result,
+    }
+}
+
 /// Pull-based (Volcano) execution: build a pull-operator tree, then `next()`
 /// the root to exhaustion.
 pub struct Volcano;
@@ -64,16 +76,19 @@ impl ExecutionModel for Volcano {
         E: StorageEngine + 'static,
         CatE: StorageEngine,
     {
-        let mut root =
-            build_executor_with_subqueries(plan, engine, catalog, subqueries, correlated)?;
-        let schema = root.schema().clone();
-        // Pull discipline: ask the root for its next tuple until end-of-stream.
-        // Each `?` propagates a fatal operator error.
-        let mut rows = Vec::new();
-        while let Some(tuple) = root.next()? {
-            rows.push(tuple);
-        }
-        Ok((schema, rows))
+        let result = (|| {
+            let mut root =
+                build_executor_with_subqueries(plan, engine, catalog, subqueries, correlated)?;
+            let schema = root.schema().clone();
+            // Pull discipline: ask the root for its next tuple until end-of-stream.
+            // Each `?` propagates a fatal operator error.
+            let mut rows = Vec::new();
+            while let Some(tuple) = root.next()? {
+                rows.push(tuple);
+            }
+            Ok((schema, rows))
+        })();
+        raise_cast_fault(result)
     }
 
     fn name(&self) -> &'static str {

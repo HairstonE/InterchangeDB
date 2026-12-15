@@ -1,0 +1,205 @@
+{
+  "task": 90,
+  "message": "SQL-1: CAST and :: between the existing column types",
+  "parent": "e96ee08d8cb08ab202bcb4570ec4c17615463e0a",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/execution/model.rs",
+    "crates/idb-sql/src/execution/operators/delete.rs",
+    "crates/idb-sql/src/execution/operators/update.rs",
+    "crates/idb-sql/src/execution/push.rs",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/ir/cast.rs",
+    "crates/idb-sql/src/sql/ir/expr.rs",
+    "crates/idb-sql/src/sql/ir/logical.rs",
+    "crates/idb-sql/src/sql/ir/mod.rs",
+    "crates/idb-sql/src/sql/optimizer/column_map.rs",
+    "crates/idb-sql/src/sql/planner.rs",
+    "src/session.rs",
+    "tests/it/cast_equivalence_test.rs",
+    "tests/it/main.rs",
+    "tests/it/slt.rs",
+    "tests/slt/cast.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 191.8,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.0,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 25.2,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 384.7,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 578.3,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 345.1,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 808.7,
+      "command": "python3 scripts/factory/perf.py --base HEAD --head WORKTREE"
+    }
+  ],
+  "seconds_total": 2336.0,
+  "started_at": "2026-12-15T00:32:35Z",
+  "finished_at": "2026-12-15T01:11:32Z",
+  "diff_stat": {
+    "files": 16,
+    "insertions": 1729,
+    "deletions": 37
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T00:02:01+00:00",
+      "to": "2026-12-15T01:11:32+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 184,
+          "output": 55040,
+          "cache_write_5m": 0,
+          "cache_write_1h": 206314,
+          "cache_read": 13660676,
+          "responses": 78,
+          "usd": 8.2362312
+        },
+        "claude-sonnet-5-5": {
+          "input": 408,
+          "output": 122080,
+          "cache_write_5m": 779360,
+          "cache_write_1h": 0,
+          "cache_read": 27532205,
+          "responses": 194,
+          "usd": 5.9232365
+        }
+      },
+      "usd": 14.1594677
+    },
+    "droid": {
+      "runs": 8,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 2520,
+          "output": 71147,
+          "cache_write_5m": 935695,
+          "cache_write_1h": 0,
+          "cache_read": 9379874,
+          "runs": 8,
+          "factory_credits": 1597550,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1597550
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 14.1594677,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "tests/it/cast_equivalence_test.rs",
+        "line": 212,
+        "summary": "The no-residue assertion cannot detect a cast fault left behind by the direct execution API.",
+        "failure_scenario": "If Volcano returns the cast error without clearing it, the test still passes because the follow-up uses Session, which clears the fault before execution. A second direct Volcano call could return the stale error without this test catching it."
+      },
+      {
+        "severity": "minor",
+        "file": "tests/slt/cast.slt",
+        "line": 7,
+        "summary": "The PostgreSQL provenance header says all 44 query blocks were checked, but the file contains 46.",
+        "failure_scenario": "A reviewer auditing the PostgreSQL comparison cannot reconcile the stated count with the current corpus or tell from the header whether the two additional blocks were checked."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 1728,
+        "summary": "The existing grouped SELECT placeholder limitation also rejects a bare parameter inside a cast.",
+        "failure_scenario": "Preparing `SELECT COUNT(*), CAST($1 AS INT) FROM t` rejects `$1` as an unsupported literal, while the ungrouped `SELECT CAST($1 AS INT) FROM t` accepts it. Before the diff, `SELECT COUNT(*), $1 FROM t` already failed in the same grouped value-binding path."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-core/src/types/civil.rs",
+        "line": 33,
+        "summary": "The existing civil date conversion overflows on day counts near the edge of the internal DATE representation.",
+        "failure_scenario": "With a nonempty table `t`, `SELECT CAST(DATE '1970-01-01' + INTERVAL '2147483647' DAY AS TEXT) FROM t` reaches `ymd_from_days(i32::MAX)`, which panics with overflow checks enabled and wraps otherwise. This date is outside the documented calendar domain, and the existing `EXTRACT(YEAR FROM ...)` path already reaches the same overflow."
+      }
+    ],
+    "droid_file": "results/droid/20261215T003236Z-task90-review.json",
+    "factory_credits": 227677
+  },
+  "perf": {
+    "base_ms": null,
+    "head_ms": null,
+    "percent": null,
+    "pairs": null,
+    "verdict": "busy",
+    "load": 4.24,
+    "waited_seconds": 120
+  },
+  "batch": {
+    "tasks": [
+      90
+    ],
+    "tested_tree": "28042be220deca8516418fb3f2a3fbbc57375e35",
+    "position": 1
+  }
+}

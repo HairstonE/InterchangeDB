@@ -14,6 +14,7 @@ use crate::catalog::Schema;
 use crate::common::Result;
 use crate::execution::{count_result_schema, Executor, Tuple};
 use crate::layout::DataLayout;
+use crate::sql::ir::cast::take_cast_fault;
 use crate::storage::StorageEngine;
 use crate::table::Table;
 use crate::types::Value;
@@ -54,6 +55,10 @@ impl<E: StorageEngine + 'static, L: DataLayout> Executor for Delete<E, L> {
             );
             let pk_values: Vec<Value> = pk_indices.iter().map(|&i| row[i].clone()).collect();
             staged.push(pk_values);
+        }
+        // A cast error raised while reading must leave the table untouched.
+        if let Some(fault) = take_cast_fault() {
+            return Err(fault);
         }
         // WRITE phase: the child is fully drained; apply the staged deletes.
         let count = staged.len() as i64;

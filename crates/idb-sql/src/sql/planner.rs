@@ -1079,6 +1079,7 @@ fn columns_in_expr(expr: &Expression, out: &mut Vec<usize>) {
         // SUBSTRING references whatever columns its input does; `start`/`length`
         // are constants.
         Expression::Substring { input, .. } => columns_in_expr(input, out),
+        Expression::Cast { input, .. } => columns_in_expr(input, out),
         // A CASE references columns in its branch conditions (via
         // `referenced_columns`) and its branch/else results.
         Expression::Case {
@@ -1375,6 +1376,10 @@ fn shift_expr(expr: Expression, delta: isize) -> Expression {
             input: Box::new(shift_expr(*input, delta)),
             start,
             length,
+        },
+        Expression::Cast { input, to } => Expression::Cast {
+            input: Box::new(shift_expr(*input, delta)),
+            to,
         },
         Expression::Case {
             branches,

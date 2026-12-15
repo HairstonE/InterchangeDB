@@ -23,6 +23,7 @@ use sqlparser::ast::{
 
 use crate::catalog::{Catalog, ColumnDef, IndexBackend, Schema, TableId};
 use crate::common::{Error, Result};
+use crate::sql::ir::cast::cast_supported;
 use crate::sql::ir::expr::{BinaryOp, CompareOp, Expression, Predicate};
 use crate::sql::ir::logical::{
     select_output_schema, AggregateSpec, DerivedTable, JoinKind, LogicalPlan, OrderDir,
@@ -1640,6 +1641,24 @@ fn as_bare_column(scope: &Scope, e: &AstExpr) -> Result<Option<usize>> {
     }
 }
 
+/// The column types of the aggregate output row (keys, then aggregates). It
+/// stops at the first aggregate it cannot type: later slots read as unknown.
+fn output_row_types(
+    scope: &Scope,
+    projection: &[usize],
+    aggregates: &[AggregateSpec],
+) -> Vec<ColumnType> {
+    let input_types = scope_column_types(scope);
+    let mut types: Vec<ColumnType> = projection.iter().map(|&col| input_types[col]).collect();
+    for aggregate in aggregates {
+        match aggregate.output_type(&input_types) {
+            Ok(ty) => types.push(ty),
+            Err(_) => break,
+        }
+    }
+    types
+}
+
 /// Bind one SELECT item into aggregate-output coordinates. Aggregate calls
 /// are extracted into `aggregates` (deduped by `PartialEq`) and referenced
 /// by their output slot (`projection.len()` + position); bare columns
@@ -1679,11 +1698,11 @@ fn bind_output_expr<E: StorageEngine>(
             let arith_op = map_arith_op(op)?;
             let l = bind_output_expr(scope, left, projection, aggregates, binder)?;
             let r = bind_output_expr(scope, right, projection, aggregates, binder)?;
-            // NO literal alignment in output space (H2b): aggregate outputs
-            // carry their own scales. Div is now native max-scale
-            // (`Decimal::div`), so the left-associative `100.00 * SUM(x) /
-            // SUM(y)` — TPC-H Q14's verbatim shape, a scale-4 ÷ scale-2
-            // division — infers a scale-4 result and runs without alignment.
+            // The same literal alignment as the plain binder, over the types of
+            // the output row. `align_target` leaves Mul and Div on a Decimal
+            // alone, so TPC-H Q14's `100.00 * SUM(x) / SUM(y)` is unchanged.
+            let types = output_row_types(scope, projection, aggregates);
+            let (l, r) = align_numeric_literal(&types, arith_op, l, r);
             Ok(Expression::BinaryOp {
                 op: arith_op,
                 left: Box::new(l),
@@ -1709,6 +1728,40 @@ fn bind_output_expr<E: StorageEngine>(
         AstExpr::Value(v) => Ok(Expression::Literal(ast_value_to_value_unconstrained(
             v.clone(),
         )?)),
+        AstExpr::Cast {
+            kind,
+            expr,
+            data_type,
+            format,
+        } => {
+            let to = cast_target_type(kind, data_type, format.is_some())?;
+            let input = cast_input_literal(
+                bind_output_expr(scope, expr, projection, aggregates, binder)?,
+                &to,
+            );
+            // The output row is the group keys, then the aggregates; type it so
+            // an unsupported pair (`CAST(SUM(x) AS DATE)`) is refused at bind.
+            let input_types = scope_column_types(scope);
+            let mut output_types: Vec<ColumnType> =
+                projection.iter().map(|&col| input_types[col]).collect();
+            for aggregate in aggregates.iter() {
+                // An untypable aggregate keeps its own error for later.
+                match aggregate.output_type(&input_types) {
+                    Ok(ty) => output_types.push(ty),
+                    Err(_) => {
+                        return Ok(Expression::Cast {
+                            to,
+                            input: Box::new(input),
+                        })
+                    }
+                }
+            }
+            check_cast_source(&input, &output_types, &to)?;
+            Ok(Expression::Cast {
+                to,
+                input: Box::new(input),
+            })
+        }
         AstExpr::Nested(inner) => bind_output_expr(scope, inner, projection, aggregates, binder),
         other => Err(Error::SqlParse(format!(
             "binder: SELECT item shape unsupported: {:?}",
@@ -1727,7 +1780,7 @@ fn expr_contains_aggregate(e: &AstExpr) -> bool {
         AstExpr::BinaryOp { left, right, .. } => {
             expr_contains_aggregate(left) || expr_contains_aggregate(right)
         }
-        AstExpr::UnaryOp { expr, .. } => expr_contains_aggregate(expr),
+        AstExpr::UnaryOp { expr, .. } | AstExpr::Cast { expr, .. } => expr_contains_aggregate(expr),
         AstExpr::Nested(inner) => expr_contains_aggregate(inner),
         _ => false,
     }
@@ -2250,7 +2303,7 @@ fn bind_expression<E: StorageEngine>(
             // Align an integer literal to the other operand's numeric type
             // so the arithmetic is well-typed under eval_binary_op (which
             // otherwise resolves the mismatch to NULL).
-            let (l, r) = align_numeric_literal(scope, arith_op, l, r);
+            let (l, r) = align_numeric_literal(&scope_column_types(scope), arith_op, l, r);
             Ok(Expression::BinaryOp {
                 op: arith_op,
                 left: Box::new(l),
@@ -2333,6 +2386,20 @@ fn bind_expression<E: StorageEngine>(
                 ))),
             }
         }
+        AstExpr::Cast {
+            kind,
+            expr,
+            data_type,
+            format,
+        } => {
+            let to = cast_target_type(&kind, &data_type, format.is_some())?;
+            let input = cast_input_literal(bind_expression(scope, *expr, binder)?, &to);
+            check_cast_source(&input, &scope_column_types(scope), &to)?;
+            Ok(Expression::Cast {
+                input: Box::new(input),
+                to,
+            })
+        }
         AstExpr::Case {
             operand,
             conditions,
@@ -2361,21 +2428,20 @@ fn bind_expression<E: StorageEngine>(
 /// for the `SUM(c_val * 2)` parity corpus — same landmine (Int32 column ×
 /// default-Int64 literal), same value-preserving fix.
 fn align_numeric_literal(
-    scope: &Scope,
+    types: &[ColumnType],
     op: BinaryOp,
     l: Expression,
     r: Expression,
 ) -> (Expression, Expression) {
-    let types = scope_column_types(scope);
     if let Expression::Literal(v @ (Value::Int32(_) | Value::Int64(_))) = &l {
-        if let Some(target) = align_target(op, r.column_type(&types)) {
+        if let Some(target) = align_target(op, r.column_type(types)) {
             if let Some(coerced) = v.coerce_exact(&target) {
                 return (Expression::Literal(coerced), r);
             }
         }
     }
     if let Expression::Literal(v @ (Value::Int32(_) | Value::Int64(_))) = &r {
-        if let Some(target) = align_target(op, l.column_type(&types)) {
+        if let Some(target) = align_target(op, l.column_type(types)) {
             if let Some(coerced) = v.coerce_exact(&target) {
                 return (l, Expression::Literal(coerced));
             }
@@ -2561,7 +2627,16 @@ fn ast_value_to_value_unconstrained(v: AstValue) -> Result<Value> {
             if let Ok(i) = n.parse::<i64>() {
                 Ok(Value::Int64(i))
             } else if n.contains('.') {
-                let scale = n.split_once('.').map(|(_, f)| f.len() as u8).unwrap_or(0);
+                let fraction_digits = n.split_once('.').map_or(0, |(_, f)| f.len());
+                let scale = u8::try_from(fraction_digits)
+                    .ok()
+                    .filter(|&scale| scale <= Decimal::MAX_SCALE)
+                    .ok_or_else(|| {
+                        Error::SqlParse(format!(
+                            "decimal literal '{n}' has {fraction_digits} fractional digits; at most {} are supported",
+                            Decimal::MAX_SCALE
+                        ))
+                    })?;
                 Ok(Value::Decimal(decimal_from_str(&n, scale)?))
             } else {
                 Err(Error::SqlParse(format!(
@@ -2671,7 +2746,7 @@ fn fold_date_expr(e: &AstExpr) -> Result<Option<i32>> {
 /// calendar via the civil round-trip (a day that normalizes forward — e.g.
 /// 1900-02-29 → 1900-03-01 — isn't a real date and is rejected). Malformed
 /// input is a loud error, never a silent coercion.
-fn parse_date_literal(value: &str) -> Result<i32> {
+pub(crate) fn parse_date_literal(value: &str) -> Result<i32> {
     let bytes = value.as_bytes();
     // Exactly 10 chars, dashes at [4] and [7], digits everywhere else.
     let well_formed = bytes.len() == 10
@@ -3208,11 +3283,20 @@ fn map_compare_op(op: &BinaryOperator) -> Result<CompareOp> {
 
 fn map_data_type(t: &AstDataType) -> Result<ColumnType> {
     match t {
-        AstDataType::Int(_) | AstDataType::Integer(_) => Ok(ColumnType::Int32),
-        AstDataType::BigInt(_) => Ok(ColumnType::Int64),
-        AstDataType::Varchar(n) => Ok(ColumnType::Varchar(character_length(n.as_ref()))),
+        // NOTE: `int4`/`int8`/`character varying` are Postgres spellings; this
+        // shared mapping serves CREATE TABLE too, so those spell the same types there.
+        AstDataType::Int(_) | AstDataType::Integer(_) | AstDataType::Int4(_) => {
+            Ok(ColumnType::Int32)
+        }
+        AstDataType::BigInt(_) | AstDataType::Int8(_) => Ok(ColumnType::Int64),
+        AstDataType::Int2(_) | AstDataType::SmallInt(_) => Err(Error::SqlParse(
+            "binder: 16-bit integers (smallint/int2) are not supported; use INT".into(),
+        )),
+        AstDataType::Varchar(n)
+        | AstDataType::CharacterVarying(n)
+        | AstDataType::CharVarying(n) => Ok(ColumnType::Varchar(character_length(n.as_ref())?)),
         AstDataType::Char(n) | AstDataType::Character(n) => {
-            Ok(ColumnType::Char(character_length(n.as_ref())))
+            Ok(ColumnType::Char(character_length(n.as_ref())?))
         }
         AstDataType::Boolean | AstDataType::Bool => Ok(ColumnType::Boolean),
         AstDataType::Decimal(info) | AstDataType::Numeric(info) => {
@@ -3228,10 +3312,113 @@ fn map_data_type(t: &AstDataType) -> Result<ColumnType> {
     }
 }
 
-fn character_length(n: Option<&ast::CharacterLength>) -> u16 {
+/// Bind-time check of a cast's source, shared by the plain and grouped binders.
+/// A typed source must be a supported pair. A source with no type is allowed
+/// only when it is a value that arrives later (NULL literal, parameter,
+/// subquery result, outer column): NULL casts to NULL and the runtime cast is
+/// total. A computed source with no type (`price + tax` with different scales)
+/// is invalid, and the cast's own target type must not hide that: without this
+/// check the statement would succeed with NULL.
+fn check_cast_source(input: &Expression, types: &[ColumnType], to: &ColumnType) -> Result<()> {
+    match input.column_type(types) {
+        Some(from) if cast_supported(&from, to) => Ok(()),
+        Some(from) => Err(Error::SqlParse(format!(
+            "binder: cannot cast {from:?} to {to:?}"
+        ))),
+        None if matches!(
+            input,
+            Expression::Literal(_)
+                | Expression::Parameter(_)
+                | Expression::SubqueryResult(_)
+                | Expression::OuterRef(_)
+                | Expression::CorrelatedScalar { .. }
+        ) =>
+        {
+            Ok(())
+        }
+        None => Err(Error::SqlParse(
+            "binder: cannot infer the type of the CAST operand (mismatched operand types?)".into(),
+        )),
+    }
+}
+
+/// Postgres types a small integer literal as integer, so `CAST(0 AS BOOLEAN)`
+/// works; the binder's default is Int64. Shared by the plain and grouped binders.
+fn cast_input_literal(input: Expression, to: &ColumnType) -> Expression {
+    match (&input, to) {
+        (Expression::Literal(Value::Int64(n)), ColumnType::Boolean) => match i32::try_from(*n) {
+            Ok(narrow) => Expression::Literal(Value::Int32(narrow)),
+            Err(_) => input,
+        },
+        _ => input,
+    }
+}
+
+/// Target type of a cast. Differs from `map_data_type` for text: a bare
+/// `VARCHAR` / `TEXT` is unbounded in Postgres (here the column maximum, so a
+/// cast never truncates unless a length is written), and bare `CHAR` is `CHAR(1)`.
+/// `TRY_CAST` / `SAFE_CAST` return NULL on failure — a different contract from
+/// the erroring cast implemented here, so they are refused.
+fn cast_target_type(kind: &ast::CastKind, t: &AstDataType, has_format: bool) -> Result<ColumnType> {
+    if !matches!(kind, ast::CastKind::Cast | ast::CastKind::DoubleColon) {
+        return Err(Error::SqlParse(format!(
+            "binder: {kind:?} is not supported (only CAST and ::)"
+        )));
+    }
+    // A FORMAT clause changes how text is read, so ignoring it would store
+    // another value than the one the client wrote.
+    if has_format {
+        return Err(Error::SqlParse(
+            "binder: CAST ... FORMAT is not supported".into(),
+        ));
+    }
+    // An explicit length or precision must survive the narrowing to the column
+    // types, so refuse what it cannot hold instead of wrapping or ignoring it.
+    match t {
+        AstDataType::Timestamp(Some(precision), _) if *precision != 6 => {
+            return Err(Error::SqlParse(format!(
+                "binder: TIMESTAMP({precision}) is not supported (only microsecond precision, 6)"
+            )));
+        }
+        AstDataType::Varchar(Some(ast::CharacterLength::IntegerLength { length, .. }))
+        | AstDataType::CharacterVarying(Some(ast::CharacterLength::IntegerLength {
+            length, ..
+        }))
+        | AstDataType::CharVarying(Some(ast::CharacterLength::IntegerLength { length, .. }))
+        | AstDataType::Char(Some(ast::CharacterLength::IntegerLength { length, .. }))
+        | AstDataType::Character(Some(ast::CharacterLength::IntegerLength { length, .. }))
+            if *length > u64::from(u16::MAX) =>
+        {
+            return Err(Error::SqlParse(format!(
+                "binder: string length {length} exceeds the maximum of {}",
+                u16::MAX
+            )));
+        }
+        _ => {}
+    }
+    match t {
+        AstDataType::Text => Ok(ColumnType::Varchar(u16::MAX)),
+        AstDataType::Varchar(None)
+        | AstDataType::CharacterVarying(None)
+        | AstDataType::CharVarying(None) => Ok(ColumnType::Varchar(u16::MAX)),
+        AstDataType::Char(None) | AstDataType::Character(None) => Ok(ColumnType::Char(1)),
+        other => map_data_type(other),
+    }
+}
+
+/// A declared length above what a `u16` holds is an error, never a wrap to a
+/// small limit (`VARCHAR(65537)` must not become `VARCHAR(1)`).
+fn character_length(n: Option<&ast::CharacterLength>) -> Result<u16> {
     match n {
-        Some(ast::CharacterLength::IntegerLength { length, .. }) => *length as u16,
-        Some(ast::CharacterLength::Max) | None => 255,
+        Some(ast::CharacterLength::IntegerLength { length, .. }) => {
+            u16::try_from(*length).map_err(|_| {
+                Error::SqlParse(format!(
+                    "binder: string length {length} exceeds the maximum of {}",
+                    u16::MAX
+                ))
+            })
+        }
+        Some(ast::CharacterLength::Max) | None => Ok(255),
     }
 }
 

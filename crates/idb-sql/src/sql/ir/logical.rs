@@ -427,6 +427,12 @@ impl LogicalPlan {
                     .into_iter()
                     .map(|e| e.substitute_params(params))
                     .collect::<crate::common::Result<Vec<_>>>()?;
+                // An aggregate argument can hold a parameter too, for example
+                // `COUNT(CAST($1 AS INT))`.
+                let aggregates = aggregates
+                    .into_iter()
+                    .map(|a| a.substitute_params(params))
+                    .collect::<crate::common::Result<Vec<_>>>()?;
                 Ok(LogicalPlan::Select {
                     table,
                     joins,
@@ -671,6 +677,21 @@ impl LogicalPlan {
 }
 
 impl AggregateSpec {
+    /// Substitute prepared-statement parameters in this aggregate's argument.
+    fn substitute_params(self, params: &[Value]) -> Result<AggregateSpec> {
+        Ok(match self {
+            AggregateSpec::CountStar => AggregateSpec::CountStar,
+            AggregateSpec::Count { arg, distinct } => AggregateSpec::Count {
+                arg: arg.substitute_params(params)?,
+                distinct,
+            },
+            AggregateSpec::Sum(e) => AggregateSpec::Sum(e.substitute_params(params)?),
+            AggregateSpec::Min(e) => AggregateSpec::Min(e.substitute_params(params)?),
+            AggregateSpec::Max(e) => AggregateSpec::Max(e.substitute_params(params)?),
+            AggregateSpec::Avg(e) => AggregateSpec::Avg(e.substitute_params(params)?),
+        })
+    }
+
     /// Substitute `OuterRef` in this aggregate's argument (H4c). `COUNT(*)` has
     /// no argument; every other variant carries one expression.
     fn substitute_outer_refs(self, values: &[Value]) -> Result<AggregateSpec> {

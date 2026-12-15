@@ -32,6 +32,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{Error, Result};
+use crate::sql::ir::cast::{cast_value, record_cast_fault};
 use crate::types::Tuple;
 use crate::types::{ColumnType, Decimal, Value};
 
@@ -128,6 +129,15 @@ pub enum Expression {
         input: Box<Expression>,
         start: usize,
         length: usize,
+    },
+    /// `CAST(<input> AS <to>)` / `<input>::<to>`. The binder rejects a pair
+    /// `cast_supported` refuses, so only value-dependent failures (overflow,
+    /// bad text) remain at run time — see `ir::cast` for the rules and the
+    /// fault channel. The result type is exactly `to`. Appended LAST for
+    /// bincode discriminant stability.
+    Cast {
+        input: Box<Expression>,
+        to: ColumnType,
     },
 }
 
@@ -431,6 +441,18 @@ impl Expression {
                     _ => Value::Null,
                 })
             }
+            Expression::Cast { input, to } => {
+                let i = input.compile();
+                Box::new(move |t| match cast_value(i(t), &to) {
+                    Ok(v) => v,
+                    // The closure is infallible: park the error for
+                    // `ExecModel::execute` to raise, and yield NULL meanwhile.
+                    Err(e) => {
+                        record_cast_fault(e);
+                        Value::Null
+                    }
+                })
+            }
             Expression::Case {
                 branches,
                 else_expr,
@@ -516,6 +538,10 @@ impl Expression {
                 start,
                 length,
             }),
+            Expression::Cast { input, to } => Ok(Expression::Cast {
+                input: Box::new(input.substitute_params(params)?),
+                to,
+            }),
             Expression::Case {
                 branches,
                 else_expr,
@@ -590,6 +616,10 @@ impl Expression {
                 start,
                 length,
             }),
+            Expression::Cast { input, to } => Ok(Expression::Cast {
+                input: Box::new(input.substitute_subquery_results(values)?),
+                to,
+            }),
             Expression::Case {
                 branches,
                 else_expr,
@@ -661,6 +691,10 @@ impl Expression {
                 input: Box::new(input.substitute_outer_refs(values)?),
                 start,
                 length,
+            }),
+            Expression::Cast { input, to } => Ok(Expression::Cast {
+                input: Box::new(input.substitute_outer_refs(values)?),
+                to,
             }),
             Expression::Case {
                 branches,
@@ -737,6 +771,8 @@ impl Expression {
                     _ => None,
                 }
             }
+            // A cast's type is its target, whatever the input infers to.
+            Expression::Cast { to, .. } => Some(*to),
             // A CASE has a single well-defined type only if the result
             // branches that CARRY a type (and the ELSE, when present) agree on
             // the SAME type — that type is the CASE's type. A bare NULL-literal
@@ -917,6 +953,7 @@ impl std::fmt::Display for Expression {
                 start,
                 length,
             } => write!(f, "SUBSTRING({} FROM {} FOR {})", input, start, length),
+            Expression::Cast { input, to } => write!(f, "CAST({} AS {:?})", input, to),
             // `Predicate` has no `Display`, so we render a compact,
             // deterministic summary rather than the full WHEN/THEN tree:
             // the branch count plus an `, else` marker when an ELSE is
@@ -1131,6 +1168,7 @@ fn expr_contains_correlated(expr: &Expression) -> bool {
             expr_contains_correlated(left) || expr_contains_correlated(right)
         }
         Expression::ExtractYear(arg) => expr_contains_correlated(arg),
+        Expression::Cast { input, .. } => expr_contains_correlated(input),
         Expression::Substring { input, .. } => expr_contains_correlated(input),
         Expression::Case {
             branches,

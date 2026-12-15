@@ -1,0 +1,464 @@
+# SQL-1: CAST(expr AS type) and expr::type between Int32, Int64, Decimal,
+# Varchar/Char, Boolean, Date, Timestamp.
+#
+# PROVENANCE: the expected rows follow PostgreSQL rules for explicit casts
+# (documented in crates/idb-sql/src/sql/ir/cast.rs). Every `query` block was
+# run as a plain SELECT against PostgreSQL 18.6 (a TEMP table with the same
+# rows as `c`): all 44 match, except these presentation differences, which are
+# engine behavior and not errors: this engine's CHAR(n) is not space-padded on
+# output (PostgreSQL pads), and the harness prints a Timestamp as raw
+# microseconds since 1970-01-01 (PostgreSQL prints a date-time). The error
+# statements were not run against PostgreSQL; three refusals are deliberate
+# engine limits where PostgreSQL succeeds: a decimal literal with more than 18
+# fractional digits, TIMESTAMP(p) with p other than 6, and a string length above
+# 65535. Bare DECIMAL is DECIMAL(18,0), and Boolean<->BIGINT is refused at bind
+# time exactly as PostgreSQL refuses it. A cast to VARCHAR(n) cuts at n BYTES (the
+# unit of the column check) where PostgreSQL cuts at n characters, and smallint /
+# int2 is refused (no 16-bit type); neither is in a `query` block here.
+
+statement ok
+CREATE TABLE c (id INT PRIMARY KEY, i INT, b BIGINT, d DECIMAL(12,2), s VARCHAR(32), f BOOLEAN, dt DATE)
+
+# Row 1 is the "ordinary" row, row 2 the negative / false / bad-text row, and
+# row 3 is all NULL (every NULL-input check uses it).
+statement ok
+INSERT INTO c VALUES
+  (1, 7, 5000000000, 2.50, 'abc', true, DATE '1994-01-01'),
+  (2, -7, -1, -2.50, 'abc', false, DATE '1970-01-02'),
+  (3, NULL, NULL, NULL, NULL, NULL, NULL)
+
+statement ok
+ANALYZE TABLE c
+
+# ---- Int32 -> every target ------------------------------------------------
+query I?TI?
+SELECT CAST(i AS BIGINT), CAST(i AS DECIMAL(12,2)), CAST(i AS VARCHAR(10)), CAST(i AS INT), CAST(i AS BOOLEAN) FROM c WHERE id = 1
+----
+7 7.00 7 7 true
+
+# Any nonzero integer is true; zero is false (Postgres int4 -> bool).
+query ??
+SELECT CAST(i AS BOOLEAN), CAST(CAST(0 AS INT) AS BOOLEAN) FROM c WHERE id = 2
+----
+true false
+
+# ---- Int64 -> every target (BIGINT -> BOOLEAN is refused, see below) -------
+query I?T
+SELECT CAST(i AS INT), CAST(b AS DECIMAL(12,2)), CAST(b AS VARCHAR(20)) FROM c WHERE id = 1
+----
+7 5000000000.00 5000000000
+
+# ---- Decimal -> every target; half rounds away from zero -------------------
+query II??T
+SELECT CAST(d AS INT), CAST(d AS BIGINT), CAST(d AS DECIMAL(12,1)), CAST(d AS DECIMAL(5,0)), CAST(d AS VARCHAR(10)) FROM c WHERE id = 1
+----
+3 3 2.5 3 2.50
+
+query II??T
+SELECT CAST(d AS INT), CAST(d AS BIGINT), CAST(d AS DECIMAL(12,1)), CAST(d AS DECIMAL(5,0)), CAST(d AS VARCHAR(10)) FROM c WHERE id = 2
+----
+-3 -3 -2.5 -3 -2.50
+
+# 2.345 -> scale 2 rounds the dropped 5 up (away from zero), -2.345 -> -2.35.
+query ??
+SELECT CAST(2.345 AS DECIMAL(12,2)), CAST(-2.345 AS DECIMAL(12,2)) FROM c WHERE id = 1
+----
+2.35 -2.35
+
+# ---- Varchar/Char -> numbers: surrounding spaces are trimmed ---------------
+query II?
+SELECT CAST('  42 ' AS INT), CAST(' -9000000000' AS BIGINT), CAST(' +1.5 ' AS DECIMAL(12,2)) FROM c WHERE id = 1
+----
+42 -9000000000 1.50
+
+# ---- text -> Boolean: the Postgres spellings --------------------------------
+query ????
+SELECT CAST('Yes' AS BOOLEAN), CAST(' t ' AS BOOLEAN), CAST('OFF' AS BOOLEAN), CAST('0' AS BOOLEAN) FROM c WHERE id = 1
+----
+true true false false
+
+# ---- Boolean -> Int32 and text ----------------------------------------------
+query ITT
+SELECT CAST(f AS INT), CAST(f AS VARCHAR(10)), CAST(f AS CHAR(1)) FROM c WHERE id = 1
+----
+1 true t
+
+query IT
+SELECT CAST(f AS INT), CAST(f AS VARCHAR(10)) FROM c WHERE id = 2
+----
+0 false
+
+# ---- text truncation: an explicit cast to VARCHAR(n) cuts, never errors ----
+query T
+SELECT CAST(12345 AS VARCHAR(3)) FROM c WHERE id = 1
+----
+123
+
+# Bare VARCHAR / TEXT do not truncate.
+query TT
+SELECT CAST(12345 AS VARCHAR), CAST(12345 AS TEXT) FROM c WHERE id = 1
+----
+12345 12345
+
+# ---- Date <-> Timestamp <-> text ---------------------------------------------
+# 1994-01-01 is day 8766; 8766 * 86400 * 10^6 = 757382400000000 microseconds.
+query ?T
+SELECT CAST(dt AS TIMESTAMP), CAST(CAST(dt AS TIMESTAMP) AS VARCHAR(30)) FROM c WHERE id = 1
+----
+757382400000000 1994-01-01 00:00:00
+
+query T
+SELECT CAST(dt AS VARCHAR(10)) FROM c WHERE id = 1
+----
+1994-01-01
+
+# Timestamp -> Date truncates the time of day.
+query T
+SELECT CAST(CAST('1994-01-01 23:59:59.5' AS TIMESTAMP) AS DATE) FROM c WHERE id = 1
+----
+1994-01-01
+
+query T?T
+SELECT CAST(' 1994-12-31 ' AS DATE), CAST('1970-01-01 00:00:01.5' AS TIMESTAMP), CAST(CAST('1970-01-01T00:00:01.5' AS TIMESTAMP) AS VARCHAR(40)) FROM c WHERE id = 1
+----
+1994-12-31 1500000 1970-01-01 00:00:01.5
+
+# ---- same-type casts ----------------------------------------------------------
+query ITT
+SELECT CAST(i AS INT), CAST(s AS VARCHAR(32)), CAST(dt AS DATE) FROM c WHERE id = 1
+----
+7 abc 1994-01-01
+
+# ---- NULL input per target type: NULL out ------------------------------------
+query NNNNNNNNNN
+SELECT CAST(i AS BIGINT), CAST(i AS DECIMAL(12,2)), CAST(i AS VARCHAR(5)), CAST(i AS BOOLEAN), CAST(s AS DATE), CAST(s AS TIMESTAMP), CAST(d AS INT), CAST(f AS INT), CAST(dt AS TIMESTAMP), CAST(s AS CHAR(3)) FROM c WHERE id = 3
+----
+NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+
+# CAST(NULL AS t) is NULL of type t: the typed NULL still compares as UNKNOWN
+# and is accepted wherever type t is.
+query NN
+SELECT CAST(NULL AS INT), NULL::DATE FROM c WHERE id = 1
+----
+NULL NULL
+
+query I
+SELECT id FROM c WHERE CAST(NULL AS BIGINT) IS NULL ORDER BY id
+----
+1
+2
+3
+
+# ---- the :: form ---------------------------------------------------------------
+query IIT?
+SELECT i::BIGINT, '12'::INT, dt::VARCHAR(10), '1994-01-01'::DATE FROM c WHERE id = 1
+----
+7 12 1994-01-01 1994-01-01
+
+# ---- cast inside WHERE ---------------------------------------------------------
+# d = 2.50 rounds to 3; -2.50 to -3; the NULL row is UNKNOWN and dropped.
+query I
+SELECT id FROM c WHERE CAST(d AS INT) = 3 ORDER BY id
+----
+1
+
+query I
+SELECT id FROM c WHERE d::INT < 0 ORDER BY id
+----
+2
+
+query I
+SELECT id FROM c WHERE CAST(i AS VARCHAR(5)) = '7' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM c WHERE CAST(i AS BIGINT) > 0 ORDER BY id
+----
+1
+
+# ---- cast feeding ORDER BY -------------------------------------------------------
+# This binder's ORDER BY and GROUP BY keys are plain columns by design, so a
+# cast reaches them through a derived table. The derived column must carry the
+# cast's TARGET type: x is an Int32 (rounded 3 / -3), and a VARCHAR column
+# sorts as text, not as numbers.
+query II
+SELECT id, x FROM (SELECT id, CAST(d AS INT) FROM c WHERE id < 3) AS t (id, x) ORDER BY x
+----
+2 -3
+1 3
+
+query IT
+SELECT id, x FROM (SELECT id, CAST(i AS VARCHAR(5)) FROM c WHERE id < 3) AS t (id, x) ORDER BY x DESC
+----
+1 7
+2 -7
+
+# ---- cast of an aggregate result, and an aggregate over a cast ----------------
+# SUM(b) = 5000000000 + -1.
+query ?T
+SELECT CAST(SUM(b) AS DECIMAL(12,2)), CAST(COUNT(*) AS VARCHAR(5)) FROM c
+----
+4999999999.00 3
+
+query I
+SELECT MAX(CAST(d AS INT)) FROM c
+----
+3
+
+# ---- run-time errors: never a wrap or a silent truncation ----------------------
+statement error integer out of range
+SELECT CAST(3000000000 AS INT) FROM c WHERE id = 1
+
+statement error integer out of range
+SELECT CAST(b AS INT) FROM c WHERE id = 1
+
+statement error integer out of range
+SELECT CAST('2147483648' AS INT) FROM c WHERE id = 1
+
+statement error bigint out of range
+SELECT CAST('9223372036854775808' AS BIGINT) FROM c WHERE id = 1
+
+statement error integer out of range
+SELECT CAST(CAST(3000000000.4 AS DECIMAL(12,1)) AS INT) FROM c WHERE id = 1
+
+statement error invalid input syntax for type integer
+SELECT CAST('abc' AS INT) FROM c WHERE id = 1
+
+# Row 2's s is 'abc' too, so the error comes from data, not a literal.
+statement error invalid input syntax for type integer
+SELECT CAST(s AS INT) FROM c WHERE id = 2
+
+statement error invalid input syntax for type integer
+SELECT CAST('1.5' AS INT) FROM c WHERE id = 1
+
+statement error invalid input syntax for type numeric
+SELECT CAST('1.2.3' AS DECIMAL(12,2)) FROM c WHERE id = 1
+
+statement error invalid input syntax for type boolean
+SELECT CAST('2' AS BOOLEAN) FROM c WHERE id = 1
+
+statement error invalid DATE literal
+SELECT CAST('1994-02-30' AS DATE) FROM c WHERE id = 1
+
+statement error invalid input syntax for type timestamp
+SELECT CAST('1994-01-01 25:00:00' AS TIMESTAMP) FROM c WHERE id = 1
+
+# 2.50 needs 3 digits at scale 2; DECIMAL(2,2) allows 2.
+statement error numeric field overflow
+SELECT CAST(d AS DECIMAL(2,2)) FROM c WHERE id = 1
+
+# A faulting cast in a filter, and in a DML statement, aborts the statement.
+statement error invalid input syntax for type integer
+SELECT id FROM c WHERE CAST(s AS INT) = 1
+
+statement error invalid input syntax for type integer
+UPDATE c SET i = CAST(s AS INT) WHERE id = 2
+
+query I
+SELECT i FROM c WHERE id = 2
+----
+-7
+
+# ---- pair coverage: every supported (from, to) pair has an in-range value ----
+# From Int32 and Int64 to CHAR(n); BIGINT to INT and BIGINT to BIGINT in range
+# (row 2: b = -1).
+query IITT
+SELECT CAST(b AS INT), CAST(b AS BIGINT), CAST(i AS CHAR(3)), CAST(b AS CHAR(12)) FROM c WHERE id = 2
+----
+-1 -1 -7 -1
+
+query TT
+SELECT CAST(d AS CHAR(8)), CAST(f AS BOOLEAN) FROM c WHERE id = 1
+----
+2.50 true
+
+# From VARCHAR to VARCHAR / CHAR with a value.
+query TT
+SELECT CAST(s AS VARCHAR(2)), CAST(s AS CHAR(5)) FROM c WHERE id = 1
+----
+ab abc
+
+# From CHAR to every target.
+query IIT?
+SELECT CAST(CAST('42' AS CHAR(4)) AS INT), CAST(CAST(' -9000000000' AS CHAR(14)) AS BIGINT), CAST(CAST('1.5' AS CHAR(4)) AS DECIMAL(12,2)), CAST(CAST('yes' AS CHAR(3)) AS BOOLEAN) FROM c WHERE id = 1
+----
+42 -9000000000 1.50 true
+
+query TT?T
+SELECT CAST(CAST('1994-12-31' AS CHAR(10)) AS DATE), CAST(CAST('1970-01-01 00:00:01.5' AS CHAR(23)) AS TIMESTAMP), CAST(CAST('abc' AS CHAR(5)) AS CHAR(2)), CAST(CAST('abc' AS CHAR(5)) AS VARCHAR(10)) FROM c WHERE id = 1
+----
+1994-12-31 1500000 ab abc
+
+# CHAR to VARCHAR drops the padding spaces, as Postgres does.
+query I
+SELECT id FROM c WHERE CAST(CAST('a ' AS CHAR(2)) AS VARCHAR(2)) = 'a' AND id = 1
+----
+1
+
+# From Boolean to Boolean, from Date and Timestamp to every target.
+query ??TT
+SELECT CAST(dt AS TIMESTAMP), CAST(CAST(dt AS TIMESTAMP) AS TIMESTAMP), CAST(dt AS CHAR(10)), CAST(CAST(dt AS TIMESTAMP) AS CHAR(19)) FROM c WHERE id = 1
+----
+757382400000000 757382400000000 1994-01-01 1994-01-01 00:00:00
+
+query T
+SELECT CAST(CAST(dt AS TIMESTAMP) AS DATE) FROM c WHERE id = 1
+----
+1994-01-01
+
+# Integer literals that fit INT cast to BOOLEAN as in Postgres; one outside INT
+# keeps the bind error.
+query ???
+SELECT CAST(0 AS BOOLEAN), CAST(5 AS BOOLEAN), CAST(-1 AS BOOLEAN) FROM c WHERE id = 1
+----
+false true true
+
+statement error cannot cast Int64 to Boolean
+SELECT CAST(3000000000 AS BOOLEAN) FROM c
+
+# A decimal literal with more fractional digits than DECIMAL holds is a bind
+# error, never a panic.
+statement error fractional digits
+SELECT CAST(0.1234567890123456789 AS DECIMAL(18,18)) FROM c
+
+# Explicit TIMESTAMP precision other than 6 and string lengths above 65535 are
+# refused instead of ignored or wrapped.
+statement error TIMESTAMP\(0\) is not supported
+SELECT CAST('1970-01-01 00:00:00.6' AS TIMESTAMP(0)) FROM c
+
+statement error exceeds the maximum
+SELECT CAST('hello' AS VARCHAR(65536)) FROM c
+
+statement error exceeds the maximum
+SELECT CAST('hello' AS CHAR(70000)) FROM c
+
+# A cast of an aggregate result is checked at bind time.
+statement error cannot cast Int64 to Date
+SELECT CAST(SUM(i) AS DATE) FROM c
+
+statement error cannot cast Int64 to Boolean
+SELECT CAST(COUNT(*) AS BOOLEAN) FROM c
+
+# ---- a failing cast writes nothing, even inside an open transaction ----------
+statement ok
+CREATE TABLE w (id INT PRIMARY KEY, s VARCHAR(8))
+
+statement ok
+INSERT INTO w VALUES (1, '1'), (2, 'bad')
+
+statement ok
+BEGIN
+
+statement error invalid input syntax for type integer
+DELETE FROM w WHERE CAST(s AS INT) = 1
+
+statement error invalid input syntax for type integer
+UPDATE w SET s = CAST(CAST(s AS INT) + 1 AS VARCHAR(8))
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, s FROM w ORDER BY id
+----
+1 1
+2 bad
+
+# ---- grouped SELECT shares the plain binder's integer-literal handling --------
+query I?
+SELECT COUNT(*), CAST(0 AS BOOLEAN) FROM c
+----
+3 false
+
+# ---- Postgres spellings of the supported types ---------------------------------
+query ITI
+SELECT id::int4, CAST(id AS CHARACTER VARYING(12)), id::int8 FROM c WHERE id = 1
+----
+1 1 1
+
+query ??T
+SELECT CAST(1.5 AS numeric(5,1)), 1::bool, CAST('abc' AS CHARACTER(2)) FROM c WHERE id = 1
+----
+1.5 true ab
+
+statement error 16-bit
+SELECT id::smallint FROM c
+
+# ---- text to DECIMAL rounds extra fraction digits, half away from zero ---------
+query ??
+SELECT CAST('1.2500000000000000000000000000000000000' AS DECIMAL(10,2)), CAST('-1.2550000000000000000000000000000000000' AS DECIMAL(10,2)) FROM c WHERE id = 1
+----
+1.25 -1.26
+
+# ---- unsupported pairs: refused at bind time, naming both types ----------------
+statement error cannot cast Boolean to Int64
+SELECT CAST(f AS BIGINT) FROM c
+
+statement error cannot cast Int64 to Boolean
+SELECT CAST(b AS BOOLEAN) FROM c
+
+statement error cannot cast Int32 to Date
+SELECT CAST(i AS DATE) FROM c
+
+statement error cannot cast Date to Int32
+SELECT dt::INT FROM c
+
+statement error cannot cast Date to Boolean
+SELECT CAST(dt AS BOOLEAN) FROM c
+
+statement error cannot cast Decimal
+SELECT CAST(d AS TIMESTAMP) FROM c
+
+statement error unsupported
+SELECT CAST(i AS FLOAT) FROM c
+
+statement error TRY_CAST|TryCast
+SELECT TRY_CAST(s AS INT) FROM c
+
+# Review round 3: leading zeros do not use up the digit cap (Postgres 18.6: 2),
+# and a declared length above 65535 is refused in CREATE TABLE too.
+query ??
+SELECT CAST('000000000000000000000000000000000001.5' AS DECIMAL(10,0)), CAST('000' AS DECIMAL(5,2)) FROM c WHERE id = 1
+----
+2 0.00
+
+statement error exceeds the maximum of 65535
+CREATE TABLE too_long (id INT PRIMARY KEY, s CHARACTER VARYING(65537))
+
+# Review round 5: a FORMAT clause is refused, never ignored.
+statement error FORMAT is not supported
+SELECT CAST('2024-02-03' AS DATE FORMAT 'YYYY-DD-MM') FROM c WHERE id = 1
+
+
+# Review round 8: a cast over arithmetic in a grouped query aligns the integer
+# literal with the column, as the plain binder does (Postgres: 7 1 8).
+statement ok
+CREATE TABLE g8 (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO g8 VALUES (7)
+
+query III
+SELECT id, COUNT(*), CAST(id + 1 AS BIGINT) FROM g8 GROUP BY id
+----
+7 1 8
+
+# Review round 9: the cast's target type does not hide an operand that cannot
+# be typed. Without a cast `price + tax` is refused; with one it was NULL.
+statement ok
+CREATE TABLE invoice (id INT PRIMARY KEY, price DECIMAL(10,2), tax DECIMAL(10,1))
+
+statement ok
+INSERT INTO invoice VALUES (1, 2.50, 0.5)
+
+statement error cannot infer the type of the CAST operand
+SELECT CAST(price + tax AS DECIMAL(10,2)) FROM invoice
+
+statement error cannot infer the type of the CAST operand
+SELECT id, COUNT(*), CAST(MAX(price) + MAX(tax) AS DECIMAL(10,2)) FROM invoice GROUP BY id
+
+# Review round 10: only ASCII whitespace is trimmed; a nonbreaking space
+# (U+00A0) after the digits is malformed input, as in Postgres.
+statement error invalid input
+SELECT CAST('42 ' AS INT) FROM invoice

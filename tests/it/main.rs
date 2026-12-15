@@ -34,6 +34,7 @@ mod btree_scan_test;
 mod btree_tombstone_test;
 mod buffer_pool_integration;
 mod buffer_pool_manager_test;
+mod cast_equivalence_test;
 mod catalog_index_engine_test;
 mod catalog_table_test;
 mod checkpoint_prune_test;

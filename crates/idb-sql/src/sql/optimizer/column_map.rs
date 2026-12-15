@@ -160,6 +160,10 @@ impl ColumnRemap {
                 start,
                 length,
             },
+            Expression::Cast { input, to } => Expression::Cast {
+                input: Box::new(self.apply_expression(*input)),
+                to,
+            },
             // Remap columns inside BOTH the branch conditions (via
             // `apply_predicate`) and the branch/else results.
             Expression::Case {

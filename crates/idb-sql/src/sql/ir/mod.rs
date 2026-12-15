@@ -8,6 +8,7 @@
 //!   - [`physical`] — `PhysOp`: the model-neutral physical plan IR a
 //!     planner emits and an `ExecutionModel` compiles to a runnable tree.
 
+pub mod cast;
 pub mod expr;
 pub mod logical;
 pub mod physical;

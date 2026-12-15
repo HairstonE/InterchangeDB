@@ -491,13 +491,16 @@ impl ExecutionModel for Push {
         E: StorageEngine + 'static,
         CatE: StorageEngine,
     {
-        let rows = Rc::new(RefCell::new(Vec::new()));
-        let collector = Box::new(Collector { rows: rows.clone() });
-        let (mut source, schema) =
-            build_push(plan, collector, engine, catalog, subqueries, correlated)?;
-        source.run()?;
-        let collected = rows.borrow().clone();
-        Ok((schema, collected))
+        let result = (|| {
+            let rows = Rc::new(RefCell::new(Vec::new()));
+            let collector = Box::new(Collector { rows: rows.clone() });
+            let (mut source, schema) =
+                build_push(plan, collector, engine, catalog, subqueries, correlated)?;
+            source.run()?;
+            let collected = rows.borrow().clone();
+            Ok((schema, collected))
+        })();
+        super::model::raise_cast_fault(result)
     }
 
     fn name(&self) -> &'static str {

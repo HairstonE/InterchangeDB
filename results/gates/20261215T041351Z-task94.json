@@ -1,0 +1,214 @@
+{
+  "task": 94,
+  "message": "SQL-5: string_agg with ORDER BY, bool_and, bool_or",
+  "parent": "82b084bd51022dd22ab2263fd6ef32a3aaa265d0",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/operators/hash_aggregate.rs",
+    "crates/idb-sql/src/execution/push.rs",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/ir/logical.rs",
+    "crates/idb-sql/src/sql/ir/physical.rs",
+    "crates/idb-sql/src/sql/optimizer/selinger.rs",
+    "tests/it/aggregates_more_equivalence_test.rs",
+    "tests/it/main.rs",
+    "tests/it/slt.rs",
+    "tests/slt/aggregates_more.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 423.8,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.0,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 18.0,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 264.8,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 341.7,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 36.4,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "pass",
+      "seconds": 490.2,
+      "command": "python3 scripts/factory/perf.py --base HEAD --head WORKTREE"
+    }
+  ],
+  "seconds_total": 1575.9,
+  "started_at": "2026-12-15T04:13:51Z",
+  "finished_at": "2026-12-15T04:40:07Z",
+  "diff_stat": {
+    "files": 11,
+    "insertions": 1032,
+    "deletions": 50
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T04:00:59+00:00",
+      "to": "2026-12-15T04:40:07+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 46,
+          "output": 11289,
+          "cache_write_5m": 0,
+          "cache_write_1h": 19405,
+          "cache_read": 2386563,
+          "responses": 18,
+          "usd": 1.2397206
+        }
+      },
+      "usd": 1.2397206
+    },
+    "droid": {
+      "runs": 3,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 115926,
+          "output": 40414,
+          "cache_write_5m": 249178,
+          "cache_write_1h": 0,
+          "cache_read": 2922284,
+          "runs": 3,
+          "factory_credits": 763146,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 763146
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 1.2397206,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/execution/operators/hash_aggregate.rs",
+        "line": 276,
+        "summary": "The string_agg character limit is counted against insertion order (first-inserted entry's delimiter excluded) but the emitted string excludes the sorted-first entry's delimiter, so with per-row varying delimiters the counted length can disagree with the output length near the 65535 boundary.",
+        "failure_scenario": "string_agg(s, d ORDER BY k) where rows have different one-character delimiters and the concatenation lands within one character of 65535: e.g. the first-inserted row has delimiter '' and the sorted-first row has delimiter ','; counted chars = 65536 while the actual output would be 65535, so the query is refused with 'result is longer than 65535 characters' although the true result is exactly at the allowed limit (conversely the finish() check still catches genuine over-limit output). Round-1 ruling explicitly classifies 'which exact query hits the limit, in which order the limit is counted' as a note."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/execution/operators/hash_aggregate.rs",
+        "line": 323,
+        "summary": "The final length check in finish() fires only when both byte length and character count exceed 65535, so a result of up to 65535 multi-byte characters (well over 65535 bytes) is returned as Varchar(65535).",
+        "failure_scenario": "string_agg over values containing multi-byte UTF-8 whose total is 40000 characters / 120000 bytes: push() counts characters only, and finish()'s `out.len() > MAX && out.chars().count() > MAX` conjunction does not fire, so an over-65535-byte string is returned. This mirrors the existing scalar-function convention (function.rs:548 uses the same conjunction), so it is consistent with engine behavior rather than a new wrong answer; recorded so it can become its own task."
+      }
+    ],
+    "droid_file": "results/droid/20261215T041351Z-task94-review.json",
+    "factory_credits": 341522
+  },
+  "perf": {
+    "base_ms": 41.875294000000004,
+    "head_ms": 41.019161,
+    "percent": -2.0444823623208634,
+    "pairs": 5,
+    "verdict": "pass",
+    "warn_percent": 5.0,
+    "workloads": {
+      "a": {
+        "frames": 100,
+        "summary": {
+          "base": {
+            "frame_ms_p50": {
+              "median": 41.875294000000004,
+              "run_median_min": 41.234610999999994,
+              "run_median_max": 42.3503
+            },
+            "frames_per_second": {
+              "median": 21.084319775744078,
+              "run_median_min": 20.120143043971872,
+              "run_median_max": 21.288111621132465
+            }
+          },
+          "head": {
+            "frame_ms_p50": {
+              "median": 41.019161,
+              "run_median_min": 40.708332999999996,
+              "run_median_max": 41.618514000000005
+            },
+            "frames_per_second": {
+              "median": 21.44795241730234,
+              "run_median_min": 20.39185561953977,
+              "run_median_max": 21.643571305560656
+            }
+          }
+        },
+        "slowdown_percent": -2.0444823623208634,
+        "verdict": "pass"
+      },
+      "b": {
+        "verdict": "not_measured",
+        "reason": "base does not support --workload"
+      }
+    },
+    "fail_percent": 10.0
+  },
+  "batch": {
+    "tasks": [
+      94
+    ],
+    "tested_tree": "10c9f33dcb472337eb8ca766b50de37058ad6747",
+    "position": 1
+  }
+}

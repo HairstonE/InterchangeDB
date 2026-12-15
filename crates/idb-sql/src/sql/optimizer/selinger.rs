@@ -613,6 +613,20 @@ pub(crate) fn remap_aggregate(spec: AggregateSpec, remap: &ColumnRemap) -> Aggre
         AggregateSpec::Min(e) => AggregateSpec::Min(remap.apply_expression(e)),
         AggregateSpec::Max(e) => AggregateSpec::Max(remap.apply_expression(e)),
         AggregateSpec::Avg(e) => AggregateSpec::Avg(remap.apply_expression(e)),
+        AggregateSpec::BoolAnd(e) => AggregateSpec::BoolAnd(remap.apply_expression(e)),
+        AggregateSpec::BoolOr(e) => AggregateSpec::BoolOr(remap.apply_expression(e)),
+        AggregateSpec::StringAgg {
+            arg,
+            delimiter,
+            order_by,
+        } => AggregateSpec::StringAgg {
+            arg: remap.apply_expression(arg),
+            delimiter: remap.apply_expression(delimiter),
+            order_by: order_by
+                .into_iter()
+                .map(|(key, dir)| (remap.apply_expression(key), dir))
+                .collect(),
+        },
     }
 }
 

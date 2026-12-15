@@ -1,7 +1,7 @@
 //! `HashAggregate` — aggregation operator, whole-table or GROUP BY.
 //!
 //! Computes a fixed list of aggregates (`COUNT`, `SUM`, `MIN`, `MAX`,
-//! `AVG`) over the child's full output. With `group_by` empty it emits
+//! `AVG`, `string_agg`, `bool_and`, `bool_or`) over the child's full output. With `group_by` empty it emits
 //! exactly one row of aggregate results (even on empty input — SQL's
 //! whole-table rule). With `group_by` columns it buckets rows by key in
 //! a `HashMap<Vec<Value>, Vec<AggState>>` and emits one row per group —
@@ -36,12 +36,57 @@ use crate::catalog::{Schema, TableId};
 use crate::common::{Error, Result};
 use crate::execution::{Executor, Tuple};
 use crate::sql::ir::expr::Expression;
-use crate::sql::ir::logical::AggregateSpec;
+use crate::sql::ir::function::STRING_CHARS_MAX;
+use crate::sql::ir::logical::{AggregateSpec, OrderDir};
 use crate::types::{ColumnType, Decimal, Value};
 
 /// A per-row argument evaluator, compiled once from an aggregate's
 /// argument `Expression`. `COUNT(*)` has none.
 pub(crate) type ArgEvaluator = Box<dyn Fn(&Tuple) -> Value + Send>;
+
+/// The compiled per-row evaluators of a list of aggregates, parallel to it:
+/// each aggregate's argument (`None` for `COUNT(*)`) and its extra
+/// expressions (`string_agg`'s delimiter and ORDER BY keys). Compiled once at
+/// construction so the hot loop just calls closures.
+pub(crate) struct AggArgs {
+    main: Vec<Option<ArgEvaluator>>,
+    extra: Vec<Vec<ArgEvaluator>>,
+}
+
+impl AggArgs {
+    pub(crate) fn new(aggregates: &[AggregateFn]) -> Self {
+        Self {
+            main: aggregates
+                .iter()
+                .map(|a| a.arg().cloned().map(Expression::compile))
+                .collect(),
+            extra: aggregates
+                .iter()
+                .map(|a| {
+                    a.extra_args()
+                        .into_iter()
+                        .map(|e| Expression::compile(e.clone()))
+                        .collect()
+                })
+                .collect(),
+        }
+    }
+
+    /// Fold one input row into every aggregate's state.
+    pub(crate) fn fold(
+        &self,
+        aggregates: &[AggregateFn],
+        states: &mut [AggState],
+        row: &Tuple,
+    ) -> Result<()> {
+        for (k, (agg, state)) in aggregates.iter().zip(states.iter_mut()).enumerate() {
+            let value = self.main[k].as_ref().map(|f| f(row));
+            let extra: Vec<Value> = self.extra[k].iter().map(|f| f(row)).collect();
+            update_state(agg, state, value, extra)?;
+        }
+        Ok(())
+    }
+}
 
 /// A single aggregate function applied to an argument expression (or the
 /// entire row, for `COUNT(*)`). H2a: the argument is any `Expression`,
@@ -64,6 +109,17 @@ pub enum AggregateFn {
     Max(Expression),
     /// `AVG(expr)` — sum / count of non-NULL values. NULL on empty input.
     Avg(Expression),
+    /// `string_agg(arg, delimiter [ORDER BY keys])` — text values joined by
+    /// their row's delimiter. NULL values are skipped; empty group is NULL.
+    StringAgg {
+        arg: Expression,
+        delimiter: Expression,
+        order_by: Vec<(Expression, OrderDir)>,
+    },
+    /// `bool_and(expr)` — true when every non-NULL value is true.
+    BoolAnd(Expression),
+    /// `bool_or(expr)` — true when any non-NULL value is true.
+    BoolOr(Expression),
 }
 
 impl AggregateFn {
@@ -76,7 +132,25 @@ impl AggregateFn {
             | AggregateFn::Sum(e)
             | AggregateFn::Min(e)
             | AggregateFn::Max(e)
-            | AggregateFn::Avg(e) => Some(e),
+            | AggregateFn::Avg(e)
+            | AggregateFn::BoolAnd(e)
+            | AggregateFn::BoolOr(e)
+            | AggregateFn::StringAgg { arg: e, .. } => Some(e),
+        }
+    }
+
+    /// The expressions evaluated per row besides `arg`: for `string_agg`
+    /// the delimiter, then the ORDER BY keys; none for the others.
+    fn extra_args(&self) -> Vec<&Expression> {
+        match self {
+            AggregateFn::StringAgg {
+                delimiter,
+                order_by,
+                ..
+            } => std::iter::once(delimiter)
+                .chain(order_by.iter().map(|(key, _)| key))
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -90,6 +164,9 @@ impl AggregateFn {
             AggregateFn::Min(_) => "MIN",
             AggregateFn::Max(_) => "MAX",
             AggregateFn::Avg(_) => "AVG",
+            AggregateFn::StringAgg { .. } => "string_agg",
+            AggregateFn::BoolAnd(_) => "bool_and",
+            AggregateFn::BoolOr(_) => "bool_or",
         }
     }
 }
@@ -127,6 +204,17 @@ fn spec_of(agg: &AggregateFn) -> AggregateSpec {
         AggregateFn::Min(e) => AggregateSpec::Min(e.clone()),
         AggregateFn::Max(e) => AggregateSpec::Max(e.clone()),
         AggregateFn::Avg(e) => AggregateSpec::Avg(e.clone()),
+        AggregateFn::BoolAnd(e) => AggregateSpec::BoolAnd(e.clone()),
+        AggregateFn::BoolOr(e) => AggregateSpec::BoolOr(e.clone()),
+        AggregateFn::StringAgg {
+            arg,
+            delimiter,
+            order_by,
+        } => AggregateSpec::StringAgg {
+            arg: arg.clone(),
+            delimiter: delimiter.clone(),
+            order_by: order_by.clone(),
+        },
     }
 }
 
@@ -152,6 +240,102 @@ pub(crate) enum AggState {
         sum: Option<Decimal>,
         count: u64,
     },
+    /// `bool_and` / `bool_or`. None until the first non-NULL value.
+    Bool(Option<bool>),
+    /// `string_agg`: the values of the group, joined when it is finished.
+    StringAgg(StringAggState),
+}
+
+/// One `string_agg` input: its ORDER BY key values, the delimiter that goes
+/// before it, and the text.
+struct StringAggEntry {
+    keys: Vec<Value>,
+    delimiter: String,
+    text: String,
+}
+
+/// The values of one `string_agg` group. Memory is the group's values: with
+/// ORDER BY they must all be held until the group is finished, and without it
+/// they are held too, so one code path serves both. Bounded: the characters
+/// held (texts, plus the delimiters of all entries but the first) and the
+/// number of entries are each capped at `STRING_CHARS_MAX`, so one group
+/// holds at most about a VARCHAR of text however many rows feed it.
+#[derive(Default)]
+pub(crate) struct StringAggState {
+    entries: Vec<StringAggEntry>,
+    chars: usize,
+}
+
+fn string_agg_too_long() -> Error {
+    Error::SqlParse(format!(
+        "function string_agg: result is longer than {STRING_CHARS_MAX} characters"
+    ))
+}
+
+impl StringAggState {
+    fn push(&mut self, entry: StringAggEntry) -> Result<()> {
+        // The first entry's delimiter is never printed, so it is not counted.
+        let delimiter_chars = if self.entries.is_empty() {
+            0
+        } else {
+            entry.delimiter.chars().count()
+        };
+        self.chars += entry.text.chars().count() + delimiter_chars;
+        if self.chars > STRING_CHARS_MAX || self.entries.len() >= STRING_CHARS_MAX {
+            return Err(string_agg_too_long());
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Sort by the ORDER BY keys, join, and check the exact length. Ties on
+    /// every key fall back to the text, then the delimiter, so equal inputs give equal output
+    /// whatever order the planner delivered the rows in.
+    fn finish(mut self, order_by: &[(Expression, OrderDir)]) -> Result<Value> {
+        if self.entries.is_empty() {
+            return Ok(Value::Null);
+        }
+        if !order_by.is_empty() {
+            self.entries.sort_by(|a, b| {
+                for (i, (_, dir)) in order_by.iter().enumerate() {
+                    let ord = compare_keys_nulls_largest(&a.keys[i], &b.keys[i]);
+                    let ord = if *dir == OrderDir::Desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.text
+                    .cmp(&b.text)
+                    .then_with(|| a.delimiter.cmp(&b.delimiter))
+            });
+        }
+        let mut out = String::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            if i > 0 {
+                out.push_str(&entry.delimiter);
+            }
+            out.push_str(&entry.text);
+        }
+        if out.len() > STRING_CHARS_MAX && out.chars().count() > STRING_CHARS_MAX {
+            return Err(string_agg_too_long());
+        }
+        Ok(Value::Varchar(out))
+    }
+}
+
+/// Postgres' ORDER BY default: NULL sorts after every value ascending (so a
+/// DESC key puts NULL first).
+fn compare_keys_nulls_largest(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (matches!(a, Value::Null), matches!(b, Value::Null)) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.compare_sql(b).unwrap_or(std::cmp::Ordering::Equal),
+    }
 }
 
 impl AggState {
@@ -160,6 +344,8 @@ impl AggState {
             AggregateFn::CountStar | AggregateFn::Count(_) => Ok(AggState::Count(0)),
             AggregateFn::CountDistinct(_) => Ok(AggState::DistinctSet(HashSet::new())),
             AggregateFn::Min(_) | AggregateFn::Max(_) => Ok(AggState::MinMaxValue(None)),
+            AggregateFn::BoolAnd(_) | AggregateFn::BoolOr(_) => Ok(AggState::Bool(None)),
+            AggregateFn::StringAgg { .. } => Ok(AggState::StringAgg(StringAggState::default())),
             // The numeric accumulator must match the argument's inferred
             // type, not a bare column type — the argument may be arithmetic.
             AggregateFn::Sum(_) => {
@@ -213,10 +399,7 @@ pub struct HashAggregate {
     child: Box<dyn Executor>,
     group_by: Vec<usize>,
     aggregates: Vec<AggregateFn>,
-    /// Compiled per-row argument evaluators, parallel to `aggregates`
-    /// (`None` for `COUNT(*)`). Compiled once at construction so the
-    /// hot loop just calls closures.
-    args: Vec<Option<ArgEvaluator>>,
+    args: AggArgs,
     /// `None` until first `next()` computes; then the buffered output rows.
     output: Option<std::vec::IntoIter<Tuple>>,
     /// Most distinct groups held; `MAX_GROUP_COUNT` unless a test lowers it.
@@ -243,10 +426,7 @@ impl HashAggregate {
             &group_by,
             &aggregates,
         )?);
-        let args: Vec<Option<ArgEvaluator>> = aggregates
-            .iter()
-            .map(|a| a.arg().cloned().map(Expression::compile))
-            .collect();
+        let args = AggArgs::new(&aggregates);
         Ok(Self {
             schema,
             child,
@@ -277,10 +457,7 @@ impl HashAggregate {
         let mut states = self.new_states(&input_schema)?;
 
         while let Some(row) = self.child.next()? {
-            for (k, (agg, state)) in self.aggregates.iter().zip(states.iter_mut()).enumerate() {
-                let value = self.args[k].as_ref().map(|f| f(&row));
-                update_state(agg, state, value)?;
-            }
+            self.args.fold(&self.aggregates, &mut states, &row)?;
         }
 
         let mut output = Vec::with_capacity(states.len());
@@ -306,10 +483,7 @@ impl HashAggregate {
                     v.insert(self.new_states(&input_schema)?)
                 }
             };
-            for (k, (agg, state)) in self.aggregates.iter().zip(states.iter_mut()).enumerate() {
-                let value = self.args[k].as_ref().map(|f| f(&row));
-                update_state(agg, state, value)?;
-            }
+            self.args.fold(&self.aggregates, states, &row)?;
         }
 
         let mut keyed: Vec<(Vec<Value>, Vec<AggState>)> = groups.into_iter().collect();
@@ -363,6 +537,9 @@ impl Executor for HashAggregate {
             AggregateFn::Min(arg) => format!("MIN({arg})"),
             AggregateFn::Max(arg) => format!("MAX({arg})"),
             AggregateFn::Avg(arg) => format!("AVG({arg})"),
+            AggregateFn::BoolAnd(_) | AggregateFn::BoolOr(_) | AggregateFn::StringAgg { .. } => {
+                crate::sql::ir::physical::agg_label(&spec_of(a))
+            }
         }));
         let mut out = format!("{}HashAggregate[{}]\n", pad, labels.join(", "));
         out.push_str(&self.child.explain(indent + 1));
@@ -418,6 +595,7 @@ pub(crate) fn update_state(
     agg: &AggregateFn,
     state: &mut AggState,
     arg_value: Option<Value>,
+    extra: Vec<Value>,
 ) -> Result<()> {
     match (agg, state) {
         (AggregateFn::CountStar, AggState::Count(c)) => {
@@ -539,6 +717,57 @@ pub(crate) fn update_state(
             }
             Ok(())
         }
+        (AggregateFn::BoolAnd(_) | AggregateFn::BoolOr(_), AggState::Bool(acc)) => {
+            match arg_value {
+                Some(Value::Boolean(b)) => {
+                    let is_and = matches!(agg, AggregateFn::BoolAnd(_));
+                    *acc = Some(match *acc {
+                        None => b,
+                        Some(prev) if is_and => prev && b,
+                        Some(prev) => prev || b,
+                    });
+                }
+                Some(Value::Null) | None => {}
+                Some(other) => {
+                    return Err(Error::SqlParse(format!(
+                        "{} expected boolean, got {:?}",
+                        agg.label(),
+                        other
+                    )));
+                }
+            }
+            Ok(())
+        }
+        (AggregateFn::StringAgg { .. }, AggState::StringAgg(acc)) => {
+            let text = match arg_value {
+                Some(Value::Varchar(t) | Value::Char(t)) => t,
+                // A NULL value adds nothing, not even its delimiter.
+                Some(Value::Null) | None => return Ok(()),
+                Some(other) => {
+                    return Err(Error::SqlParse(format!(
+                        "string_agg expected text, got {:?}",
+                        other
+                    )));
+                }
+            };
+            let mut extra = extra.into_iter();
+            // A NULL delimiter joins with nothing, as in Postgres.
+            let delimiter = match extra.next() {
+                Some(Value::Varchar(d) | Value::Char(d)) => d,
+                Some(Value::Null) => String::new(),
+                other => {
+                    return Err(Error::SqlParse(format!(
+                        "string_agg delimiter expected text, got {:?}",
+                        other
+                    )));
+                }
+            };
+            acc.push(StringAggEntry {
+                keys: extra.collect(),
+                delimiter,
+                text,
+            })
+        }
         _ => unreachable!("agg/state mismatch — constructed in lockstep"),
     }
 }
@@ -618,6 +847,12 @@ pub(crate) fn finalize_state(agg: &AggregateFn, state: AggState) -> Result<Value
                 Value::Decimal(Decimal::from_i64_with_scale(mantissa as i64, d.scale()))
             }
         }
+        (AggregateFn::BoolAnd(_) | AggregateFn::BoolOr(_), AggState::Bool(acc)) => {
+            acc.map_or(Value::Null, Value::Boolean)
+        }
+        (AggregateFn::StringAgg { order_by, .. }, AggState::StringAgg(acc)) => {
+            acc.finish(order_by)?
+        }
         _ => unreachable!("finalize agg/state mismatch"),
     })
 }
@@ -642,5 +877,39 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
             debug_assert!(false, "MIN/MAX: incomparable values {:?} vs {:?}", a, b);
             std::cmp::Ordering::Equal
         }
+    }
+}
+
+#[cfg(test)]
+mod string_agg_tests {
+    use super::*;
+
+    fn entry(text: &str) -> StringAggEntry {
+        StringAggEntry {
+            keys: Vec::new(),
+            delimiter: String::new(),
+            text: text.into(),
+        }
+    }
+
+    /// Empty values add no characters, so only the entry count bounds them:
+    /// the group stops at STRING_CHARS_MAX entries with the length error.
+    #[test]
+    fn many_empty_values_stop_at_the_entry_limit() {
+        let mut state = StringAggState::default();
+        for _ in 0..STRING_CHARS_MAX {
+            state.push(entry("")).unwrap();
+        }
+        let err = state.push(entry("")).unwrap_err();
+        assert!(err.to_string().contains("longer than 65535 characters"));
+    }
+
+    /// The text of the entry that crosses the limit is refused, not stored.
+    #[test]
+    fn the_character_limit_is_checked_while_accumulating() {
+        let mut state = StringAggState::default();
+        state.push(entry(&"x".repeat(STRING_CHARS_MAX))).unwrap();
+        assert!(state.push(entry("y")).is_err());
+        assert_eq!(state.entries.len(), 1);
     }
 }

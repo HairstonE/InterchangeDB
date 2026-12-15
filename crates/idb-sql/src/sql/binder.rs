@@ -1963,7 +1963,7 @@ fn expr_contains_aggregate(e: &AstExpr) -> bool {
 fn is_aggregate_name(name: &str) -> bool {
     matches!(
         name.to_uppercase().as_str(),
-        "COUNT" | "SUM" | "MIN" | "MAX" | "AVG"
+        "COUNT" | "SUM" | "MIN" | "MAX" | "AVG" | "STRING_AGG" | "BOOL_AND" | "BOOL_OR"
     )
 }
 
@@ -2129,13 +2129,13 @@ fn bind_aggregate_function<E: StorageEngine>(
     binder: &Binder<E>,
 ) -> Result<AggregateSpec> {
     let name = object_name_to_string(&func.name).to_uppercase();
-    let (args, distinct) = match &func.args {
+    let (args, distinct, clauses) = match &func.args {
         ast::FunctionArguments::List(list) => {
             let distinct = matches!(
                 list.duplicate_treatment,
                 Some(ast::DuplicateTreatment::Distinct)
             );
-            (&list.args, distinct)
+            (&list.args, distinct, &list.clauses)
         }
         ast::FunctionArguments::None => {
             return Err(Error::SqlParse(format!(
@@ -2165,7 +2165,40 @@ fn bind_aggregate_function<E: StorageEngine>(
         )));
     }
 
+    if !func.within_group.is_empty() {
+        return Err(Error::SqlParse(format!(
+            "binder: WITHIN GROUP on '{}' not supported",
+            name
+        )));
+    }
+
     match name.as_str() {
+        "STRING_AGG" => bind_string_agg(scope, args, distinct, clauses, binder),
+        "BOOL_AND" | "BOOL_OR" => {
+            // Refuse what is not read: an ORDER BY inside the call cannot
+            // change the answer, but its expression must not go unbound.
+            if !clauses.is_empty() {
+                return Err(Error::SqlParse(format!(
+                    "{name}: ORDER BY and other clauses inside the call are not supported"
+                )));
+            }
+            if distinct {
+                return Err(Error::SqlParse(format!(
+                    "{name}(DISTINCT ...) not supported"
+                )));
+            }
+            let [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))] = args.as_slice() else {
+                return Err(Error::SqlParse(format!(
+                    "{name} takes exactly one boolean argument"
+                )));
+            };
+            let arg = bind_expression(scope, e.clone(), binder)?;
+            Ok(if name == "BOOL_AND" {
+                AggregateSpec::BoolAnd(arg)
+            } else {
+                AggregateSpec::BoolOr(arg)
+            })
+        }
         "COUNT" => {
             if args.len() != 1 {
                 return Err(Error::SqlParse(
@@ -2226,6 +2259,56 @@ fn bind_aggregate_function<E: StorageEngine>(
             other
         ))),
     }
+}
+
+/// `string_agg(value, delimiter [ORDER BY key [ASC|DESC], ...])`. The ORDER
+/// BY keys are ordinary expressions over the input row. `DISTINCT`, NULLS
+/// FIRST/LAST and any other clause (LIMIT, ON OVERFLOW) are refused.
+fn bind_string_agg<E: StorageEngine>(
+    scope: &Scope,
+    args: &[ast::FunctionArg],
+    distinct: bool,
+    clauses: &[ast::FunctionArgumentClause],
+    binder: &Binder<E>,
+) -> Result<AggregateSpec> {
+    if distinct {
+        return Err(Error::SqlParse(
+            "binder: string_agg(DISTINCT ...) is not supported".into(),
+        ));
+    }
+    let [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value)), ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(delimiter))] =
+        args
+    else {
+        return Err(Error::SqlParse(
+            "string_agg takes exactly two arguments: a value and a delimiter".into(),
+        ));
+    };
+    let mut order_by = Vec::new();
+    for clause in clauses {
+        let ast::FunctionArgumentClause::OrderBy(keys) = clause else {
+            return Err(Error::SqlParse(format!(
+                "binder: string_agg clause not supported: {clause}"
+            )));
+        };
+        for key in keys {
+            if key.nulls_first.is_some() {
+                return Err(Error::SqlParse(
+                    "binder: NULLS FIRST/LAST inside string_agg is not supported".into(),
+                ));
+            }
+            let dir = if key.asc == Some(false) {
+                OrderDir::Desc
+            } else {
+                OrderDir::Asc
+            };
+            order_by.push((bind_expression(scope, key.expr.clone(), binder)?, dir));
+        }
+    }
+    Ok(AggregateSpec::StringAgg {
+        arg: bind_expression(scope, value.clone(), binder)?,
+        delimiter: bind_expression(scope, delimiter.clone(), binder)?,
+        order_by,
+    })
 }
 
 /// Resolve an AST expression that must be a plain column reference to a
@@ -4282,19 +4365,30 @@ fn group_over_derived(
         }
         let mut func = func.clone();
         if let ast::FunctionArguments::List(list) = &mut func.args {
+            // The arguments, and the keys of an ORDER BY inside the call
+            // (`string_agg(x, ',' ORDER BY y)`), all read the derived table.
+            let mut operands: Vec<&mut AstExpr> = Vec::new();
             for arg in &mut list.args {
                 if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) = arg {
-                    let name = match args.iter().find(|(a, _)| a == x) {
-                        Some((_, name)) => name.clone(),
-                        None => {
-                            let name = unique_name(&mut used, None, "$a");
-                            inner_items.push(select_item(x.clone(), &name));
-                            args.push((x.clone(), name.clone()));
-                            name
-                        }
-                    };
-                    *x = ast_ident(&name);
+                    operands.push(x);
                 }
+            }
+            for clause in &mut list.clauses {
+                if let ast::FunctionArgumentClause::OrderBy(keys) = clause {
+                    operands.extend(keys.iter_mut().map(|key| &mut key.expr));
+                }
+            }
+            for x in operands {
+                let name = match args.iter().find(|(a, _)| a == x) {
+                    Some((_, name)) => name.clone(),
+                    None => {
+                        let name = unique_name(&mut used, None, "$a");
+                        inner_items.push(select_item(x.clone(), &name));
+                        args.push((x.clone(), name.clone()));
+                        name
+                    }
+                };
+                *x = ast_ident(&name);
             }
         }
         Some(AstExpr::Function(func))

@@ -350,6 +350,17 @@ pub(crate) fn translate_aggregate_spec(spec: AggregateSpec) -> AggregateFn {
         AggregateSpec::Min(arg) => AggregateFn::Min(arg),
         AggregateSpec::Max(arg) => AggregateFn::Max(arg),
         AggregateSpec::Avg(arg) => AggregateFn::Avg(arg),
+        AggregateSpec::BoolAnd(arg) => AggregateFn::BoolAnd(arg),
+        AggregateSpec::BoolOr(arg) => AggregateFn::BoolOr(arg),
+        AggregateSpec::StringAgg {
+            arg,
+            delimiter,
+            order_by,
+        } => AggregateFn::StringAgg {
+            arg,
+            delimiter,
+            order_by,
+        },
     }
 }
 

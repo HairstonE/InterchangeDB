@@ -333,7 +333,7 @@ impl PhysOp {
 /// Aggregate label for EXPLAIN, mirroring `HashAggregate`'s operator
 /// labels. Args render through `Expression::Display`, whose `Column(i) →
 /// c{i}` renders a column-only arg as `SUM(c3)`, not the ambiguous `SUM(3)`.
-fn agg_label(spec: &AggregateSpec) -> String {
+pub(crate) fn agg_label(spec: &AggregateSpec) -> String {
     match spec {
         AggregateSpec::CountStar => "COUNT(*)".to_string(),
         AggregateSpec::Count {
@@ -348,6 +348,29 @@ fn agg_label(spec: &AggregateSpec) -> String {
         AggregateSpec::Min(arg) => format!("MIN({arg})"),
         AggregateSpec::Max(arg) => format!("MAX({arg})"),
         AggregateSpec::Avg(arg) => format!("AVG({arg})"),
+        AggregateSpec::BoolAnd(arg) => format!("BOOL_AND({arg})"),
+        AggregateSpec::BoolOr(arg) => format!("BOOL_OR({arg})"),
+        AggregateSpec::StringAgg {
+            arg,
+            delimiter,
+            order_by,
+        } => {
+            let keys: Vec<String> = order_by
+                .iter()
+                .map(|(key, dir)| match dir {
+                    OrderDir::Asc => format!("{key} ASC"),
+                    OrderDir::Desc => format!("{key} DESC"),
+                })
+                .collect();
+            if keys.is_empty() {
+                format!("STRING_AGG({arg}, {delimiter})")
+            } else {
+                format!(
+                    "STRING_AGG({arg}, {delimiter} ORDER BY {})",
+                    keys.join(", ")
+                )
+            }
+        }
     }
 }
 

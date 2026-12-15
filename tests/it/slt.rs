@@ -317,3 +317,8 @@ fn slt_tpch_q15() {
 fn slt_select_shapes() {
     run_slt("select_shapes.slt");
 }
+
+#[test]
+fn slt_aggregates_more() {
+    run_slt("aggregates_more.slt");
+}

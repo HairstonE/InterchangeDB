@@ -1,0 +1,328 @@
+# SQL-5: string_agg, bool_and, bool_or, and COUNT(DISTINCT). Golden path 3.
+#
+# Expected rows were checked against PostgreSQL 18 (psql, TEMP tables only):
+# every `query` below was run there on the same data (32 queries). The whole
+# file also runs under every planner and both execution models
+# (aggregates_more_equivalence_test.rs).
+#
+# Deliberate differences from Postgres:
+#   - string_agg builds at most 65535 characters (STRING_CHARS_MAX, the longest
+#     VARCHAR). Postgres has no such limit; here the query fails with a query
+#     error, checked while the values are collected, so memory stays bounded.
+#   - Without ORDER BY, string_agg joins in the order the rows reach the
+#     aggregate, which is input order for a plain scan. A join or another
+#     planner may deliver rows in another order, so a query without ORDER BY is
+#     tested here only with one value. Equal ORDER BY keys fall back to the
+#     text, so ties are deterministic.
+#   - With ORDER BY, the values of a group are collected and sorted when the
+#     group is finished (memory is the group's values, at most 65535 characters).
+#   - Grouped output with no outer ORDER BY is in canonical key order, NULL
+#     first (see group_by.slt); Postgres has no order, so its check used
+#     ORDER BY ... NULLS FIRST.
+#   - string_agg(DISTINCT ...), FILTER, WITHIN GROUP, NULLS FIRST/LAST inside
+#     string_agg, array_agg and a text-only delimiter/argument are refused.
+#   - bool_and / bool_or take a boolean expression: a BOOLEAN column or a CASE
+#     producing TRUE/FALSE. A bare comparison such as `k > 1` is not an
+#     expression in this engine (see the last error case).
+
+statement ok
+CREATE TABLE sa (id INT PRIMARY KEY, g INT, s VARCHAR(8), k INT, f BOOLEAN, d VARCHAR(4))
+
+statement ok
+INSERT INTO sa VALUES (1, 1, 'b', 2, TRUE, '-'), (2, 1, 'a', 3, TRUE, '+'), (3, 1, 'c', 1, FALSE, NULL), (4, 2, 'x', 1, TRUE, '-'), (5, 2, NULL, 2, TRUE, '-'), (6, 2, 'y', NULL, NULL, '-'), (7, 3, NULL, 1, NULL, '-'), (8, 3, NULL, 2, NULL, '-'), (9, NULL, 'n', 5, FALSE, '-')
+
+statement ok
+CREATE TABLE nm (id INT PRIMARY KEY, name VARCHAR(8))
+
+statement ok
+INSERT INTO nm VALUES (1, 'p'), (2, 'q'), (3, 'r'), (4, 's')
+
+statement ok
+CREATE TABLE se (id INT PRIMARY KEY, g INT, s VARCHAR(8), f BOOLEAN)
+
+# ---- string_agg: whole table, ORDER BY ASC and DESC, NULL inputs skipped ---
+
+query T
+SELECT string_agg(s, ',' ORDER BY s) FROM sa
+----
+a,b,c,n,x,y
+
+query T
+SELECT string_agg(s, ',' ORDER BY s DESC) FROM sa
+----
+y,x,n,c,b,a
+
+# NULL key sorts last ascending
+query T
+SELECT string_agg(s, '' ORDER BY k, s) FROM sa
+----
+cxbany
+
+# NULL key sorts first descending
+query T
+SELECT string_agg(s, '|' ORDER BY k DESC, s DESC) FROM sa
+----
+y|n|a|b|x|c
+
+# expression argument
+query T
+SELECT string_agg(s || '!', '+' ORDER BY k, s) FROM sa WHERE g = 1
+----
+c!+b!+a!
+
+# expression key
+query T
+SELECT string_agg(s, ',' ORDER BY 10 - k, s) FROM sa WHERE g = 1
+----
+a,b,c
+
+# multi-character delimiter with a space
+query T
+SELECT string_agg(s, ', ' ORDER BY s) FROM sa WHERE g = 1
+----
+a, b, c
+
+# one value, no ORDER BY
+query T
+SELECT string_agg(s, ',') FROM sa WHERE id = 1
+----
+b
+
+# delimiter is an expression; NULL delimiter joins with nothing
+query T
+SELECT string_agg(s, d ORDER BY id) FROM sa WHERE g = 1
+----
+b+ac
+
+# empty text is a value, not NULL
+query T
+SELECT string_agg('', ',') FROM sa WHERE id = 1
+----
+(empty)
+
+# a scalar function over the aggregate
+query I
+SELECT length(string_agg(s, ', ' ORDER BY s)) FROM sa
+----
+16
+
+
+# ---- string_agg: groups ----------------------------------------------------
+
+# g=2 skips its NULL value; g=3 has only NULL values so NULL
+query IT
+SELECT g, string_agg(s, ',' ORDER BY k) FROM sa WHERE g IS NOT NULL GROUP BY g ORDER BY g
+----
+1 c,b,a
+2 x,y
+3 NULL
+
+# NULL group; no ORDER BY, so canonical key order (NULL first); Postgres checked with NULLS FIRST
+query IT
+SELECT g, string_agg(s, ',' ORDER BY s) FROM sa GROUP BY g
+----
+NULL n
+1 a,b,c
+2 x,y
+3 NULL
+
+# two string_agg with different orders
+query ITTI
+SELECT g, string_agg(s, ',' ORDER BY s), string_agg(s, ',' ORDER BY s DESC), COUNT(*) FROM sa WHERE g = 1 GROUP BY g
+----
+1 a,b,c c,b,a 3
+
+# GROUP BY an expression
+query IT
+SELECT g + 1, string_agg(s, ',' ORDER BY k) FROM sa WHERE g IS NOT NULL GROUP BY g + 1 ORDER BY 1
+----
+2 c,b,a
+3 x,y
+4 NULL
+
+# in HAVING
+query IT
+SELECT g, string_agg(s, ',' ORDER BY s) FROM sa WHERE g IS NOT NULL GROUP BY g HAVING string_agg(s, ',' ORDER BY s) = 'a,b,c'
+----
+1 a,b,c
+
+# in ORDER BY
+query IT
+SELECT g, string_agg(s, ',' ORDER BY s) AS j FROM sa WHERE g IS NOT NULL GROUP BY g HAVING g < 3 ORDER BY string_agg(s, ',' ORDER BY s) DESC
+----
+2 x,y
+1 a,b,c
+
+# over a join
+query IT
+SELECT sa.g, string_agg(nm.name, ',' ORDER BY nm.name DESC) FROM sa JOIN nm ON sa.id = nm.id GROUP BY sa.g ORDER BY sa.g
+----
+1 r,q,p
+2 s
+
+# ORDER BY key from the other side of a join
+query T
+SELECT string_agg(nm.name, ',' ORDER BY sa.k) FROM sa JOIN nm ON sa.id = nm.id WHERE sa.g = 1
+----
+r,p,q
+
+
+# ---- string_agg: empty input -----------------------------------------------
+
+# whole-table over an empty table: one row
+query T??I
+SELECT string_agg(s, ',' ORDER BY s), bool_and(f), bool_or(f), COUNT(DISTINCT s) FROM se
+----
+NULL NULL NULL 0
+
+# grouped over an empty table: no rows
+query I
+SELECT COUNT(*) FROM (SELECT g, string_agg(s, ',' ORDER BY s) AS j FROM se GROUP BY g) t
+----
+0
+
+# no row passes the filter
+query T
+SELECT string_agg(s, ',' ORDER BY s) FROM sa WHERE id = 99
+----
+NULL
+
+
+# ---- string_agg: length limit (65535 characters) ---------------------------
+
+# exactly at the limit
+query I
+SELECT length(string_agg(repeat('x', 32767), ',')) FROM sa WHERE id <= 2
+----
+65535
+
+# exactly at the limit, ordered
+query I
+SELECT length(string_agg(repeat('x', 32767), ',' ORDER BY id DESC)) FROM sa WHERE id <= 2
+----
+65535
+
+
+# ---- bool_and and bool_or --------------------------------------------------
+
+# g=3 has only NULLs so NULL
+query I??
+SELECT g, bool_and(f), bool_or(f) FROM sa WHERE g IS NOT NULL GROUP BY g ORDER BY g
+----
+1 false true
+2 true true
+3 NULL NULL
+
+query ??
+SELECT bool_and(f), bool_or(f) FROM sa
+----
+false true
+
+# boolean expression argument
+query I??
+SELECT g, bool_and(CASE WHEN k > 1 THEN TRUE ELSE FALSE END), bool_or(CASE WHEN k > 1 THEN TRUE ELSE FALSE END) FROM sa WHERE g IS NOT NULL GROUP BY g ORDER BY g
+----
+1 false true
+2 false true
+3 false true
+
+# in HAVING
+query I
+SELECT g FROM sa WHERE g IS NOT NULL GROUP BY g HAVING bool_or(f) = TRUE ORDER BY g
+----
+1
+2
+
+
+# ---- COUNT(DISTINCT) -------------------------------------------------------
+
+# NULLs are not counted
+query IIII
+SELECT g, COUNT(DISTINCT s), COUNT(DISTINCT k), COUNT(*) FROM sa WHERE g IS NOT NULL GROUP BY g ORDER BY g
+----
+1 3 3 3
+2 2 2 3
+3 0 2 2
+
+query III
+SELECT COUNT(DISTINCT s), COUNT(DISTINCT k), COUNT(DISTINCT f) FROM sa
+----
+6 4 2
+
+# expression argument
+query II
+SELECT COUNT(DISTINCT k + 1), COUNT(DISTINCT g) FROM sa
+----
+4 3
+
+# NULL group; canonical key order
+query II
+SELECT g, COUNT(DISTINCT s) FROM sa GROUP BY g
+----
+NULL 1
+1 3
+2 2
+3 0
+
+
+# ---- refusals --------------------------------------------------------------
+
+statement error string_agg\(DISTINCT
+SELECT string_agg(DISTINCT s, ',') FROM sa
+
+statement error FILTER|parse error
+SELECT string_agg(s, ',') FILTER (WHERE k > 1) FROM sa
+
+statement error WITHIN GROUP|parse error
+SELECT string_agg(s, ',') WITHIN GROUP (ORDER BY s) FROM sa
+
+statement error NULLS
+SELECT string_agg(s, ',' ORDER BY s NULLS LAST) FROM sa
+
+statement error exactly two arguments
+SELECT string_agg(s) FROM sa
+
+statement error must be text
+SELECT string_agg(k, ',') FROM sa
+
+statement error must be text
+SELECT string_agg(s, k) FROM sa
+
+statement error needs a boolean argument
+SELECT bool_and(k) FROM sa
+
+statement error does not exist
+SELECT array_agg(s) FROM sa
+
+# one more than the limit; Postgres has no such limit
+statement error longer than 65535 characters
+SELECT string_agg(repeat('x', 32768), ',') FROM sa WHERE id <= 2
+
+# stops while accumulating; Postgres has no such limit
+statement error longer than 65535 characters
+SELECT string_agg(repeat('x', 30000), ',' ORDER BY id) FROM sa WHERE id <= 3
+
+
+# A bare comparison is not an expression in this engine; Postgres accepts it.
+statement error arithmetic op Gt unsupported
+SELECT bool_and(k > 1) FROM sa
+
+# Gate review round 2: an ORDER BY inside bool_and / bool_or is refused, not
+# silently dropped; and rows that tie on every sort key and on the text are
+# ordered by their delimiter, so the answer does not depend on the planner.
+statement ok
+CREATE TABLE r2 (id INT PRIMARY KEY, f BOOLEAN, d VARCHAR(8), g INT)
+
+statement ok
+INSERT INTO r2 VALUES (1, TRUE, 'oops', 1), (2, TRUE, 'oops', 1), (3, FALSE, 'x', 1)
+
+statement error not supported
+SELECT bool_or(f ORDER BY CAST(d AS INT)) FROM r2
+
+statement error not supported
+SELECT bool_and(f ORDER BY id) FROM r2
+
+query T
+SELECT string_agg('x', CASE WHEN id = 2 THEN '+' ELSE '-' END ORDER BY g) FROM r2
+----
+x-x-x

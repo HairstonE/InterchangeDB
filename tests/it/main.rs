@@ -19,6 +19,7 @@ mod btree_scan_shuttle;
 mod txn_checkpoint_shuttle;
 
 mod acid_test;
+mod aggregates_more_equivalence_test;
 mod analyze_table_test;
 mod binder_predicate_coercion_test;
 mod binder_proptest;

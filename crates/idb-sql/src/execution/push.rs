@@ -52,8 +52,8 @@ use crate::execution::build::{build_executor_with_subqueries, translate_aggregat
 use crate::execution::model::ExecutionModel;
 use crate::execution::operators::compute::{build_compute_schema, ColumnEvaluator};
 use crate::execution::operators::hash_aggregate::{
-    build_aggregate_schema, check_group_limit, compare_keys, finalize_state, update_state,
-    AggState, ArgEvaluator, MAX_GROUP_COUNT,
+    build_aggregate_schema, check_group_limit, compare_keys, finalize_state, AggArgs, AggState,
+    MAX_GROUP_COUNT,
 };
 use crate::execution::{AggregateFn, Executor, Tuple};
 use crate::layout::{DataLayout, LayoutCtx, RowLayout};
@@ -234,10 +234,9 @@ impl<E: StorageEngine + 'static> Source for ScanSource<E> {
 struct GroupedAggregateSink {
     group_by: Vec<usize>,
     aggregates: Vec<AggregateFn>,
-    /// Compiled per-row argument evaluators, parallel to `aggregates`
-    /// (`None` for `COUNT(*)`). Compilation is schema-free, so these are
-    /// built at sink construction.
-    args: Vec<Option<ArgEvaluator>>,
+    /// Compiled per-row evaluators, parallel to `aggregates`. Compilation is
+    /// schema-free, so these are built at sink construction.
+    args: AggArgs,
     input_schema: Rc<RefCell<Option<Schema>>>,
     groups: HashMap<Vec<Value>, Vec<AggState>>,
     /// Most distinct groups held; `MAX_GROUP_COUNT` unless a test lowers it.
@@ -265,10 +264,7 @@ impl Sink for GroupedAggregateSink {
                 v.insert(states)
             }
         };
-        for (k, (agg, state)) in self.aggregates.iter().zip(states.iter_mut()).enumerate() {
-            let value = self.args[k].as_ref().map(|f| f(&tuple));
-            update_state(agg, state, value)?;
-        }
+        self.args.fold(&self.aggregates, states, &tuple)?;
         // A downstream `Stop` can't arrive during the input phase (nothing
         // has been emitted yet), and the aggregate must see every input
         // row regardless — always continue.
@@ -428,10 +424,7 @@ where
                 .collect();
             // Argument closures compile schema-free — build them once here,
             // parallel to `agg_fns`.
-            let arg_fns: Vec<Option<ArgEvaluator>> = agg_fns
-                .iter()
-                .map(|a| a.arg().cloned().map(Expression::compile))
-                .collect();
+            let arg_fns = AggArgs::new(&agg_fns);
             let schema_slot = Rc::new(RefCell::new(None));
             let sink = Box::new(GroupedAggregateSink {
                 group_by: group_by.clone(),
@@ -674,7 +667,7 @@ mod tests {
         let mut sink = GroupedAggregateSink {
             group_by: vec![0],
             aggregates: vec![AggregateFn::CountStar],
-            args: vec![None],
+            args: AggArgs::new(&[AggregateFn::CountStar]),
             input_schema: Rc::new(RefCell::new(Some((*schema).clone()))),
             groups: HashMap::new(),
             group_limit: 2,

@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{ColumnDef, IndexBackend, Schema};
 use crate::common::{Error, Result};
 use crate::sql::ir::expr::{Expression, Predicate};
+use crate::sql::ir::function::STRING_CHARS_MAX;
 use crate::types::{ColumnType, Value};
 
 /// One catalog-resolved SQL statement.
@@ -254,11 +255,23 @@ pub struct DerivedTable {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AggregateSpec {
     CountStar,
-    Count { arg: Expression, distinct: bool },
+    Count {
+        arg: Expression,
+        distinct: bool,
+    },
     Sum(Expression),
     Min(Expression),
     Max(Expression),
     Avg(Expression),
+    /// `string_agg(arg, delimiter [ORDER BY keys])`. Appended LAST (SQL-5),
+    /// with `BoolAnd` / `BoolOr`, for bincode discriminant stability.
+    StringAgg {
+        arg: Expression,
+        delimiter: Expression,
+        order_by: Vec<(Expression, OrderDir)>,
+    },
+    BoolAnd(Expression),
+    BoolOr(Expression),
 }
 
 impl AggregateSpec {
@@ -271,7 +284,10 @@ impl AggregateSpec {
             | AggregateSpec::Sum(arg)
             | AggregateSpec::Min(arg)
             | AggregateSpec::Max(arg)
-            | AggregateSpec::Avg(arg) => Some(arg),
+            | AggregateSpec::Avg(arg)
+            | AggregateSpec::BoolAnd(arg)
+            | AggregateSpec::BoolOr(arg)
+            | AggregateSpec::StringAgg { arg, .. } => Some(arg),
         }
     }
 
@@ -320,6 +336,41 @@ impl AggregateSpec {
                     other
                 ))),
             },
+            AggregateSpec::BoolAnd(arg) | AggregateSpec::BoolOr(arg) => {
+                let label = if matches!(self, AggregateSpec::BoolAnd(_)) {
+                    "bool_and"
+                } else {
+                    "bool_or"
+                };
+                match require_arg_type(arg, input_types, label)? {
+                    ColumnType::Boolean => Ok(ColumnType::Boolean),
+                    other => Err(Error::SqlParse(format!(
+                        "{label} needs a boolean argument, got {other:?}"
+                    ))),
+                }
+            }
+            AggregateSpec::StringAgg {
+                arg,
+                delimiter,
+                order_by,
+            } => {
+                for (what, expr) in [("argument", arg), ("delimiter", delimiter)] {
+                    match require_arg_type(expr, input_types, "string_agg")? {
+                        ColumnType::Varchar(_) | ColumnType::Char(_) => {}
+                        other => {
+                            return Err(Error::SqlParse(format!(
+                                "string_agg {what} must be text, got {other:?}"
+                            )))
+                        }
+                    }
+                }
+                for (key, _) in order_by {
+                    require_arg_type(key, input_types, "string_agg ORDER BY")?;
+                }
+                // The result is at most STRING_CHARS_MAX characters, the
+                // longest VARCHAR.
+                Ok(ColumnType::Varchar(STRING_CHARS_MAX as u16))
+            }
         }
     }
 
@@ -337,6 +388,9 @@ impl AggregateSpec {
             AggregateSpec::Min(_) => "min",
             AggregateSpec::Max(_) => "max",
             AggregateSpec::Avg(_) => "avg",
+            AggregateSpec::StringAgg { .. } => "string_agg",
+            AggregateSpec::BoolAnd(_) => "bool_and",
+            AggregateSpec::BoolOr(_) => "bool_or",
         };
         match self.arg() {
             Some(Expression::Column(i)) => format!("{}_{}", prefix, input_columns[*i].name),
@@ -689,6 +743,20 @@ impl AggregateSpec {
             AggregateSpec::Min(e) => AggregateSpec::Min(e.substitute_params(params)?),
             AggregateSpec::Max(e) => AggregateSpec::Max(e.substitute_params(params)?),
             AggregateSpec::Avg(e) => AggregateSpec::Avg(e.substitute_params(params)?),
+            AggregateSpec::BoolAnd(e) => AggregateSpec::BoolAnd(e.substitute_params(params)?),
+            AggregateSpec::BoolOr(e) => AggregateSpec::BoolOr(e.substitute_params(params)?),
+            AggregateSpec::StringAgg {
+                arg,
+                delimiter,
+                order_by,
+            } => AggregateSpec::StringAgg {
+                arg: arg.substitute_params(params)?,
+                delimiter: delimiter.substitute_params(params)?,
+                order_by: order_by
+                    .into_iter()
+                    .map(|(key, dir)| Ok((key.substitute_params(params)?, dir)))
+                    .collect::<Result<Vec<_>>>()?,
+            },
         })
     }
 
@@ -705,6 +773,20 @@ impl AggregateSpec {
             AggregateSpec::Min(e) => AggregateSpec::Min(e.substitute_outer_refs(values)?),
             AggregateSpec::Max(e) => AggregateSpec::Max(e.substitute_outer_refs(values)?),
             AggregateSpec::Avg(e) => AggregateSpec::Avg(e.substitute_outer_refs(values)?),
+            AggregateSpec::BoolAnd(e) => AggregateSpec::BoolAnd(e.substitute_outer_refs(values)?),
+            AggregateSpec::BoolOr(e) => AggregateSpec::BoolOr(e.substitute_outer_refs(values)?),
+            AggregateSpec::StringAgg {
+                arg,
+                delimiter,
+                order_by,
+            } => AggregateSpec::StringAgg {
+                arg: arg.substitute_outer_refs(values)?,
+                delimiter: delimiter.substitute_outer_refs(values)?,
+                order_by: order_by
+                    .into_iter()
+                    .map(|(key, dir)| Ok((key.substitute_outer_refs(values)?, dir)))
+                    .collect::<Result<Vec<_>>>()?,
+            },
         })
     }
 }

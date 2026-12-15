@@ -180,6 +180,11 @@ pub(crate) fn normalize<CatE: StorageEngine>(
         return Ok(None);
     }
 
+    // A SELECT with no FROM (empty table name) has no join core to optimize.
+    if table.is_empty() {
+        return Ok(None);
+    }
+
     // No-reorder rule (H3b): the memo only searches Inner join cores. An
     // outer join is not commutative or associative with its neighbours —
     // reordering across one changes which left rows get null-padded — so ANY

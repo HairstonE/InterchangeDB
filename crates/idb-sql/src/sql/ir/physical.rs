@@ -173,6 +173,10 @@ pub enum PhysOp {
 
     /// Delete rows produced by `input` (by their PK). Yields a row count.
     Delete { table: String, input: Box<PhysOp> },
+
+    /// The source of a `SELECT` with no FROM clause: exactly one row with no
+    /// columns. Appended last for bincode discriminant stability.
+    OneRow,
 }
 
 impl PhysOp {
@@ -191,6 +195,7 @@ impl PhysOp {
         let inner_pad = "  ".repeat(indent + 1);
         match self {
             PhysOp::SeqScan { table } => format!("{pad}SeqScan({table})\n"),
+            PhysOp::OneRow => format!("{pad}OneRow\n"),
             PhysOp::IndexScan { table, index, .. } => {
                 format!("{pad}IndexScan({table}, on {index})\n")
             }

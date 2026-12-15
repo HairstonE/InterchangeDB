@@ -1,0 +1,25 @@
+{
+  "started_at": "2026-12-15T02:00:49Z",
+  "finished_at": "2026-12-15T02:05:32Z",
+  "model": "gpt-6.2-sol",
+  "task": 93,
+  "kind": "review",
+  "droid": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 280988,
+    "num_turns": 119,
+    "result": "{\n  \"verdict\": \"pass\",\n  \"findings\": [\n    {\n      \"severity\": \"minor\",\n      \"file\": \"crates/idb-sql/src/sql/binder.rs\",\n      \"line\": 4011,\n      \"summary\": \"An expression sort on a grouped query rejects CASE expressions that work in an ungrouped sort.\",\n      \"failure_scenario\": \"With one row each for a = 1 and a = 2, run `SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY CASE WHEN a = 2 THEN 0 ELSE 1 END, a`. The expected rows are `(2, 1)` then `(1, 1)`. The rewrite puts the sort key in a grouped SELECT list, whose binder rejects CASE.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/binder.rs\",\n      \"line\": 4035,\n      \"summary\": \"The hidden derived table for an expression sort loses the enclosing scope of a correlated subquery.\",\n      \"failure_scenario\": \"Run `SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a ORDER BY u.id + 1)`. The generated derived table binds the inner WHERE in a fresh scope, so it cannot resolve `t.a` and rejects the query. Ordering by `u.id` directly does not introduce that scope boundary.\"\n    },\n    {\n      \"severity\": \"note\",\n      \"file\": \"crates/idb-sql/src/sql/ir/logical.rs\",\n      \"line\": 749,\n      \"summary\": \"Existing computed-column type inference rejects a bare NULL output, including in a SELECT without FROM.\",\n      \"failure_scenario\": \"Run `SELECT NULL`. The one-row plan fails with `compute: cannot infer type of expression` instead of returning one NULL. The same type inference already rejects `SELECT NULL FROM t`; an explicit cast supplies the missing type.\"\n    }\n  ]\n}",
+    "session_id": "89a4e630-5bb5-4b1f-bee1-ed4ab113f9df",
+    "usage": {
+      "input_tokens": 480,
+      "output_tokens": 14815,
+      "cache_read_input_tokens": 2456066,
+      "cache_creation_input_tokens": 220634,
+      "factory_credits": 378532,
+      "thinking_tokens": 9046,
+      "ttft_ms": 1551.2083333333333
+    }
+  }
+}

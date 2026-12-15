@@ -1,0 +1,202 @@
+{
+  "task": 93,
+  "message": "SQL-4: SELECT without FROM, GROUP BY and ORDER BY on expressions, aliases and positions, DISTINCT",
+  "parent": "5ae2c60f68c937803e2e96666952fb728a1e1421",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-core/src/common/error.rs",
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/mod.rs",
+    "crates/idb-sql/src/execution/operators/derived_scan.rs",
+    "crates/idb-sql/src/execution/operators/hash_aggregate.rs",
+    "crates/idb-sql/src/execution/operators/mod.rs",
+    "crates/idb-sql/src/execution/operators/one_row.rs",
+    "crates/idb-sql/src/execution/push.rs",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/ir/physical.rs",
+    "crates/idb-sql/src/sql/optimizer/memo/normalize.rs",
+    "crates/idb-sql/src/sql/optimizer/selinger.rs",
+    "crates/idb-sql/src/sql/planner.rs",
+    "tests/it/hash_aggregate_test.rs",
+    "tests/it/main.rs",
+    "tests/it/preset_test.rs",
+    "tests/it/select_shapes_equivalence_test.rs",
+    "tests/it/slt.rs",
+    "tests/slt/group_by.slt",
+    "tests/slt/select_shapes.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 283.3,
+      "command": "droid exec (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.7,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 38.3,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 413.6,
+      "command": "cargo test --workspace --no-fail-fast -j 2"
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 611.7,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2"
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 62.3,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 120.3,
+      "command": "python3 scripts/factory/perf.py --base HEAD --head WORKTREE"
+    }
+  ],
+  "seconds_total": 1531.2,
+  "started_at": "2026-12-15T02:00:49Z",
+  "finished_at": "2026-12-15T02:26:20Z",
+  "diff_stat": {
+    "files": 20,
+    "insertions": 1649,
+    "deletions": 63
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T01:11:36+00:00",
+      "to": "2026-12-15T02:26:20+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 140,
+          "output": 43479,
+          "cache_write_5m": 0,
+          "cache_write_1h": 76531,
+          "cache_read": 14563062,
+          "responses": 58,
+          "usd": 5.8773884
+        },
+        "claude-sonnet-5-5": {
+          "input": 306,
+          "output": 154659,
+          "cache_write_5m": 430419,
+          "cache_write_1h": 0,
+          "cache_read": 26091819,
+          "responses": 152,
+          "usd": 5.2324314
+        }
+      },
+      "usd": 11.1098198
+    },
+    "droid": {
+      "runs": 9,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 3160,
+          "output": 93979,
+          "cache_write_5m": 1075365,
+          "cache_write_1h": 0,
+          "cache_read": 11424300,
+          "runs": 9,
+          "factory_credits": 1910848,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1910848
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 11.1098198,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "gpt-6.2-sol",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 4011,
+        "summary": "An expression sort on a grouped query rejects CASE expressions that work in an ungrouped sort.",
+        "failure_scenario": "With one row each for a = 1 and a = 2, run `SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY CASE WHEN a = 2 THEN 0 ELSE 1 END, a`. The expected rows are `(2, 1)` then `(1, 1)`. The rewrite puts the sort key in a grouped SELECT list, whose binder rejects CASE."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 4035,
+        "summary": "The hidden derived table for an expression sort loses the enclosing scope of a correlated subquery.",
+        "failure_scenario": "Run `SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a ORDER BY u.id + 1)`. The generated derived table binds the inner WHERE in a fresh scope, so it cannot resolve `t.a` and rejects the query. Ordering by `u.id` directly does not introduce that scope boundary."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/ir/logical.rs",
+        "line": 749,
+        "summary": "Existing computed-column type inference rejects a bare NULL output, including in a SELECT without FROM.",
+        "failure_scenario": "Run `SELECT NULL`. The one-row plan fails with `compute: cannot infer type of expression` instead of returning one NULL. The same type inference already rejects `SELECT NULL FROM t`; an explicit cast supplies the missing type."
+      }
+    ],
+    "droid_file": "results/droid/20261215T020049Z-task93-review.json",
+    "factory_credits": 378532
+  },
+  "perf": {
+    "base_ms": null,
+    "head_ms": null,
+    "percent": null,
+    "pairs": null,
+    "verdict": "busy",
+    "load": 7.33,
+    "waited_seconds": 120
+  },
+  "batch": {
+    "tasks": [
+      93
+    ],
+    "tested_tree": "a724eaeb17185f3a9e1f828517e13821cc581e46",
+    "position": 1
+  }
+}

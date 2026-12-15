@@ -95,6 +95,13 @@ pub enum Error {
     /// Integer arithmetic overflowed during query evaluation (e.g. SUM over
     /// Int64 values). Raised instead of silently wrapping to a wrong result.
     NumericOverflow(String),
+    /// A grouped query produced more distinct groups than the executor holds
+    /// in memory. `limit` is that bound.
+    GroupLimit { limit: usize },
+    /// A derived table (a subquery in FROM, or the hidden one behind an
+    /// expression in GROUP BY / ORDER BY / DISTINCT) produced more rows than
+    /// the executor buffers in memory. `limit` is that bound.
+    DerivedRowLimit { limit: usize },
     /// Internal invariant violation — a programmer error (e.g. the planner
     /// emitted a plan the executor cannot satisfy), NOT data corruption.
     /// Distinct from `StorageCorrupted` so on-disk-integrity alarms don't
@@ -244,6 +251,12 @@ impl fmt::Display for Error {
             }
             Error::DecimalArithmetic(msg) => write!(f, "Decimal arithmetic error: {}", msg),
             Error::NumericOverflow(msg) => write!(f, "Numeric overflow: {}", msg),
+            Error::GroupLimit { limit } => {
+                write!(f, "GROUP BY exceeded the limit of {limit} distinct groups")
+            }
+            Error::DerivedRowLimit { limit } => {
+                write!(f, "a derived table exceeded the limit of {limit} buffered rows")
+            }
             Error::Internal(msg) => write!(f, "Internal invariant violation: {}", msg),
             Error::RowNotFound { table } => write!(f, "row not found in {}", table),
             Error::CatalogDrift(msg) => write!(f, "catalog drift: {}", msg),

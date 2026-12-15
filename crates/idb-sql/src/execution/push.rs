@@ -52,8 +52,8 @@ use crate::execution::build::{build_executor_with_subqueries, translate_aggregat
 use crate::execution::model::ExecutionModel;
 use crate::execution::operators::compute::{build_compute_schema, ColumnEvaluator};
 use crate::execution::operators::hash_aggregate::{
-    build_aggregate_schema, compare_keys, finalize_state, update_state, AggState, ArgEvaluator,
-    MAX_GROUP_COUNT,
+    build_aggregate_schema, check_group_limit, compare_keys, finalize_state, update_state,
+    AggState, ArgEvaluator, MAX_GROUP_COUNT,
 };
 use crate::execution::{AggregateFn, Executor, Tuple};
 use crate::layout::{DataLayout, LayoutCtx, RowLayout};
@@ -240,6 +240,8 @@ struct GroupedAggregateSink {
     args: Vec<Option<ArgEvaluator>>,
     input_schema: Rc<RefCell<Option<Schema>>>,
     groups: HashMap<Vec<Value>, Vec<AggState>>,
+    /// Most distinct groups held; `MAX_GROUP_COUNT` unless a test lowers it.
+    group_limit: usize,
     out: Box<dyn Sink>,
 }
 
@@ -254,11 +256,7 @@ impl Sink for GroupedAggregateSink {
         let states = match self.groups.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
-                assert!(
-                    group_count < MAX_GROUP_COUNT,
-                    "GROUP BY exceeded {} distinct groups",
-                    MAX_GROUP_COUNT
-                );
+                check_group_limit(group_count, self.group_limit)?;
                 let states = self
                     .aggregates
                     .iter()
@@ -441,6 +439,7 @@ where
                 args: arg_fns,
                 input_schema: schema_slot.clone(),
                 groups: HashMap::new(),
+                group_limit: MAX_GROUP_COUNT,
                 out,
             });
             let (source, in_schema) = build_push(input, sink, engine, catalog)?;
@@ -663,5 +662,33 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], Value::Int32(3));
         assert_eq!(rows[1][0], Value::Int32(2));
+    }
+
+    // More groups than the limit is a query error, not a panic. The sink is
+    // built by hand because the real limit (2^20) is too big to reach in a test.
+    #[test]
+    fn push_grouped_sink_reports_group_limit() {
+        let (_engine, catalog, _dir) = seeded(0);
+        let schema = catalog.get_table("nums").unwrap();
+        let rows = Rc::new(RefCell::new(Vec::new()));
+        let mut sink = GroupedAggregateSink {
+            group_by: vec![0],
+            aggregates: vec![AggregateFn::CountStar],
+            args: vec![None],
+            input_schema: Rc::new(RefCell::new(Some((*schema).clone()))),
+            groups: HashMap::new(),
+            group_limit: 2,
+            out: Box::new(Collector { rows }),
+        };
+        for n in 0..2 {
+            sink.push(vec![Value::Int32(n), Value::Int64(0)]).unwrap();
+        }
+        // A third row of an existing group still fits; a third group does not.
+        sink.push(vec![Value::Int32(1), Value::Int64(0)]).unwrap();
+        let err = match sink.push(vec![Value::Int32(2), Value::Int64(0)]) {
+            Err(e) => e,
+            Ok(_) => panic!("a third group must be refused"),
+        };
+        assert!(matches!(err, crate::common::Error::GroupLimit { limit: 2 }));
     }
 }

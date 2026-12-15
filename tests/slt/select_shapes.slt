@@ -1,0 +1,549 @@
+# SQL-4: SELECT shapes beyond a plain column list. Blocks, in commit order:
+#   1. SELECT without FROM (one row, no columns).
+#   2. GROUP BY and ORDER BY on expressions, aliases, positions; HAVING on
+#      expressions.
+#   3. SELECT DISTINCT.
+# Expected rows were checked against PostgreSQL 18 (psql, literals and TEMP
+# tables only); see each block for the count. The whole file runs under every
+# planner and both execution models (select_shapes_equivalence_test.rs); the
+# EXPLAIN records are pinned for the rule-based planner only.
+
+# ---- 1. SELECT without FROM ------------------------------------------------
+# Postgres-checked: 7 queries, no differences.
+
+query I
+SELECT 1
+----
+1
+
+query ITI
+SELECT 1 + 2, 'a', 2 * 3 - 1
+----
+3 a 5
+
+query I
+SELECT 1 WHERE 1 = 2
+----
+
+query I
+SELECT 5 WHERE 1 = 1
+----
+5
+
+query I
+SELECT COUNT(*)
+----
+1
+
+query I
+SELECT 7 LIMIT 0
+----
+
+query I
+SELECT CAST(3 AS BIGINT) + 1
+----
+4
+
+statement error not valid
+SELECT *
+
+query T
+EXPLAIN SELECT 1 + 2
+----
+Compute[(1 + 2)]
+OneRow
+
+# ---- 2. GROUP BY and ORDER BY on expressions, aliases, positions ----------
+# HAVING operands may be expressions over group keys and aggregates.
+# Postgres-checked: 28 queries (every query in this block that returns rows,
+# except the EXPLAINs and the error cases), 0 differences. Only the NULLS
+# FIRST/LAST spelling that equals the default for its direction is accepted.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c VARCHAR(8))
+
+statement ok
+INSERT INTO t VALUES (1, 1, 10, 'x'), (2, 1, 20, 'y'), (3, 2, 30, 'x'), (4, 2, 40, 'x'), (5, 3, 50, 'y'), (6, NULL, 60, 'y')
+
+statement ok
+CREATE TABLE u (id INT PRIMARY KEY, a INT)
+
+statement ok
+INSERT INTO u VALUES (1, 1), (2, 2), (3, 2)
+
+query II
+SELECT a, COUNT(*) FROM t GROUP BY a ORDER BY a
+----
+1 2
+2 2
+3 1
+NULL 1
+
+query I
+SELECT COUNT(*) FROM t GROUP BY a ORDER BY 1
+----
+1
+1
+2
+2
+
+query II
+SELECT a + 1 AS k, SUM(b) FROM t GROUP BY a + 1 ORDER BY k
+----
+2 30
+3 70
+4 50
+NULL 60
+
+query II
+SELECT a + 1, COUNT(*) FROM t GROUP BY a + 1 ORDER BY 2 DESC, 1
+----
+2 2
+3 2
+4 1
+NULL 1
+
+query II
+SELECT a + 1 AS k, COUNT(*) FROM t GROUP BY k ORDER BY k
+----
+2 2
+3 2
+4 1
+NULL 1
+
+query TI
+SELECT c, SUM(b) FROM t GROUP BY 1 ORDER BY 1
+----
+x 80
+y 130
+
+query TII
+SELECT c, a * 2, COUNT(*) FROM t GROUP BY c, a * 2 ORDER BY c, 2
+----
+x 2 1
+x 4 2
+y 2 1
+y 6 1
+y NULL 1
+
+query T
+SELECT c FROM t GROUP BY c ORDER BY c
+----
+x
+y
+
+query II
+SELECT a + 1, COUNT(*) FROM t GROUP BY a + 1 HAVING COUNT(*) > 1 ORDER BY 1
+----
+2 2
+3 2
+
+query I
+SELECT SUM(a) FROM t HAVING CAST(SUM(a) AS INT) > 0
+----
+9
+
+query I
+SELECT SUM(a) FROM t HAVING CAST(SUM(a) AS INT) > 100
+----
+
+query TI
+SELECT c, SUM(b) FROM t GROUP BY c HAVING SUM(b) + 1 > 100 ORDER BY c
+----
+y 130
+
+query II
+SELECT id, b FROM t ORDER BY 100 - b LIMIT 3
+----
+6 60
+5 50
+4 40
+
+query II
+SELECT id, b + a AS s FROM t ORDER BY s DESC, id
+----
+6 NULL
+5 53
+4 42
+3 32
+2 21
+1 11
+
+query TI
+SELECT c, id FROM t ORDER BY 1, 2 DESC
+----
+x 4
+x 3
+x 1
+y 6
+y 5
+y 2
+
+query I
+SELECT 0 - id AS id FROM t ORDER BY id
+----
+-6
+-5
+-4
+-3
+-2
+-1
+
+query TI
+SELECT c, SUM(b) AS s FROM t GROUP BY c ORDER BY s DESC
+----
+y 130
+x 80
+
+query T
+SELECT c FROM t GROUP BY c ORDER BY SUM(b) DESC
+----
+y
+x
+
+query TI
+SELECT c, SUM(b) FROM t GROUP BY c ORDER BY SUM(b) / COUNT(*) DESC
+----
+y 130
+x 80
+
+query II
+SELECT u.a + 1, COUNT(*) FROM t JOIN u ON t.id = u.id GROUP BY u.a + 1 ORDER BY 1
+----
+2 1
+3 2
+
+query IIIT
+SELECT * FROM t ORDER BY 100 - b LIMIT 2
+----
+6 NULL 60 y
+5 3 50 y
+
+query II
+SELECT id, a FROM t ORDER BY a DESC, id
+----
+6 NULL
+5 3
+3 2
+4 2
+1 1
+2 1
+
+query II
+SELECT id, a FROM t ORDER BY a DESC NULLS FIRST, id
+----
+6 NULL
+5 3
+3 2
+4 2
+1 1
+2 1
+
+query II
+SELECT id, a FROM t ORDER BY a NULLS LAST, id
+----
+1 1
+2 1
+3 2
+4 2
+5 3
+6 NULL
+
+query II
+SELECT id, a FROM t WHERE b > 20 ORDER BY id DESC LIMIT 2
+----
+6 NULL
+5 3
+
+query II
+SELECT a + 1, COUNT(*) FROM t WHERE b >= 20 GROUP BY a + 1 ORDER BY 1
+----
+2 1
+3 2
+4 1
+NULL 1
+
+query TI
+SELECT c, SUM(b * 2) FROM t GROUP BY c ORDER BY c
+----
+x 160
+y 260
+
+query IT
+SELECT a * 0, c FROM t GROUP BY a * 0, c ORDER BY 2, 1
+----
+0 x
+0 y
+NULL y
+
+
+# ---- 2. refusals: every unsupported form is a bind error -------------------
+
+statement error position 9 is not in the select list
+SELECT id FROM t ORDER BY 9
+
+statement error position 0 is not in the select list
+SELECT id FROM t GROUP BY 0
+
+statement error aggregate functions are not allowed in GROUP BY
+SELECT COUNT(*) FROM t GROUP BY COUNT(*)
+
+# `a` is not a group key once the key is `a + 1`.
+statement error not found
+SELECT a, COUNT(*) FROM t GROUP BY a + 1
+
+statement error OFFSET not supported
+SELECT id FROM t ORDER BY id OFFSET 1
+
+statement error NULLS FIRST/LAST
+SELECT id FROM t ORDER BY a NULLS FIRST
+
+statement error NULLS FIRST/LAST
+SELECT id FROM t ORDER BY a DESC NULLS LAST
+
+# ---- 2. golden plan shapes -------------------------------------------------
+
+query T
+EXPLAIN SELECT a + 1, COUNT(*) FROM t GROUP BY a + 1
+----
+HashAggregate[group=(c0), COUNT(*)]
+DerivedScan($shape)
+Compute[(c1 + 1)]
+SeqScan(t)
+
+query T
+EXPLAIN SELECT id FROM t ORDER BY 100 - b
+----
+Projection([0])
+Sort[1 ASC]
+DerivedScan($shape)
+Compute[c0, (100 - c2)]
+SeqScan(t)
+
+# ---- 3. SELECT DISTINCT ----------------------------------------------------
+# A group-only query over all output columns (a hidden COUNT(*) is projected
+# out), placed before ORDER BY and LIMIT. Postgres-checked: 13 queries, 0
+# differences. Rows without ORDER BY would come out in group-key order, so
+# every query here orders explicitly.
+
+query T
+SELECT DISTINCT c FROM t ORDER BY c
+----
+x
+y
+
+query I
+SELECT DISTINCT a FROM t ORDER BY a DESC
+----
+NULL
+3
+2
+1
+
+query I
+SELECT DISTINCT a + 1 AS k FROM t ORDER BY k
+----
+2
+3
+4
+NULL
+
+query I
+SELECT DISTINCT a * 0 FROM t ORDER BY 1
+----
+0
+NULL
+
+query TI
+SELECT DISTINCT c, a FROM t ORDER BY c, a LIMIT 3
+----
+x 1
+x 2
+y 1
+
+query I
+SELECT DISTINCT a FROM t ORDER BY a LIMIT 2
+----
+1
+2
+
+query TI
+SELECT DISTINCT c, a FROM t WHERE b >= 20 ORDER BY 1, 2
+----
+x 2
+y 1
+y 3
+y NULL
+
+query IIIT
+SELECT DISTINCT * FROM t ORDER BY 1 LIMIT 2
+----
+1 1 10 x
+2 1 20 y
+
+query I
+SELECT DISTINCT 1
+----
+1
+
+query I
+SELECT DISTINCT SUM(a) FROM t
+----
+9
+
+query I
+SELECT DISTINCT a FROM t ORDER BY a DESC NULLS FIRST
+----
+NULL
+3
+2
+1
+
+query I
+SELECT DISTINCT u.a FROM t JOIN u ON t.id = u.id ORDER BY u.a
+----
+1
+2
+
+query T
+SELECT DISTINCT c FROM t WHERE b > 1000
+----
+
+
+# ORDER BY must name something in the select list.
+statement error ORDER BY expressions must appear in the select list
+SELECT DISTINCT a FROM t ORDER BY b
+
+statement error DISTINCT ON not supported
+SELECT DISTINCT ON (a) a FROM t
+
+statement error DISTINCT together with GROUP BY is not supported
+SELECT DISTINCT a FROM t GROUP BY a
+
+query T
+EXPLAIN SELECT DISTINCT c FROM t ORDER BY c
+----
+Compute[c0]
+Sort[0 ASC]
+HashAggregate[group=(c3), COUNT(*)]
+SeqScan(t)
+
+# ---- 4. review fixes -------------------------------------------------------
+# Postgres-checked: 8 queries, 0 differences (one more is a deliberate
+# difference, noted below).
+
+# SELECT * with every column a group key lists the rows.
+query IIIT
+SELECT * FROM t GROUP BY id, a, b, c ORDER BY id
+----
+1 1 10 x
+2 1 20 y
+3 2 30 x
+4 2 40 x
+5 3 50 y
+6 NULL 60 y
+
+# Postgres accepts this one because id is the primary key; here a column of *
+# that is not a key is refused.
+statement error must appear in GROUP BY
+SELECT * FROM t GROUP BY id, a
+
+# Integer literals meet the column type in grouped expressions as in plain ones.
+query II
+SELECT a, COUNT(*) FROM t GROUP BY a HAVING a + 1 > 2 ORDER BY a
+----
+2 2
+3 1
+
+query II
+SELECT a + 1, COUNT(*) FROM t GROUP BY a + 1 HAVING a + 1 > 2 ORDER BY 1
+----
+3 2
+4 1
+
+query II
+SELECT a, COUNT(*) FROM t WHERE a IS NOT NULL GROUP BY a ORDER BY a + 1 DESC
+----
+3 1
+2 2
+1 2
+
+# DISTINCT matches ORDER BY against the resolved select list.
+query IIIT
+SELECT DISTINCT * FROM t ORDER BY id LIMIT 2
+----
+1 1 10 x
+2 1 20 y
+
+query II
+SELECT DISTINCT t.id, t.a FROM t ORDER BY id DESC LIMIT 2
+----
+6 NULL
+5 3
+
+query II
+SELECT DISTINCT id, a FROM t ORDER BY t.id LIMIT 2
+----
+1 1
+2 1
+
+# A position is resolved once: the literal 7 is not position 7.
+query II
+SELECT 7, COUNT(*) FROM t GROUP BY 1 ORDER BY COUNT(*) + 1
+----
+7 6
+
+# Review round 2: parentheses around a column are the column, as a key and
+# through an alias or a position (Postgres-checked: 2 queries, no differences).
+query I
+SELECT (a) AS k FROM t ORDER BY k, id LIMIT 2
+----
+1
+1
+
+query I
+SELECT COUNT(*) FROM (SELECT (a), COUNT(*) FROM t GROUP BY 1) AS g
+----
+4
+
+
+# Gate review rounds 3 and 6: an empty quoted name is refused, as in Postgres,
+# so it cannot be mistaken for the marker of a SELECT without FROM.
+statement error zero-length delimited identifier
+CREATE TABLE "" (id INT PRIMARY KEY)
+
+statement error zero-length delimited identifier
+SELECT * FROM (SELECT id FROM t) AS ""
+
+statement error zero-length delimited identifier
+SELECT * FROM t AS ""
+
+# Gate review round 8: a FETCH clause is refused, never ignored (LIMIT is the
+# supported spelling).
+statement error FETCH \(use LIMIT\) is not supported
+SELECT DISTINCT a FROM t ORDER BY a FETCH FIRST 1 ROW ONLY
+
+statement error FETCH \(use LIMIT\) is not supported
+SELECT id FROM t ORDER BY id FETCH FIRST 1 ROW ONLY
+
+# Gate review round 9: every clause the parser accepts and the binder does not
+# read is refused by one list (refuse_unread_clauses), never dropped.
+statement error FOR UPDATE/SHARE is not supported
+SELECT id FROM t ORDER BY a + 1 LIMIT 1 FOR UPDATE SKIP LOCKED
+
+statement error SELECT INTO is not supported
+SELECT 1 AS id INTO saved
+
+statement error WITH is not supported
+WITH t AS (SELECT 2 AS id) SELECT DISTINCT id FROM t
+
+statement error TOP \(use LIMIT\) is not supported
+SELECT TOP (0) 1
+
+# Gate review round 10: modifiers on * and options on a table in FROM are in
+# the same list.
+statement error a modifier on \* \(EXCLUDE, EXCEPT, REPLACE, RENAME, ILIKE\) is not supported
+SELECT DISTINCT * EXCLUDE (id) FROM t
+
+statement error a column list on a table alias is not supported
+SELECT x FROM t AS r(x, y, z, w)

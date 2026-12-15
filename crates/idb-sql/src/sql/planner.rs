@@ -311,6 +311,23 @@ fn plan_select<CatE>(
 where
     CatE: StorageEngine,
 {
+    // A SELECT with no FROM clause (empty table name, binder contract) reads
+    // the one-row source; its WHERE, if any, filters that row.
+    if table_name.is_empty() {
+        assert!(joins.is_empty() && derived.is_empty());
+        let residual = filter.into_iter().collect();
+        return Ok(apply_select_spine(
+            PhysOp::OneRow,
+            residual,
+            aggregates,
+            order_by,
+            having,
+            projection,
+            select_list,
+            limit,
+        ));
+    }
+
     // Pre-plan every derived table's subquery ONCE into a `DerivedScan` leaf,
     // keyed by alias (H4a). Rule-based lowering: a derived leaf materializes
     // its subplan; no predicate pushdown across the boundary and no index

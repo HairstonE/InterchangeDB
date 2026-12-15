@@ -92,6 +92,7 @@ mod push_equivalence_test;
 mod q37_lost_write_probe;
 mod q43_index_lock_probe;
 mod replacer_conformance;
+mod select_shapes_equivalence_test;
 mod selinger_reorder_test;
 mod session_planner_test;
 mod slt;

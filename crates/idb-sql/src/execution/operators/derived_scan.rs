@@ -14,14 +14,14 @@
 use std::sync::Arc;
 
 use crate::catalog::{ColumnDef, Schema, TableId};
-use crate::common::Result;
+use crate::common::{Error, Result};
 use crate::execution::{Executor, Tuple};
 
 /// Explicit bound on the rows a derived table materializes (limit on
 /// everything): 2^20 rows — the same rationale and scale as
 /// `HashAggregate`'s `MAX_GROUP_COUNT`. The whole subquery output is buffered
-/// in memory; exceeding this is a workload we never promised to handle, so
-/// crash loudly rather than grow without bound. (Recorded lever: a streaming
+/// in memory; exceeding this is a query error
+/// (`Error::DerivedRowLimit`) rather than growth without bound. (Recorded lever: a streaming
 /// derived scan / spill; today the buffer is eager.)
 pub(crate) const MAX_DERIVED_ROWS: usize = 1 << 20;
 
@@ -34,6 +34,8 @@ pub struct DerivedScan {
     child: Box<dyn Executor>,
     /// `None` until the first `next()` materializes; then the buffered rows.
     rows: Option<std::vec::IntoIter<Tuple>>,
+    /// `MAX_DERIVED_ROWS`, lowered only by tests.
+    row_limit: usize,
 }
 
 impl DerivedScan {
@@ -53,19 +55,27 @@ impl DerivedScan {
             alias,
             child,
             rows: None,
+            row_limit: MAX_DERIVED_ROWS,
         }
+    }
+
+    /// Lower the row limit so a test reaches it without a million rows.
+    pub fn with_row_limit(mut self, row_limit: usize) -> Self {
+        self.row_limit = row_limit;
+        self
     }
 
     /// Drain the child into an owned buffer, bounded by `MAX_DERIVED_ROWS`.
     fn materialize(&mut self) -> Result<Vec<Tuple>> {
         let mut buffer = Vec::new();
         while let Some(row) = self.child.next()? {
-            assert!(
-                buffer.len() < MAX_DERIVED_ROWS,
-                "derived table '{}' exceeded {} materialized rows",
-                self.alias,
-                MAX_DERIVED_ROWS
-            );
+            // A query error, not a panic: one large client query must not
+            // stop the process.
+            if buffer.len() >= self.row_limit {
+                return Err(Error::DerivedRowLimit {
+                    limit: self.row_limit,
+                });
+            }
             buffer.push(row);
         }
         Ok(buffer)

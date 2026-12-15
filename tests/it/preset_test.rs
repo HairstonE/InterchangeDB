@@ -410,7 +410,7 @@ fn record_count(script: &str) -> usize {
 /// blank lines; only the directive (first non-comment line) and the SQL lines
 /// before `----` are inspected, never the expected rows. Returns the new
 /// script and the number of records rewritten.
-fn explain_records_to_statements(script: &str) -> (String, usize) {
+pub(crate) fn explain_records_to_statements(script: &str) -> (String, usize) {
     let script = script.replace("\r\n", "\n");
     let mut out = String::new();
     let mut rewritten = 0;

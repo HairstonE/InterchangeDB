@@ -17,7 +17,7 @@ use crate::common::{Error, Result};
 use crate::execution::{
     AggregateFn, Compute, Delete, DerivedScan, Executor, Filter, HashAggregate, HashJoin,
     IndexNestedLoopJoin, IndexScan, Insert, JoinPredicate, Limit, MergeJoin, NestedLoopJoin,
-    PkLookup, Projection, SeqScan, SetExpr, Sort, SortDir, Tuple, Update,
+    OneRow, PkLookup, Projection, SeqScan, SetExpr, Sort, SortDir, Tuple, Update,
 };
 use crate::layout::RowLayout;
 use crate::sql::ir::expr::{
@@ -278,6 +278,7 @@ where
             let child = build_executor(input, engine, catalog)?;
             Ok(Box::new(Limit::new(child, *max_rows)))
         }
+        PhysOp::OneRow => Ok(Box::new(OneRow::new())),
         PhysOp::Insert { table, rows } => {
             let (tbl, _indexes) = resolve_table(table, engine, catalog)?;
             Ok(Box::new(Insert::new(tbl, rows.clone())))

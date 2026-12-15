@@ -122,8 +122,17 @@ SELECT region, COUNT(*) FROM orders
 statement error column 'region' must appear in GROUP BY
 SELECT region, COUNT(*) FROM orders GROUP BY status
 
-statement error GROUP BY column 'status' must appear in the SELECT list
+# SQL-4: a GROUP BY column the SELECT list does not show is legal (was the
+# error "GROUP BY column 'status' must appear in the SELECT list").
+query TI rowsort
 SELECT region, COUNT(*) FROM orders GROUP BY region, status
+----
+NULL 1
+NULL 1
+east 1
+east 2
+west 1
+west 1
 
 # H2b lifted H1's keys-before-aggregates restriction: display order is
 # free. The aggregate output row is still [region, COUNT] (keys then
@@ -135,11 +144,23 @@ SELECT COUNT(*), region FROM orders GROUP BY region
 3 east
 2 west
 
-statement error SELECT DISTINCT not supported
+# SQL-4: SELECT DISTINCT is supported (was the error "SELECT DISTINCT not
+# supported").
+query T rowsort
 SELECT DISTINCT region FROM orders
+----
+NULL
+east
+west
 
-statement error GROUP BY without aggregates not supported
+# SQL-4: GROUP BY without an aggregate is legal (was the error "GROUP BY
+# without aggregates not supported (did you mean DISTINCT?)").
+query T rowsort
 SELECT region FROM orders GROUP BY region
+----
+NULL
+east
+west
 
 statement error HAVING requires an aggregate in the SELECT list
 SELECT total FROM orders HAVING total > 1

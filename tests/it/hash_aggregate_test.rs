@@ -5,7 +5,7 @@ use std::sync::Arc;
 use interchangedb::buffer::BufferPoolManager;
 use interchangedb::catalog::{ColumnDef, Schema, TableId};
 use interchangedb::engines::btree::BTreeEngine;
-use interchangedb::execution::{AggregateFn, Executor, HashAggregate, SeqScan};
+use interchangedb::execution::{AggregateFn, DerivedScan, Executor, HashAggregate, SeqScan};
 use interchangedb::layout::RowLayout;
 use interchangedb::sql::Expression;
 use interchangedb::storage::MemoryDiskManager;
@@ -492,4 +492,55 @@ fn explain_includes_aggregate_labels() {
     assert!(s.contains("SUM(c1)"));
     assert!(s.contains("MAX(c1)"));
     assert!(s.contains("SeqScan"), "should include child operator");
+}
+
+// More groups than the limit is a query error naming the limit, not a panic.
+// The limit is lowered through `with_group_limit`; 2^20 rows is too many for a test.
+#[test]
+fn group_count_over_the_limit_is_an_error() {
+    let (table, _d) = payments_table();
+    for id in 1..=3 {
+        table
+            .insert(&row(id, 10 * i64::from(id), 100, None))
+            .unwrap();
+    }
+    let child = Box::new(SeqScan::new(&table).unwrap());
+    let mut op = HashAggregate::new(child, vec![0], vec![AggregateFn::CountStar])
+        .unwrap()
+        .with_group_limit(2);
+    let err = op.next().unwrap_err();
+    assert!(
+        matches!(err, interchangedb::common::Error::GroupLimit { limit: 2 }),
+        "expected GroupLimit, got {err:?}"
+    );
+    assert!(err.to_string().contains("limit of 2"), "{err}");
+}
+
+// A derived table with more rows than its buffer limit is a query error naming
+// the limit, not a panic (the hidden derived table behind an expression in
+// GROUP BY / ORDER BY / DISTINCT reaches it on a large input). The limit is
+// lowered through `with_row_limit`; 2^20 rows is too many for a test.
+#[test]
+fn derived_rows_over_the_limit_are_an_error() {
+    let (table, _d) = payments_table();
+    for id in 1..=3 {
+        table
+            .insert(&row(id, 10 * i64::from(id), 100, None))
+            .unwrap();
+    }
+    let within = Box::new(SeqScan::new(&table).unwrap());
+    let mut op = DerivedScan::new("d".into(), within, payments_schema().columns).with_row_limit(3);
+    assert!(op.next().unwrap().is_some(), "3 rows fit a limit of 3");
+
+    let child = Box::new(SeqScan::new(&table).unwrap());
+    let mut op = DerivedScan::new("d".into(), child, payments_schema().columns).with_row_limit(2);
+    let err = op.next().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            interchangedb::common::Error::DerivedRowLimit { limit: 2 }
+        ),
+        "expected DerivedRowLimit, got {err:?}"
+    );
+    assert!(err.to_string().contains("limit of 2"), "{err}");
 }

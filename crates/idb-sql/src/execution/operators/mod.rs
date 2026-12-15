@@ -11,6 +11,7 @@ pub mod index_scan;
 pub mod insert;
 pub mod join;
 pub mod limit;
+pub mod one_row;
 pub mod pk_lookup;
 pub mod projection;
 pub mod seq_scan;

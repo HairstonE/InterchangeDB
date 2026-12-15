@@ -42,6 +42,7 @@ pub use operators::join::{
     HashJoin, IndexNestedLoopJoin, JoinPredicate, JoinStrategy, MergeJoin, NestedLoopJoin,
 };
 pub use operators::limit::Limit;
+pub use operators::one_row::OneRow;
 pub use operators::pk_lookup::PkLookup;
 pub use operators::projection::Projection;
 pub use operators::seq_scan::SeqScan;

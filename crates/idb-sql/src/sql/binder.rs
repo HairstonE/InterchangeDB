@@ -416,6 +416,7 @@ impl<E: StorageEngine> Binder<E> {
 
     fn bind_create_table(&self, ct: ast::CreateTable) -> Result<LogicalPlan> {
         let name = object_name_to_string(&ct.name);
+        refuse_empty_name(&name)?;
         let mut columns: Vec<ColumnDef> = Vec::with_capacity(ct.columns.len());
         let mut inline_pk: Option<Vec<usize>> = None;
 
@@ -544,6 +545,40 @@ impl<E: StorageEngine> Binder<E> {
         depth: usize,
         correlated_columns: Vec<OuterColumn>,
     ) -> Result<BoundSelect> {
+        // Forms the plan IR cannot carry are refused before anything is
+        // dropped: a silently ignored OFFSET or NULLS clause is a wrong answer.
+        if q.offset.is_some() {
+            return Err(Error::SqlParse("binder: OFFSET not supported".into()));
+        }
+        refuse_unread_clauses(&q)?;
+        for obe in q.order_by.iter().flat_map(|ob| &ob.exprs) {
+            // The engine sorts NULLs last under ASC and first under DESC
+            // (Postgres's defaults), so only that spelling is accepted.
+            if obe
+                .nulls_first
+                .is_some_and(|nf| nf != (obe.asc == Some(false)))
+            {
+                return Err(Error::SqlParse(
+                    "binder: ORDER BY NULLS FIRST/LAST other than the default for the direction \
+                     is not supported"
+                        .into(),
+                ));
+            }
+        }
+        self.bind_select_core(q, depth, correlated_columns, true)
+    }
+
+    /// The body of `bind_select_query`. `reshape` is true for a query as
+    /// written and false for the output of `reshape_query`, which is already
+    /// in the normal form the code below binds (so reshaping runs once).
+    fn bind_select_core(
+        &self,
+        q: Query,
+        depth: usize,
+        correlated_columns: Vec<OuterColumn>,
+        reshape: bool,
+    ) -> Result<BoundSelect> {
+        let original = reshape.then(|| (q.clone(), correlated_columns.clone()));
         let limit = match q.limit {
             Some(AstExpr::Value(AstValue::Number(n, _))) => {
                 Some(n.parse::<usize>().map_err(|e| {
@@ -568,18 +603,6 @@ impl<E: StorageEngine> Binder<E> {
                 )))
             }
         };
-
-        // Silently dropping a clause returns confidently wrong rows —
-        // every unbound clause must reject loudly.
-        if select.distinct.is_some() {
-            return Err(Error::SqlParse(
-                "binder: SELECT DISTINCT not supported".into(),
-            ));
-        }
-
-        if select.from.is_empty() {
-            return Err(Error::SqlParse("binder: SELECT needs a FROM clause".into()));
-        }
 
         // FROM clause. Two forms produce multi-table queries:
         //   - Implicit cross join: `FROM a, b, c` → from.len() > 1, joins empty.
@@ -663,8 +686,31 @@ impl<E: StorageEngine> Binder<E> {
             }
         }
 
-        // The first scoped table becomes the LogicalPlan's `table`.
-        let table_name = scope.tables[0].table_name.clone();
+        // Expression keys, aliases, positions and DISTINCT are rewritten into
+        // a normal form (plain-column keys, direct sort keys) over a derived
+        // table, then bound again without reshaping.
+        if let Some((original, outer_columns)) = original {
+            if let Some(reshaped) = reshape_query(&scope, &original)? {
+                return self.bind_select_core(reshaped, depth, outer_columns, false);
+            }
+        }
+
+        // Silently dropping a clause returns confidently wrong rows — a
+        // DISTINCT that reshaping did not lower must reject loudly.
+        if select.distinct.is_some() {
+            return Err(Error::SqlParse(
+                "binder: SELECT DISTINCT not supported".into(),
+            ));
+        }
+
+        // The first scoped table becomes the LogicalPlan's `table`. A SELECT
+        // with no FROM has no table: the empty name is the contract the
+        // planners read as "one row, no columns".
+        let table_name = scope
+            .tables
+            .first()
+            .map(|t| t.table_name.clone())
+            .unwrap_or_default();
 
         // Bind each join's ON predicate against the scope built up to
         // that join's position. Easiest: bind against the *final* scope
@@ -748,14 +794,6 @@ impl<E: StorageEngine> Binder<E> {
                     )));
                 }
             }
-            for &g in &group_cols {
-                if !projection.contains(&g) {
-                    return Err(Error::SqlParse(format!(
-                        "binder: GROUP BY column '{}' must appear in the SELECT list",
-                        column_name_at(&scope, g)
-                    )));
-                }
-            }
         }
 
         // WHERE clause.
@@ -820,10 +858,11 @@ impl<E: StorageEngine> Binder<E> {
 
         // Deferred grouping check: a GROUP BY that has produced no aggregate
         // anywhere (SELECT list, HAVING, or ORDER BY) is meaningless.
+        // A group-only query (also how DISTINCT lowers) computes a hidden
+        // COUNT(*) that the display below projects out, so the aggregate
+        // operator stays the single grouping mechanism.
         if !group_cols.is_empty() && aggregates.is_empty() {
-            return Err(Error::SqlParse(
-                "binder: GROUP BY without aggregates not supported (did you mean DISTINCT?)".into(),
-            ));
+            aggregates.push(AggregateSpec::CountStar);
         }
 
         // If HAVING / ORDER BY appended aggregates the SELECT list does not
@@ -853,7 +892,7 @@ impl<E: StorageEngine> Binder<E> {
         // exactly one join clause above).
         debug_assert_eq!(
             joins.len(),
-            scope.tables.len() - 1,
+            scope.tables.len().saturating_sub(1),
             "each scoped relation past the first must pair with one join clause"
         );
         let mut input_columns: Vec<ColumnDef> =
@@ -1005,6 +1044,8 @@ impl<E: StorageEngine> Binder<E> {
             TableFactor::Table { name, alias, .. } => {
                 let table_name = object_name_to_string(&name);
                 let alias = alias.as_ref().map(|a| a.name.value.clone());
+                refuse_empty_name(&table_name)?;
+                refuse_empty_name(alias.as_deref().unwrap_or("x"))?;
                 let schema = self.catalog.get_table(&table_name)?;
                 Ok((table_name, alias, schema))
             }
@@ -1073,6 +1114,7 @@ impl<E: StorageEngine> Binder<E> {
                 }
 
                 let alias_name = alias.name.value.clone();
+                refuse_empty_name(&alias_name)?;
                 let schema = Arc::new(Schema {
                     name: alias_name.clone(),
                     table_id: TableId(0),
@@ -1292,6 +1334,103 @@ impl<E: StorageEngine> Binder<E> {
 // ===========================================================================
 // Free helpers
 // ===========================================================================
+
+/// Refuse every clause the parser accepts and the binder does not read. The
+/// parser is generic (many dialects), so a clause that is parsed and then
+/// dropped would return rows as if it had been honored: a silent wrong answer.
+/// One list, checked for every query, before anything is bound.
+fn refuse_unread_clauses(q: &Query) -> Result<()> {
+    let mut unread: Vec<&str> = Vec::new();
+    let mut flag = |present: bool, clause: &'static str| {
+        if present {
+            unread.push(clause);
+        }
+    };
+    flag(q.with.is_some(), "WITH");
+    flag(q.fetch.is_some(), "FETCH (use LIMIT)");
+    flag(!q.limit_by.is_empty(), "LIMIT BY");
+    flag(q.for_clause.is_some(), "FOR XML/JSON/BROWSE");
+    flag(!q.locks.is_empty(), "FOR UPDATE/SHARE");
+    if let Some(order_by) = &q.order_by {
+        flag(order_by.interpolate.is_some(), "INTERPOLATE");
+        flag(
+            order_by.exprs.iter().any(|e| e.with_fill.is_some()),
+            "WITH FILL",
+        );
+    }
+    if let SetExpr::Select(s) = &*q.body {
+        flag(s.top.is_some(), "TOP (use LIMIT)");
+        flag(s.into.is_some(), "SELECT INTO");
+        flag(!s.lateral_views.is_empty(), "LATERAL VIEW");
+        flag(s.prewhere.is_some(), "PREWHERE");
+        flag(!s.cluster_by.is_empty(), "CLUSTER BY");
+        flag(!s.distribute_by.is_empty(), "DISTRIBUTE BY");
+        flag(!s.sort_by.is_empty(), "SORT BY");
+        flag(!s.named_window.is_empty(), "WINDOW");
+        flag(s.qualify.is_some(), "QUALIFY");
+        flag(s.value_table_mode.is_some(), "AS VALUE/STRUCT");
+        flag(s.connect_by.is_some(), "CONNECT BY");
+        flag(
+            s.projection.iter().any(|item| match item {
+                ast::SelectItem::Wildcard(o) | ast::SelectItem::QualifiedWildcard(_, o) => {
+                    o.opt_ilike.is_some()
+                        || o.opt_exclude.is_some()
+                        || o.opt_except.is_some()
+                        || o.opt_replace.is_some()
+                        || o.opt_rename.is_some()
+                }
+                _ => false,
+            }),
+            "a modifier on * (EXCLUDE, EXCEPT, REPLACE, RENAME, ILIKE)",
+        );
+        let factors = s.from.iter().flat_map(|twj| {
+            std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
+        });
+        for factor in factors {
+            if let TableFactor::Table {
+                alias,
+                args,
+                with_hints,
+                version,
+                with_ordinality,
+                partitions,
+                ..
+            } = factor
+            {
+                flag(
+                    args.is_some()
+                        || !with_hints.is_empty()
+                        || version.is_some()
+                        || *with_ordinality
+                        || !partitions.is_empty(),
+                    "a table function, hint, version, ordinality or partition clause",
+                );
+                flag(
+                    alias.as_ref().is_some_and(|a| !a.columns.is_empty()),
+                    "a column list on a table alias",
+                );
+            }
+        }
+    }
+    match unread.first() {
+        None => Ok(()),
+        Some(clause) => Err(Error::SqlParse(format!(
+            "binder: {clause} is not supported"
+        ))),
+    }
+}
+
+/// The empty table name is the binder's marker for a SELECT without FROM, so
+/// a table or alias written as `""` must never reach the planner. Postgres
+/// refuses it too ("zero-length delimited identifier").
+fn refuse_empty_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::SqlParse(
+            "binder: zero-length delimited identifier".into(),
+        ));
+    }
+    Ok(())
+}
 
 fn object_name_to_string(n: &ObjectName) -> String {
     n.0.iter()
@@ -1515,6 +1654,11 @@ fn bind_select_items<E: StorageEngine>(
     // Single Wildcard → SELECT * (columns keep their catalog names, so no
     // aliases to capture).
     if items.len() == 1 && matches!(items[0], ast::SelectItem::Wildcard(_)) {
+        if scope.tables.is_empty() {
+            return Err(Error::SqlParse(
+                "binder: SELECT * with no tables specified is not valid".into(),
+            ));
+        }
         return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     }
 
@@ -1542,7 +1686,7 @@ fn bind_select_items<E: StorageEngine>(
 
     let aggregated = !group_cols.is_empty() || exprs.iter().any(|e| expr_contains_aggregate(e));
     let (projection, aggregates, select_list) = if aggregated {
-        bind_select_items_grouped(scope, &exprs, binder)?
+        bind_select_items_grouped(scope, &exprs, group_cols, binder)?
     } else {
         bind_select_items_ungrouped(scope, &exprs, binder)?
     };
@@ -1592,15 +1736,22 @@ fn bind_select_items_ungrouped<E: StorageEngine>(
 fn bind_select_items_grouped<E: StorageEngine>(
     scope: &Scope,
     exprs: &[&AstExpr],
+    group_cols: &[usize],
     binder: &Binder<E>,
 ) -> Result<(Vec<usize>, Vec<AggregateSpec>, Vec<Expression>)> {
-    // Pass 1: group keys = the top-level bare-column items, deduped.
+    // Pass 1: group keys = the top-level bare-column items, deduped, then the
+    // GROUP BY columns the SELECT list does not show (the display drops them).
     let mut projection: Vec<usize> = Vec::new();
     for e in exprs {
         if let Some(col) = as_bare_column(scope, e)? {
             if !projection.contains(&col) {
                 projection.push(col);
             }
+        }
+    }
+    for &col in group_cols {
+        if !projection.contains(&col) {
+            projection.push(col);
         }
     }
     // Pass 2: bind each item into aggregate-output coordinates.
@@ -1615,7 +1766,9 @@ fn bind_select_items_grouped<E: StorageEngine>(
             binder,
         )?);
     }
-    if is_identity_select_list(&select_list) {
+    if select_list.len() == projection.len() + aggregates.len()
+        && is_identity_select_list(&select_list)
+    {
         select_list.clear();
     }
     Ok((projection, aggregates, select_list))
@@ -1931,9 +2084,15 @@ fn bind_having_operand<E: StorageEngine>(
             ctx.scalar_subqueries.push(bound.plan);
             Ok(Expression::SubqueryResult(slot))
         }
-        other => Ok(Expression::Column(resolve_aggregate_output_column(
-            scope, &other, projection, aggregates, ctx.binder,
-        )?)),
+        // A bare aggregate or key keeps its own errors; any other shape
+        // (`CAST(SUM(x) AS INT)`, `SUM(x) + 1`) is an expression over keys
+        // and aggregates, bound like a SELECT item.
+        AstExpr::Function(_) | AstExpr::Identifier(_) | AstExpr::CompoundIdentifier(_) => {
+            Ok(Expression::Column(resolve_aggregate_output_column(
+                scope, &e, projection, aggregates, ctx.binder,
+            )?))
+        }
+        other => bind_output_expr(scope, &other, projection, aggregates, ctx.binder),
     }
 }
 
@@ -2056,6 +2215,7 @@ fn resolve_column_expr(scope: &Scope, e: &AstExpr) -> Result<usize> {
         AstExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
             column_index_qualified(scope, &parts[0].value, &parts[1].value)
         }
+        AstExpr::Nested(inner) => resolve_column_expr(scope, inner),
         other => Err(Error::SqlParse(format!(
             "binder: expected a plain column reference, got {:?}",
             other
@@ -3482,6 +3642,502 @@ fn decimal_args(info: &ast::ExactNumberInfo) -> Result<(u8, u8)> {
         )));
     }
     Ok((precision as u8, scale as u8))
+}
+
+// ===========================================================================
+// Query reshaping (SQL-4): GROUP BY / ORDER BY on expressions, output aliases
+// and positions, and SELECT DISTINCT.
+//
+// The plan IR groups and sorts on plain columns only. A query that needs more
+// is rewritten, at the AST, into the same query over a derived table whose
+// extra (hidden) columns hold the key expressions; the outer query groups or
+// sorts on those columns and shows only the original items. Every planner and
+// both execution models then run it unchanged. DISTINCT is a GROUP BY over
+// all output columns (a group-only query), placed before ORDER BY and LIMIT.
+// ===========================================================================
+
+/// Alias of the derived table a reshaped query reads from.
+const RESHAPE_ALIAS: &str = "$shape";
+
+fn ast_ident(name: &str) -> AstExpr {
+    AstExpr::Identifier(ast::Ident::new(name))
+}
+
+/// `e` without parentheses around it.
+fn unnest(e: &AstExpr) -> &AstExpr {
+    match e {
+        AstExpr::Nested(inner) => unnest(inner),
+        other => other,
+    }
+}
+
+fn same_expr(a: &AstExpr, b: &AstExpr) -> bool {
+    unnest(a) == unnest(b)
+}
+
+/// `a` and `b` are the same select item: equal expressions, or two spellings
+/// (`id`, `t.id`) of one input column.
+fn same_output_item(scope: &Scope, a: &AstExpr, b: &AstExpr) -> bool {
+    if is_bare_column_expr(a) && is_bare_column_expr(b) {
+        if let (Ok(Some(x)), Ok(Some(y))) = (as_bare_column(scope, a), as_bare_column(scope, b)) {
+            return x == y;
+        }
+    }
+    same_expr(a, b)
+}
+
+fn is_bare_column_expr(e: &AstExpr) -> bool {
+    match unnest(e) {
+        AstExpr::Identifier(_) => true,
+        AstExpr::CompoundIdentifier(parts) => parts.len() == 2,
+        _ => false,
+    }
+}
+
+fn is_aggregate_call(e: &AstExpr) -> bool {
+    matches!(unnest(e), AstExpr::Function(f)
+        if is_aggregate_name(&object_name_to_string(&f.name)))
+}
+
+/// The column name a bare column reference shows as.
+fn bare_column_name(e: &AstExpr) -> Option<String> {
+    match unnest(e) {
+        AstExpr::Identifier(id) => Some(id.value.clone()),
+        AstExpr::CompoundIdentifier(parts) if parts.len() == 2 => Some(parts[1].value.clone()),
+        _ => None,
+    }
+}
+
+/// Rebuild `e`, trying `f` on each node first (`Some` replaces the node and
+/// stops there). Descends only through the shapes the expression binders
+/// accept; anything else is copied as is and fails to bind later if it names a
+/// column the derived table lacks.
+fn map_expr(e: &AstExpr, f: &mut dyn FnMut(&AstExpr) -> Option<AstExpr>) -> AstExpr {
+    if let Some(replacement) = f(e) {
+        return replacement;
+    }
+    let mut out = e.clone();
+    match &mut out {
+        AstExpr::BinaryOp { left, right, .. } => {
+            **left = map_expr(left, f);
+            **right = map_expr(right, f);
+        }
+        AstExpr::UnaryOp { expr, .. }
+        | AstExpr::Cast { expr, .. }
+        | AstExpr::Extract { expr, .. }
+        | AstExpr::Substring { expr, .. } => **expr = map_expr(expr, f),
+        AstExpr::Nested(inner) => **inner = map_expr(inner, f),
+        AstExpr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if let Some(o) = operand {
+                **o = map_expr(o, f);
+            }
+            for c in conditions.iter_mut().chain(results.iter_mut()) {
+                *c = map_expr(c, f);
+            }
+            if let Some(x) = else_result {
+                **x = map_expr(x, f);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Position `n` (1-based) of the select list, as the expression it names.
+fn item_at_position(items: &[(AstExpr, Option<String>)], n: &str, clause: &str) -> Result<AstExpr> {
+    let position: usize = n.parse().unwrap_or(0);
+    match position.checked_sub(1).and_then(|i| items.get(i)) {
+        Some((expr, _)) => Ok(expr.clone()),
+        None => Err(Error::SqlParse(format!(
+            "binder: {clause} position {n} is not in the select list"
+        ))),
+    }
+}
+
+/// An unqualified name that is an output alias, as the item expression it
+/// names; `None` when no item carries that alias.
+fn item_by_alias(items: &[(AstExpr, Option<String>)], name: &str) -> Result<Option<AstExpr>> {
+    let mut hits = items
+        .iter()
+        .filter(|(_, alias)| alias.as_deref() == Some(name))
+        .map(|(expr, _)| expr);
+    let Some(first) = hits.next() else {
+        return Ok(None);
+    };
+    if hits.any(|other| !same_expr(first, other)) {
+        return Err(Error::SqlParse(format!(
+            "binder: '{name}' is ambiguous: several select items carry that alias"
+        )));
+    }
+    Ok(Some(first.clone()))
+}
+
+/// Resolve one GROUP BY / ORDER BY operand: a position, or an output alias
+/// (`prefer_alias`: ORDER BY prefers an alias over an input column of the same
+/// name, GROUP BY the other way round), or the expression itself.
+fn resolve_operand(
+    scope: &Scope,
+    items: &[(AstExpr, Option<String>)],
+    e: &AstExpr,
+    prefer_alias: bool,
+    clause: &str,
+) -> Result<AstExpr> {
+    match unnest(e) {
+        AstExpr::Value(AstValue::Number(n, _)) => item_at_position(items, n, clause),
+        AstExpr::Identifier(id) => {
+            let is_input_column = !matches!(local_column_index(scope, &id.value), Ok(None));
+            if prefer_alias || !is_input_column {
+                if let Some(item) = item_by_alias(items, &id.value)? {
+                    return Ok(item);
+                }
+            }
+            Ok(e.clone())
+        }
+        _ => Ok(e.clone()),
+    }
+}
+
+/// The select list as `(expression, alias)` pairs; a lone `*` expands to the
+/// scope's columns. `None` for an item shape the normal path reports itself.
+fn reshape_items(
+    scope: &Scope,
+    projection: &[ast::SelectItem],
+) -> Option<Vec<(AstExpr, Option<String>)>> {
+    if let [ast::SelectItem::Wildcard(_)] = projection {
+        let mut items = Vec::new();
+        for t in &scope.tables {
+            let qualifier = t.alias.clone().unwrap_or_else(|| t.table_name.clone());
+            for c in &t.schema.columns {
+                let parts = vec![ast::Ident::new(&qualifier), ast::Ident::new(&c.name)];
+                items.push((AstExpr::CompoundIdentifier(parts), None));
+            }
+        }
+        return Some(items);
+    }
+    projection
+        .iter()
+        .map(|item| match item {
+            ast::SelectItem::UnnamedExpr(e) => Some((e.clone(), None)),
+            ast::SelectItem::ExprWithAlias { expr, alias } => {
+                Some((expr.clone(), Some(alias.value.clone())))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A derived-table name for hidden column `index` of kind `prefix`, or the
+/// preferred visible name when it is not taken yet.
+fn unique_name(used: &mut Vec<String>, preferred: Option<String>, prefix: &str) -> String {
+    let name = match preferred {
+        Some(p) if !used.contains(&p) => p,
+        _ => format!("{prefix}{}", used.len()),
+    };
+    used.push(name.clone());
+    name
+}
+
+fn select_item(expr: AstExpr, name: &str) -> ast::SelectItem {
+    ast::SelectItem::ExprWithAlias {
+        expr,
+        alias: ast::Ident::new(name),
+    }
+}
+
+/// `inner` as the only FROM relation of a copy of `outer`'s select.
+fn derived_select(outer: &ast::Select, inner: Query) -> ast::Select {
+    let mut select = outer.clone();
+    select.from = vec![ast::TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(inner),
+            alias: Some(ast::TableAlias {
+                name: ast::Ident::new(RESHAPE_ALIAS),
+                columns: Vec::new(),
+            }),
+        },
+        joins: Vec::new(),
+    }];
+    select.selection = None;
+    select.distinct = None;
+    select
+}
+
+fn with_select(q: &Query, select: ast::Select) -> Query {
+    let mut out = q.clone();
+    out.body = Box::new(SetExpr::Select(Box::new(select)));
+    out
+}
+
+fn group_by_of(keys: Vec<AstExpr>) -> ast::GroupByExpr {
+    ast::GroupByExpr::Expressions(keys, Vec::new())
+}
+
+/// Rewrite `q` into the normal form the binder core handles, or `None` when
+/// it already is in that form.
+fn reshape_query(scope: &Scope, q: &Query) -> Result<Option<Query>> {
+    let SetExpr::Select(select) = &*q.body else {
+        return Ok(None);
+    };
+    let ast::GroupByExpr::Expressions(group_given, modifiers) = &select.group_by else {
+        return Ok(None);
+    };
+    let order_given: Vec<&ast::OrderByExpr> = q.order_by.iter().flat_map(|ob| &ob.exprs).collect();
+    if !modifiers.is_empty()
+        || (select.distinct.is_none() && group_given.is_empty() && order_given.is_empty())
+    {
+        return Ok(None);
+    }
+    let Some(items) = reshape_items(scope, &select.projection) else {
+        return Ok(None);
+    };
+
+    // Group keys: GROUP BY entries resolved, or for DISTINCT the whole output.
+    let mut keys: Vec<AstExpr> = Vec::new();
+    for g in group_given {
+        let key = resolve_operand(scope, &items, g, false, "GROUP BY")?;
+        if expr_contains_aggregate(&key) {
+            return Err(Error::SqlParse(
+                "binder: aggregate functions are not allowed in GROUP BY".into(),
+            ));
+        }
+        keys.push(key);
+    }
+    let items_aggregate = items.iter().any(|(e, _)| expr_contains_aggregate(e));
+    let distinct = match &select.distinct {
+        None => false,
+        Some(ast::Distinct::Distinct) => true,
+        Some(_) => return Err(Error::SqlParse("binder: DISTINCT ON not supported".into())),
+    };
+    if distinct && !group_given.is_empty() {
+        return Err(Error::SqlParse(
+            "binder: DISTINCT together with GROUP BY is not supported".into(),
+        ));
+    }
+    // An aggregate-only query yields one row, so DISTINCT changes nothing.
+    let distinct = distinct && !items_aggregate;
+    if distinct {
+        keys = items.iter().map(|(e, _)| e.clone()).collect();
+    }
+    let mut unique_keys: Vec<AstExpr> = Vec::new();
+    for key in keys {
+        if !unique_keys.iter().any(|k| same_expr(k, &key)) {
+            unique_keys.push(key);
+        }
+    }
+    let keys = unique_keys;
+    let aggregated = !keys.is_empty() || items_aggregate;
+
+    // ORDER BY operands resolved; each is then direct (the binder core sorts
+    // on it as is) or needs a hidden column.
+    let mut order: Vec<(AstExpr, Option<bool>)> = Vec::new();
+    for obe in &order_given {
+        let operand = resolve_operand(scope, &items, &obe.expr, true, "ORDER BY")?;
+        if distinct && !keys.iter().any(|k| same_output_item(scope, k, &operand)) {
+            return Err(Error::SqlParse(
+                "binder: for SELECT DISTINCT, ORDER BY expressions must appear in the select list"
+                    .into(),
+            ));
+        }
+        order.push((operand, obe.asc));
+    }
+    let direct = |e: &AstExpr| {
+        is_bare_column_expr(e)
+            || (aggregated && is_aggregate_call(e))
+            || keys.iter().any(|k| same_expr(k, e))
+    };
+    let order_needs_column = order.iter().any(|(e, _)| !direct(e));
+    let keys_need_column = keys.iter().any(|k| !is_bare_column_expr(k));
+
+    let reshaped = if order_needs_column {
+        sort_over_derived(q, select, &items, &keys, &order)
+    } else if keys_need_column {
+        group_over_derived(q, select, &items, &keys, &order)
+    } else {
+        // Plain-column keys and direct sort keys: only the clauses change.
+        let mut select = (**select).clone();
+        select.group_by = group_by_of(keys);
+        select.distinct = None;
+        // `SELECT *` over group keys lists the expanded columns, so each one
+        // must be a key (the binder refuses the others).
+        let wildcard_grouped = !group_given.is_empty()
+            && matches!(select.projection[..], [ast::SelectItem::Wildcard(_)]);
+        if distinct || wildcard_grouped {
+            select.projection = items
+                .iter()
+                .map(|(e, a)| match a {
+                    Some(name) => select_item(e.clone(), name),
+                    None => ast::SelectItem::UnnamedExpr(e.clone()),
+                })
+                .collect();
+        }
+        let mut out = with_select(q, select);
+        if let Some(ob) = &mut out.order_by {
+            for (obe, (operand, _)) in ob.exprs.iter_mut().zip(&order) {
+                obe.expr = operand.clone();
+            }
+        }
+        out
+    };
+    Ok((reshaped != *q).then_some(reshaped))
+}
+
+/// ORDER BY on expressions: the sort runs over a derived table whose hidden
+/// `$o` columns hold the sort expressions next to the (renamed) select items.
+fn sort_over_derived(
+    q: &Query,
+    select: &ast::Select,
+    items: &[(AstExpr, Option<String>)],
+    keys: &[AstExpr],
+    order: &[(AstExpr, Option<bool>)],
+) -> Query {
+    let mut used: Vec<String> = Vec::new();
+    let mut inner_items = Vec::new();
+    let mut outer_items = Vec::new();
+    for (expr, alias) in items {
+        let preferred = alias.clone().or_else(|| bare_column_name(expr));
+        let name = unique_name(&mut used, preferred, "$s");
+        inner_items.push(select_item(expr.clone(), &name));
+        outer_items.push(ast::SelectItem::UnnamedExpr(ast_ident(&name)));
+    }
+    let mut outer_order = Vec::new();
+    for (operand, asc) in order {
+        let name = unique_name(&mut used, None, "$o");
+        inner_items.push(select_item(operand.clone(), &name));
+        outer_order.push(ast::OrderByExpr {
+            expr: ast_ident(&name),
+            asc: *asc,
+            nulls_first: None,
+            with_fill: None,
+        });
+    }
+    let mut inner_select = select.clone();
+    inner_select.projection = inner_items;
+    // The inner query is bound again, so a key that resolved to a number
+    // literal goes back as the position it came from, never as the number.
+    let keys = keys.iter().map(|key| match unnest(key) {
+        AstExpr::Value(AstValue::Number(..)) => items
+            .iter()
+            .position(|(item, _)| same_expr(item, key))
+            .map_or_else(
+                || key.clone(),
+                |i| AstExpr::Value(AstValue::Number((i + 1).to_string(), false)),
+            ),
+        _ => key.clone(),
+    });
+    inner_select.group_by = group_by_of(keys.collect());
+    inner_select.distinct = None;
+    let mut inner = with_select(q, inner_select);
+    inner.order_by = None;
+    inner.limit = None;
+    let mut outer = with_select(
+        q,
+        ast::Select {
+            projection: outer_items,
+            group_by: group_by_of(Vec::new()),
+            having: None,
+            ..derived_select(select, inner)
+        },
+    );
+    if let Some(ob) = &mut outer.order_by {
+        ob.exprs = outer_order;
+    }
+    outer
+}
+
+/// GROUP BY on expressions: the rows are projected first into a derived table
+/// (`$g` columns for the keys, `$a` columns for the aggregate arguments), and
+/// the select list, HAVING and ORDER BY are rewritten over those columns.
+fn group_over_derived(
+    q: &Query,
+    select: &ast::Select,
+    items: &[(AstExpr, Option<String>)],
+    keys: &[AstExpr],
+    order: &[(AstExpr, Option<bool>)],
+) -> Query {
+    let mut used: Vec<String> = Vec::new();
+    let mut inner_items: Vec<ast::SelectItem> = Vec::new();
+    let mut key_names: Vec<(AstExpr, String)> = Vec::new();
+    for key in keys {
+        let name = unique_name(&mut used, bare_column_name(key), "$g");
+        inner_items.push(select_item(key.clone(), &name));
+        key_names.push((key.clone(), name));
+    }
+    let mut args: Vec<(AstExpr, String)> = Vec::new();
+    let mut rewrite = |e: &AstExpr| -> Option<AstExpr> {
+        if let Some((_, name)) = key_names.iter().find(|(k, _)| same_expr(k, e)) {
+            return Some(ast_ident(name));
+        }
+        let AstExpr::Function(func) = e else {
+            return None;
+        };
+        let mut func = func.clone();
+        if let ast::FunctionArguments::List(list) = &mut func.args {
+            for arg in &mut list.args {
+                if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) = arg {
+                    let name = match args.iter().find(|(a, _)| a == x) {
+                        Some((_, name)) => name.clone(),
+                        None => {
+                            let name = unique_name(&mut used, None, "$a");
+                            inner_items.push(select_item(x.clone(), &name));
+                            args.push((x.clone(), name.clone()));
+                            name
+                        }
+                    };
+                    *x = ast_ident(&name);
+                }
+            }
+        }
+        Some(AstExpr::Function(func))
+    };
+    let outer_items: Vec<ast::SelectItem> = items
+        .iter()
+        .map(|(expr, alias)| {
+            let rewritten = map_expr(expr, &mut rewrite);
+            // A shown column keeps its original name.
+            match alias.clone().or_else(|| bare_column_name(expr)) {
+                Some(name) if is_bare_column_expr(expr) || alias.is_some() => {
+                    select_item(rewritten, &name)
+                }
+                _ => ast::SelectItem::UnnamedExpr(rewritten),
+            }
+        })
+        .collect();
+    let having = select.having.as_ref().map(|h| map_expr(h, &mut rewrite));
+    let order_exprs: Vec<AstExpr> = order
+        .iter()
+        .map(|(e, _)| map_expr(e, &mut rewrite))
+        .collect();
+    let group_by: Vec<AstExpr> = key_names.iter().map(|(_, n)| ast_ident(n)).collect();
+
+    let mut inner_select = select.clone();
+    inner_select.projection = inner_items;
+    inner_select.group_by = group_by_of(Vec::new());
+    inner_select.having = None;
+    inner_select.distinct = None;
+    let mut inner = with_select(q, inner_select);
+    inner.order_by = None;
+    inner.limit = None;
+    let mut outer = with_select(
+        q,
+        ast::Select {
+            projection: outer_items,
+            group_by: group_by_of(group_by),
+            having,
+            ..derived_select(select, inner)
+        },
+    );
+    if let Some(ob) = &mut outer.order_by {
+        for (obe, expr) in ob.exprs.iter_mut().zip(order_exprs) {
+            obe.expr = expr;
+        }
+    }
+    outer
 }
 
 #[cfg(test)]

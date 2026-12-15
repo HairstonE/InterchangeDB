@@ -112,7 +112,8 @@ fn collect_select_tables(logical: &LogicalPlan) -> Vec<String> {
             // stats — the subplan lowers cost-based off the same snapshot.
             let is_derived = |name: &str| derived.iter().any(|d| d.alias == name);
             let mut names = Vec::new();
-            if !is_derived(table) {
+            // An empty name is a SELECT with no FROM: no table, no stats.
+            if !table.is_empty() && !is_derived(table) {
                 names.push(table.clone());
             }
             for j in joins {

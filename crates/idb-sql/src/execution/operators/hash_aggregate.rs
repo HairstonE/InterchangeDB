@@ -194,10 +194,19 @@ impl AggState {
 
 /// Explicit bound on distinct groups (limit on everything): 2^20 groups
 /// ≈ TPC-H SF1's largest GROUP BY with two orders of magnitude of head
-/// room. Exceeding it is a workload we never promised to handle — crash
-/// loudly rather than grow without bound. Revisit trigger recorded in
-/// docs/plan-tpch.md (sort-based grouping is the standard fallback).
+/// room. Exceeding it is a workload we never promised to handle — the query
+/// fails with `Error::GroupLimit` rather than growing without bound. Revisit
+/// trigger recorded in docs/plan-tpch.md (sort-based grouping is the standard
+/// fallback).
 pub(crate) const MAX_GROUP_COUNT: usize = 1 << 20;
+
+/// The error for a new group when `group_count` groups already exist.
+pub(crate) fn check_group_limit(group_count: usize, group_limit: usize) -> Result<()> {
+    if group_count >= group_limit {
+        return Err(Error::GroupLimit { limit: group_limit });
+    }
+    Ok(())
+}
 
 pub struct HashAggregate {
     schema: Arc<Schema>,
@@ -210,6 +219,8 @@ pub struct HashAggregate {
     args: Vec<Option<ArgEvaluator>>,
     /// `None` until first `next()` computes; then the buffered output rows.
     output: Option<std::vec::IntoIter<Tuple>>,
+    /// Most distinct groups held; `MAX_GROUP_COUNT` unless a test lowers it.
+    group_limit: usize,
 }
 
 impl HashAggregate {
@@ -243,7 +254,14 @@ impl HashAggregate {
             aggregates,
             args,
             output: None,
+            group_limit: MAX_GROUP_COUNT,
         })
+    }
+
+    /// Test seam: lower the group limit so the limit error needs few rows.
+    pub fn with_group_limit(mut self, group_limit: usize) -> Self {
+        self.group_limit = group_limit;
+        self
     }
 
     fn new_states(&self, input_schema: &Schema) -> Result<Vec<AggState>> {
@@ -284,11 +302,7 @@ impl HashAggregate {
             let states = match groups.entry(key) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => {
-                    assert!(
-                        group_count < MAX_GROUP_COUNT,
-                        "GROUP BY exceeded {} distinct groups",
-                        MAX_GROUP_COUNT
-                    );
+                    check_group_limit(group_count, self.group_limit)?;
                     v.insert(self.new_states(&input_schema)?)
                 }
             };

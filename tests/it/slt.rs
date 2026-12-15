@@ -64,6 +64,16 @@ fn slt_db() -> SltDb<Session<BTreeEngine>> {
     }
 }
 
+/// The default-tier database with a named planner and execution model.
+pub(crate) fn slt_db_with(planner: &str, model: &str) -> SltDb<Session<BTreeEngine>> {
+    let mut db = slt_db();
+    db.session
+        .set_planner(interchangedb::doombench::planner_by_name(planner).unwrap());
+    db.session
+        .set_execution_model(interchangedb::doombench::exec_model_by_name(model).unwrap());
+    db
+}
+
 /// slt cell rendering. The conventions are sqllogictest's: `NULL` for SQL
 /// NULL, `(empty)` for the empty string (so a blank cell is never
 /// ambiguous), everything else in its canonical text form.
@@ -296,4 +306,9 @@ fn slt_cast() {
 #[test]
 fn slt_tpch_q15() {
     run_slt("tpch_q15.slt");
+}
+
+#[test]
+fn slt_select_shapes() {
+    run_slt("select_shapes.slt");
 }

@@ -935,8 +935,10 @@ impl Expression {
 /// Requiring precision equality would make every Decimal CASE-with-literal
 /// uninferable. This mirrors `infer_binary_op_type`, which also unifies
 /// Decimals by scale and ignores the peer's precision. Every other type
-/// unifies by strict equality (Varchar/Char keep their length — a CASE over
-/// different-length strings stays a recorded limitation).
+/// unifies by strict equality, except two Varchars (DB-22): they take the
+/// longer length, as Postgres types such a CASE as `text`; a value of either
+/// branch fits. Char keeps its length (a CASE over Chars of different
+/// lengths, or a Char beside a Varchar, stays a recorded limitation).
 fn unify_case_type(a: ColumnType, b: ColumnType) -> Option<ColumnType> {
     match (a, b) {
         (
@@ -956,6 +958,7 @@ fn unify_case_type(a: ColumnType, b: ColumnType) -> Option<ColumnType> {
         // (DB-04), so a constrained branch's value needs no cast.
         (ColumnType::Numeric, ColumnType::Decimal { .. })
         | (ColumnType::Decimal { .. }, ColumnType::Numeric) => Some(ColumnType::Numeric),
+        (ColumnType::Varchar(a), ColumnType::Varchar(b)) => Some(ColumnType::Varchar(a.max(b))),
         (x, y) if x == y => Some(x),
         _ => None,
     }

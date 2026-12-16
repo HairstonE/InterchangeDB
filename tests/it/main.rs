@@ -120,6 +120,7 @@ mod tpch_harness_test;
 mod txn_database_test;
 mod txn_engine_test;
 mod txn_isolation_test;
+mod views_test;
 // Unix only: the tests assert death by SIGABRT.
 #[cfg(unix)]
 mod page_journal_test;

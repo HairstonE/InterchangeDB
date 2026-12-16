@@ -61,6 +61,7 @@ type BoundSelectItems = (
 );
 
 mod cte;
+mod view;
 
 /// Bind one SQL statement against the catalog.
 pub struct Binder<E: StorageEngine> {
@@ -70,6 +71,11 @@ pub struct Binder<E: StorageEngine> {
     /// The values of `$1, $2, ...` while `bind_with_params` runs; `None` for a
     /// plain bind, where a placeholder binds as a `Parameter`.
     params: RefCell<Option<Vec<Value>>>,
+    /// The views being expanded, innermost last (DB-22): a name already here
+    /// is a cycle. At CREATE VIEW it holds the view being made.
+    views_expanding: RefCell<Vec<String>>,
+    /// `Some` while CREATE VIEW binds its query: the relations it names.
+    view_deps: RefCell<Option<Vec<String>>>,
 }
 
 /// A scope a statement's expressions resolve against. May span multiple
@@ -315,6 +321,17 @@ impl<E: StorageEngine> Binder<E> {
             catalog,
             cte: RefCell::default(),
             params: RefCell::default(),
+            views_expanding: RefCell::default(),
+            view_deps: RefCell::default(),
+        }
+    }
+
+    /// Bind `stmt`, whose text is `sql`. CREATE VIEW needs the text: a view is
+    /// stored as the text of its query (DB-22).
+    pub fn bind_with_source(&self, stmt: Statement, sql: &str) -> Result<LogicalPlan> {
+        match stmt {
+            Statement::CreateView { .. } => self.bind_create_view(stmt, sql),
+            other => self.bind(other),
         }
     }
 
@@ -351,6 +368,9 @@ impl<E: StorageEngine> Binder<E> {
         match stmt {
             Statement::CreateTable(ct) => self.bind_create_table(ct),
             Statement::CreateIndex(ci) => self.bind_create_index(ci),
+            Statement::CreateView { .. } => Err(Error::SqlParse(
+                "binder: CREATE VIEW as a prepared statement is not supported".into(),
+            )),
             Statement::Drop {
                 object_type,
                 if_exists,
@@ -562,6 +582,7 @@ impl<E: StorageEngine> Binder<E> {
         };
 
         let table = object_name_to_string(&table_name);
+        self.refuse_view_target(&table, "CREATE INDEX")?;
         let schema = self.catalog.get_table(&table)?;
         let mut columns = Vec::with_capacity(index_columns.len());
         for obe in &index_columns {
@@ -1065,6 +1086,12 @@ impl<E: StorageEngine> Binder<E> {
         // a normal form (plain-column keys, direct sort keys) over a derived
         // table, then bound again without reshaping.
         if let Some((original, outer_columns)) = original {
+            if let Some(expanded) = expand_wildcards(&scope, &original)? {
+                return self.bind_select_core(expanded, depth, outer_columns, true);
+            }
+            if let Some(rewritten) = distinct_over_grouped(&original)? {
+                return self.bind_select_core(rewritten, depth, outer_columns, true);
+            }
             if let Some(reshaped) = reshape_query(&scope, &original)? {
                 return self.bind_select_core(reshaped, depth, outer_columns, false);
             }
@@ -1432,6 +1459,12 @@ impl<E: StorageEngine> Binder<E> {
                 {
                     return Ok(entry);
                 }
+                // A view binds its stored query here, as a derived table.
+                if let Some(entry) =
+                    self.resolve_view_use(&table_name, alias.as_ref(), depth, derived)?
+                {
+                    return Ok(entry);
+                }
                 // A WITH name reads the alias column list (above); a catalog
                 // table does not, so refuse it there.
                 if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
@@ -1446,6 +1479,7 @@ impl<E: StorageEngine> Binder<E> {
                     .catalog
                     .get_table(&table_name)
                     .map_err(|e| self.explain_missing_table(e, &table_name))?;
+                self.record_relation(&table_name);
                 Ok((table_name, alias, schema))
             }
             TableFactor::Derived {
@@ -1557,6 +1591,7 @@ impl<E: StorageEngine> Binder<E> {
             ));
         };
         let table_name = object_name_to_string(table_name);
+        self.refuse_view_target(&table_name, "INSERT")?;
         let schema = self.catalog.get_table(&table_name)?;
 
         let source = ins
@@ -1649,6 +1684,7 @@ impl<E: StorageEngine> Binder<E> {
             ));
         }
         let table_name = dml_target_name(&table.relation, "UPDATE")?;
+        self.refuse_view_target(&table_name, "UPDATE")?;
         let schema = self.catalog.get_table(&table_name)?;
         let scope = Scope::single(table_name.clone(), schema.clone());
 
@@ -1722,6 +1758,7 @@ impl<E: StorageEngine> Binder<E> {
     fn bind_truncate(&self, name: &ObjectName, has_partitions: bool) -> Result<LogicalPlan> {
         refuse_present(&[(has_partitions, "TRUNCATE ... PARTITION")])?;
         let table = object_name_to_string(name);
+        self.refuse_view_target(&table, "TRUNCATE")?;
         self.catalog.get_table(&table)?;
         Ok(LogicalPlan::Delete {
             table,
@@ -1766,6 +1803,7 @@ impl<E: StorageEngine> Binder<E> {
             ));
         }
         let table_name = dml_target_name(&twj.relation, "DELETE")?;
+        self.refuse_view_target(&table_name, "DELETE")?;
         let schema = self.catalog.get_table(&table_name)?;
         let scope = Scope::single(table_name.clone(), schema);
 
@@ -1970,19 +2008,22 @@ fn bind_drop(
     purge: bool,
     temporary: bool,
 ) -> Result<LogicalPlan> {
+    let is_view = object_type == ast::ObjectType::View;
     refuse_present(&[
         (
-            object_type != ast::ObjectType::Table,
-            "DROP of anything but a table",
+            object_type != ast::ObjectType::Table && !is_view,
+            "DROP of anything but a table or a view",
         ),
-        (cascade, "DROP TABLE ... CASCADE"),
+        (cascade && !is_view, "DROP TABLE ... CASCADE"),
+        (cascade && is_view, "DROP VIEW ... CASCADE"),
         (purge, "DROP TABLE ... PURGE"),
         (temporary, "DROP TEMPORARY TABLE"),
     ])?;
     assert!(!names.is_empty(), "the parser requires at least one name");
-    Ok(LogicalPlan::DropTable {
-        names: names.iter().map(object_name_to_string).collect(),
-        if_exists,
+    let names = names.iter().map(object_name_to_string).collect();
+    Ok(match is_view {
+        true => LogicalPlan::DropView { names, if_exists },
+        false => LogicalPlan::DropTable { names, if_exists },
     })
 }
 
@@ -6026,6 +6067,104 @@ fn reshape_items(
         .collect()
 }
 
+/// DISTINCT together with GROUP BY (DB-22): DISTINCT runs over the grouped
+/// rows, as `SELECT DISTINCT * FROM (<the query without DISTINCT>)`. The outer
+/// query has no GROUP BY, so this does not fire again on it. A sort or limit
+/// would have to move to the outer query; that is not built.
+fn distinct_over_grouped(q: &Query) -> Result<Option<Query>> {
+    let SetExpr::Select(select) = &*q.body else {
+        return Ok(None);
+    };
+    let grouped = matches!(&select.group_by,
+        ast::GroupByExpr::Expressions(keys, _) if !keys.is_empty());
+    if !grouped || !matches!(select.distinct, Some(ast::Distinct::Distinct)) {
+        return Ok(None);
+    }
+    if q.order_by.is_some() || q.limit.is_some() || q.offset.is_some() {
+        return Err(Error::SqlParse(
+            "binder: DISTINCT together with GROUP BY and ORDER BY, LIMIT or OFFSET \
+             is not supported"
+                .into(),
+        ));
+    }
+    let mut inner = (**select).clone();
+    inner.distinct = None;
+    let outer = ast::Select {
+        projection: vec![ast::SelectItem::Wildcard(
+            ast::WildcardAdditionalOptions::default(),
+        )],
+        group_by: group_by_of(Vec::new()),
+        having: None,
+        distinct: Some(ast::Distinct::Distinct),
+        ..derived_select(select, with_select(q, inner))
+    };
+    Ok(Some(with_select(q, outer)))
+}
+
+/// `t.*`, or `*` beside other items (DB-22): each becomes the qualified
+/// columns it names (`t.a, t.b`), in FROM order, without hidden columns; `None`
+/// when the select list has neither (a lone `*` stays the plain projection).
+fn expand_wildcards(scope: &Scope, q: &Query) -> Result<Option<Query>> {
+    let SetExpr::Select(select) = &*q.body else {
+        return Ok(None);
+    };
+    let mixed = select.projection.len() > 1
+        && select
+            .projection
+            .iter()
+            .any(|item| matches!(item, ast::SelectItem::Wildcard(_)));
+    let qualified = select
+        .projection
+        .iter()
+        .any(|item| matches!(item, ast::SelectItem::QualifiedWildcard(..)));
+    if !mixed && !qualified {
+        return Ok(None);
+    }
+    let columns_of = |t: &ScopedTable| -> Vec<ast::SelectItem> {
+        let qualifier = t.alias.clone().unwrap_or_else(|| t.table_name.clone());
+        t.schema
+            .columns
+            .iter()
+            .filter(|c| !c.is_hidden())
+            .map(|c| {
+                let parts = vec![ast::Ident::new(&qualifier), ast::Ident::new(&c.name)];
+                ast::SelectItem::UnnamedExpr(AstExpr::CompoundIdentifier(parts))
+            })
+            .collect()
+    };
+    let mut projection = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        match item {
+            ast::SelectItem::Wildcard(_) => {
+                projection.extend(scope.tables.iter().flat_map(columns_of));
+            }
+            ast::SelectItem::QualifiedWildcard(
+                ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) => {
+                let name = object_name_to_string(name);
+                let table = scope
+                    .tables
+                    .iter()
+                    .find(|t| t.alias.as_deref().unwrap_or(&t.table_name) == name)
+                    .ok_or_else(|| {
+                        Error::SqlParse(format!("table or alias '{name}' not in FROM scope"))
+                    })?;
+                projection.extend(columns_of(table));
+            }
+            ast::SelectItem::QualifiedWildcard(..) => {
+                return Err(Error::SqlParse(
+                    "binder: `<expression>.*` is not supported".into(),
+                ))
+            }
+            other => projection.push(other.clone()),
+        }
+    }
+    let mut select = (**select).clone();
+    select.projection = projection;
+    Ok(Some(with_select(q, select)))
+}
+
 /// A derived-table name for hidden column `index` of kind `prefix`, or the
 /// preferred visible name when it is not taken yet.
 fn unique_name(used: &mut Vec<String>, preferred: Option<String>, prefix: &str) -> String {
@@ -6109,11 +6248,10 @@ fn reshape_query(scope: &Scope, q: &Query) -> Result<Option<Query>> {
         Some(ast::Distinct::Distinct) => true,
         Some(_) => return Err(Error::SqlParse("binder: DISTINCT ON not supported".into())),
     };
-    if distinct && !group_given.is_empty() {
-        return Err(Error::SqlParse(
-            "binder: DISTINCT together with GROUP BY is not supported".into(),
-        ));
-    }
+    assert!(
+        !distinct || group_given.is_empty(),
+        "distinct_over_grouped rewrites DISTINCT with GROUP BY first"
+    );
     // An aggregate-only query yields one row, so DISTINCT changes nothing.
     let distinct = distinct && !items_aggregate;
     if distinct {
@@ -6152,7 +6290,7 @@ fn reshape_query(scope: &Scope, q: &Query) -> Result<Option<Query>> {
     let reshaped = if order_needs_column {
         sort_over_derived(q, select, &items, &keys, &order)
     } else if keys_need_column {
-        group_over_derived(q, select, &items, &keys, &order)
+        group_over_derived(scope, q, select, &items, &keys, &order)
     } else {
         // Plain-column keys and direct sort keys: only the clauses change.
         let mut select = (**select).clone();
@@ -6254,6 +6392,7 @@ fn sort_over_derived(
 /// (`$g` columns for the keys, `$a` columns for the aggregate arguments), and
 /// the select list, HAVING and ORDER BY are rewritten over those columns.
 fn group_over_derived(
+    scope: &Scope,
     q: &Query,
     select: &ast::Select,
     items: &[(AstExpr, Option<String>)],
@@ -6270,7 +6409,11 @@ fn group_over_derived(
     }
     let mut args: Vec<(AstExpr, String)> = Vec::new();
     let mut rewrite = |e: &AstExpr| -> Option<AstExpr> {
-        if let Some((_, name)) = key_names.iter().find(|(k, _)| same_expr(k, e)) {
+        // `same_output_item`: a key `id` also stands for the item `t.id`.
+        if let Some((_, name)) = key_names
+            .iter()
+            .find(|(k, _)| same_output_item(scope, k, e))
+        {
             return Some(ast_ident(name));
         }
         let AstExpr::Function(func) = e else {

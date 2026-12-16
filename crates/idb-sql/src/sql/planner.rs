@@ -217,6 +217,11 @@ where
         LogicalPlan::DropTable { .. } => Err(crate::common::Error::Internal(
             "DROP TABLE is run by the session, never planned".into(),
         )),
+        LogicalPlan::CreateView { .. } | LogicalPlan::DropView { .. } => {
+            Err(crate::common::Error::Internal(
+                "CREATE / DROP VIEW is run by the session, never planned".into(),
+            ))
+        }
         LogicalPlan::Analyze { table } => Ok(PhysicalPlan::Analyze { table }),
         LogicalPlan::BeginTxn => Ok(PhysicalPlan::BeginTxn),
         LogicalPlan::CommitTxn => Ok(PhysicalPlan::CommitTxn),

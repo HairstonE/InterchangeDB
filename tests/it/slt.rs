@@ -265,6 +265,11 @@ fn slt_derived() {
 }
 
 #[test]
+fn slt_views() {
+    run_slt("views.slt");
+}
+
+#[test]
 fn slt_subquery() {
     run_slt("subquery.slt");
 }

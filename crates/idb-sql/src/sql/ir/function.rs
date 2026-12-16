@@ -71,6 +71,8 @@ pub enum FunctionId {
     Concat,
     ConcatOp,
     Repeat,
+    // DB-22: the upstream screen view pads its rows.
+    Rpad,
     Substr,
     Btrim,
     Ltrim,
@@ -291,6 +293,15 @@ static FUNCTIONS: &[FunctionDef] = &[
         Returns::Text,
         true,
         eval_repeat,
+    ),
+    def(
+        F::Rpad,
+        &["rpad"],
+        (2, 3),
+        &[Text, Integer, Text],
+        Returns::Text,
+        true,
+        eval_rpad,
     ),
     def(
         F::Substr,
@@ -941,6 +952,35 @@ fn eval_repeat(args: &[Value]) -> Result<Value> {
         return Err(too_long("repeat"));
     }
     text_value(text.repeat(count as usize))
+}
+
+/// `rpad(text, length [, fill])`, as Postgres: pad on the right with `fill`
+/// (a space by default), repeated and cut, to `length` characters; a longer
+/// text is cut to `length`; a length below 1 gives the empty string; an empty
+/// `fill` leaves a shorter text as it is.
+fn eval_rpad(args: &[Value]) -> Result<Value> {
+    let text = text_of(&args[0])?;
+    let length = integer_of("rpad", &args[1])?;
+    let fill = match args.get(2) {
+        Some(f) => text_of(f)?,
+        None => " ".into(),
+    };
+    if length < 1 {
+        return text_value(String::new());
+    }
+    // Check the size before allocating anything.
+    if length as u128 > STRING_CHARS_MAX as u128 {
+        return Err(too_long("rpad"));
+    }
+    let length = length as usize;
+    let mut out: String = text.chars().take(length).collect();
+    let missing = length - out.chars().count();
+    out.extend(
+        fill.chars()
+            .cycle()
+            .take(if fill.is_empty() { 0 } else { missing }),
+    );
+    text_value(out)
 }
 
 /// `substr(text, start [, count])`, 1-based; positions before 1 use up the

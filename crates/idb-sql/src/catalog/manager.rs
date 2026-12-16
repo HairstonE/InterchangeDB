@@ -31,10 +31,11 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::catalog::ids::{FIRST_SYSTEM_TABLE_ID, FIRST_USER_TABLE_ID, SYS_INDEXES_ID};
 use crate::catalog::system_tables::{
-    initialize_system_tables, is_initialized, load_system_tables, read_all_index_rows,
-    read_id_marks, sys_indexes_schema, write_id_marks,
+    delete_view_rows, initialize_system_tables, is_initialized, load_system_tables,
+    read_all_index_rows, read_all_views, read_id_marks, sys_indexes_schema, write_id_marks,
+    write_view_rows,
 };
-use crate::catalog::{IndexDef, IndexId, Schema, TableId};
+use crate::catalog::{IndexDef, IndexId, Schema, TableId, ViewDef};
 use crate::common::{ConstraintRule, Error, Result};
 use crate::layout::{DataLayout, LayoutCtx, RowLayout};
 use crate::storage::StorageEngine;
@@ -91,6 +92,50 @@ pub struct Catalog<E: StorageEngine> {
     /// In-memory state of each `(table id, column index)` counter (SERIAL,
     /// IDENTITY, hidden row key), loaded from its persisted mark on first use.
     counters: Mutex<HashMap<(u32, usize), CounterState>>,
+    /// Views by name (DB-22). Views and tables share one namespace.
+    views: RwLock<HashMap<String, StoredView>>,
+}
+
+/// A view as the catalog keeps it: its id (from the table id space), how many
+/// `__sys_views` rows hold it, and its definition.
+struct StoredView {
+    id: TableId,
+    parts: usize,
+    def: Arc<ViewDef>,
+}
+
+/// Postgres: a view a DROP would break blocks the DROP (no CASCADE here).
+pub fn refuse_dependents(dependents: &[String], kind: &str, name: &str) -> Result<()> {
+    match dependents.first() {
+        None => Ok(()),
+        Some(view) => Err(Error::SqlParse(format!(
+            "cannot drop {kind} {name} because other objects depend on it \
+             (view {view} depends on {kind} {name})"
+        ))),
+    }
+}
+
+/// The Postgres rule for `CREATE OR REPLACE VIEW`: the old columns stay, with
+/// their names and types and in their order; new ones may follow.
+fn check_view_replacement(old: &ViewDef, new: &ViewDef) -> Result<()> {
+    if new.columns.len() < old.columns.len() {
+        return Err(Error::SqlParse("cannot drop columns from view".into()));
+    }
+    for (was, now) in old.columns.iter().zip(&new.columns) {
+        if was.name != now.name {
+            return Err(Error::SqlParse(format!(
+                "cannot change name of view column \"{}\" to \"{}\"",
+                was.name, now.name
+            )));
+        }
+        if was.ty != now.ty {
+            return Err(Error::SqlParse(format!(
+                "cannot change data type of view column \"{}\" from {:?} to {:?}",
+                was.name, was.ty, now.ty
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A counter hands out `last_issued + 1, +2, ...`. `mark` is the persisted
@@ -142,11 +187,23 @@ impl<E: StorageEngine> Catalog<E> {
             initialize_system_tables(&*engine)?;
         }
         let tables = load_system_tables(&*engine)?;
+        let views: HashMap<String, StoredView> = read_all_views(&*engine)?
+            .into_iter()
+            .map(|(id, parts, def)| {
+                let stored = StoredView {
+                    id,
+                    parts,
+                    def: Arc::new(def),
+                };
+                (stored.def.name.clone(), stored)
+            })
+            .collect();
 
         let max_user_id = tables
             .values()
             .filter(|s| !s.table_id.is_system())
             .map(|s| s.table_id.0)
+            .chain(views.values().map(|v| v.id.0))
             .max()
             .unwrap_or(FIRST_USER_TABLE_ID - 1);
 
@@ -183,7 +240,109 @@ impl<E: StorageEngine> Catalog<E> {
             index_data_dir,
             index_opener,
             counters: Mutex::new(HashMap::new()),
+            views: RwLock::new(views),
         })
+    }
+
+    /// Hand out the next id of the table id space (tables and views), with
+    /// its mark persisted first. Called under `ddl_mutex`.
+    fn allocate_table_id(&self) -> Result<TableId> {
+        let id = self.next_user_table_id.fetch_add(1, Ordering::SeqCst);
+        if id >= FIRST_SYSTEM_TABLE_ID {
+            return Err(Error::StorageCorrupted(format!(
+                "user table id space exhausted at {}",
+                id
+            )));
+        }
+        // The mark goes first: a crash between the two writes strands an id,
+        // never hands one out twice.
+        write_id_marks(
+            &*self.engine,
+            id + 1,
+            self.next_index_id.load(Ordering::SeqCst),
+        )?;
+        Ok(TableId(id))
+    }
+
+    /// The view called `name`, if there is one.
+    pub fn get_view(&self, name: &str) -> Option<Arc<ViewDef>> {
+        self.views.read().get(name).map(|v| v.def.clone())
+    }
+
+    /// The views that name `relation` (a table or a view) directly.
+    pub fn view_dependents(&self, relation: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .views
+            .read()
+            .values()
+            .filter(|v| v.def.depends_on.iter().any(|d| d == relation))
+            .map(|v| v.def.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `CREATE [OR REPLACE] VIEW`. A table of the same name, or a view without
+    /// OR REPLACE, is an error. A replacement must keep the old columns (names
+    /// and types, in order) and may add columns at the end, as in Postgres.
+    pub fn create_view(&self, def: ViewDef, or_replace: bool) -> Result<()> {
+        if def.name.starts_with("__sys_") || def.name.len() > 128 {
+            return Err(Error::SqlParse(format!(
+                "view name '{}' is reserved or longer than 128 bytes",
+                def.name
+            )));
+        }
+        let _guard = self.ddl_mutex.lock();
+        if self.tables.read().contains_key(&def.name) {
+            return Err(Error::TableAlreadyExists { name: def.name });
+        }
+        let old = self
+            .views
+            .read()
+            .get(&def.name)
+            .map(|v| (v.id, v.parts, v.def.clone()));
+        let (id, old_parts) = match old {
+            None => (self.allocate_table_id()?, 0),
+            Some(_) if !or_replace => return Err(Error::TableAlreadyExists { name: def.name }),
+            Some((id, parts, old_def)) => {
+                check_view_replacement(&old_def, &def)?;
+                (id, parts)
+            }
+        };
+        let parts = write_view_rows(&*self.engine, id, &def, old_parts)?;
+        let name = def.name.clone();
+        self.views.write().insert(
+            name,
+            StoredView {
+                id,
+                parts,
+                def: Arc::new(def),
+            },
+        );
+        Ok(())
+    }
+
+    /// `DROP VIEW a, b`: all the views together, as Postgres. Refused while a
+    /// view that is not dropped names one of them.
+    pub fn drop_views(&self, names: &[String]) -> Result<()> {
+        let _guard = self.ddl_mutex.lock();
+        let mut doomed = Vec::with_capacity(names.len());
+        for name in names {
+            let mut outside = self.view_dependents(name);
+            outside.retain(|view| !names.contains(view));
+            refuse_dependents(&outside, "view", name)?;
+            let views = self.views.read();
+            let stored = views
+                .get(name)
+                .ok_or_else(|| Error::SqlParse(format!("view \"{name}\" does not exist")))?;
+            doomed.push((name, stored.id, stored.parts));
+        }
+        for (name, id, parts) in doomed {
+            delete_view_rows(&*self.engine, id, parts)?;
+            let removed = self.views.write().remove(name);
+            assert!(removed.is_some(), "the view was present under the DDL lock");
+        }
+        Ok(())
     }
 
     /// Create a new user table. Returns its assigned `TableId`.
@@ -223,28 +382,13 @@ impl<E: StorageEngine> Catalog<E> {
         }
 
         let _guard = self.ddl_mutex.lock();
-        if self.tables.read().contains_key(&name) {
+        if self.tables.read().contains_key(&name) || self.views.read().contains_key(&name) {
             return Err(Error::TableAlreadyExists { name });
         }
 
-        let id = self.next_user_table_id.fetch_add(1, Ordering::SeqCst);
-        if id >= FIRST_SYSTEM_TABLE_ID {
-            return Err(Error::StorageCorrupted(format!(
-                "user table id space exhausted at {}",
-                id
-            )));
-        }
-        let table_id = TableId(id);
+        let table_id = self.allocate_table_id()?;
         schema.name = name.clone();
         schema.table_id = table_id;
-
-        // The mark goes first: a crash between the two writes strands an id,
-        // never hands one out twice.
-        write_id_marks(
-            &*self.engine,
-            id + 1,
-            self.next_index_id.load(Ordering::SeqCst),
-        )?;
 
         // Persist into __sys_tables and __sys_columns. (Internal helpers in
         // system_tables that take a Schema and write the corresponding rows.)
@@ -333,6 +477,7 @@ impl<E: StorageEngine> Catalog<E> {
                 rule: ConstraintRule::PkNotNull, // repurposed; system tables are immutable
             });
         }
+        refuse_dependents(&self.view_dependents(name), "table", name)?;
 
         let handles = self.indexes_for_table(schema.table_id, &schema)?;
         for handle in &handles {
@@ -583,14 +728,15 @@ mod tests {
     fn open_initializes_fresh_engine() {
         let (catalog, _dir) = fresh_catalog();
         let names = catalog.list_tables();
-        // Five system tables after P14.1: tables, columns, indexes,
-        // table_stats, column_stats.
-        assert_eq!(names.len(), 5);
+        // Six system tables: tables, columns, indexes, table_stats,
+        // column_stats (P14.1), views (DB-22).
+        assert_eq!(names.len(), 6);
         assert!(names.contains(&"__sys_tables".to_string()));
         assert!(names.contains(&"__sys_columns".to_string()));
         assert!(names.contains(&"__sys_indexes".to_string()));
         assert!(names.contains(&"__sys_table_stats".to_string()));
         assert!(names.contains(&"__sys_column_stats".to_string()));
+        assert!(names.contains(&"__sys_views".to_string()));
     }
 
     #[test]

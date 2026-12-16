@@ -417,8 +417,8 @@ SELECT DISTINCT a FROM t ORDER BY b
 statement error DISTINCT ON not supported
 SELECT DISTINCT ON (a) a FROM t
 
-statement error DISTINCT together with GROUP BY is not supported
-SELECT DISTINCT a FROM t GROUP BY a
+statement error DISTINCT together with GROUP BY and ORDER BY, LIMIT or OFFSET is not supported
+SELECT DISTINCT a FROM t GROUP BY a ORDER BY a
 
 query T
 EXPLAIN SELECT DISTINCT c FROM t ORDER BY c
@@ -550,3 +550,75 @@ SELECT DISTINCT * EXCLUDE (id) FROM t
 
 statement error a column list on a table alias is not supported
 SELECT x FROM t AS r(x, y, z, w)
+
+# DB-22: `t.*`, and `*` beside other items, as the upstream game_view view
+# uses them (`m.*`, `pm.*`, `ssp.*`). Each names the table's columns in order.
+# Values from Postgres 18.
+statement ok
+CREATE TABLE wa (id INT PRIMARY KEY, v INT)
+
+statement ok
+CREATE TABLE wb (id INT PRIMARY KEY, name VARCHAR(5))
+
+statement ok
+INSERT INTO wa VALUES (1, 10), (2, 20)
+
+statement ok
+INSERT INTO wb VALUES (1, 'x'), (2, 'y')
+
+query II
+SELECT a.* FROM wa a ORDER BY a.id
+----
+1 10
+2 20
+
+query TII
+SELECT b.name, a.* FROM wa a JOIN wb b ON a.id = b.id ORDER BY a.id
+----
+x 1 10
+y 2 20
+
+query III
+SELECT *, v * 2 AS w FROM wa ORDER BY id
+----
+1 10 20
+2 20 40
+
+query II
+SELECT d.w, d.v FROM (SELECT a.*, a.v + 1 AS w FROM wa a) d ORDER BY d.w
+----
+11 10
+21 20
+
+statement error table or alias 'z' not in FROM scope
+SELECT z.* FROM wa a
+
+# DB-22: DISTINCT together with GROUP BY (no ORDER BY or LIMIT), as the
+# upstream visible_tiles view uses it: DISTINCT runs over the grouped rows.
+# Values from Postgres 18.
+statement ok
+CREATE TABLE dg (id INT PRIMARY KEY, a INT, b INT)
+
+statement ok
+INSERT INTO dg VALUES (1, 1, 10), (2, 1, 10), (3, 2, 10), (4, 2, 20), (5, 3, 20)
+
+query II rowsort
+SELECT DISTINCT a, count(*) AS n FROM dg GROUP BY a
+----
+1 2
+2 2
+3 1
+
+query I rowsort
+SELECT DISTINCT count(*) AS n FROM dg GROUP BY a
+----
+1
+2
+
+query II rowsort
+SELECT DISTINCT b, min(a) FROM dg GROUP BY a, b
+----
+10 1
+10 2
+20 2
+20 3

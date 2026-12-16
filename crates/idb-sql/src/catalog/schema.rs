@@ -140,6 +140,21 @@ impl Schema {
     }
 }
 
+/// A view (DB-22): the text of its query, as the client sent it, and the
+/// columns that query had when the view was made. A query that names the view
+/// parses and binds `sql` again at that place, as a derived table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDef {
+    pub name: String,
+    /// The query after `AS`, byte for byte.
+    pub sql: String,
+    /// Output columns: names (after the view's own column list) and types.
+    pub columns: Vec<ColumnDef>,
+    /// The tables and views the query names directly (not through another
+    /// view). DROP of one of them is refused while this view exists.
+    pub depends_on: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

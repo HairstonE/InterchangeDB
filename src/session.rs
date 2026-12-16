@@ -160,7 +160,10 @@ impl<E: StorageEngine + 'static> Session<E> {
         let stmt = stmts.into_iter().next().unwrap();
         // A `$n` has no value here: substituting nothing refuses the statement
         // before any work, instead of running it with the parameter as NULL.
-        let logical = self.binder.bind(stmt)?.substitute_params(&[])?;
+        let logical = self
+            .binder
+            .bind_with_source(stmt, sql)?
+            .substitute_params(&[])?;
         self.execute_logical(logical)
     }
 
@@ -239,6 +242,11 @@ impl<E: StorageEngine + 'static> Session<E> {
                 self.handle_create_table_with_indexes(*table, indexes)
             }
             LogicalPlan::DropTable { names, if_exists } => self.handle_drop_table(names, if_exists),
+            LogicalPlan::CreateView { view, or_replace } => {
+                self.catalog.create_view(view, or_replace)?;
+                Ok(QueryResult::Ack)
+            }
+            LogicalPlan::DropView { names, if_exists } => self.handle_drop_view(names, if_exists),
             LogicalPlan::CreateIndex {
                 name,
                 table,
@@ -710,8 +718,20 @@ impl<E: StorageEngine + 'static> Session<E> {
         assert!(!names.is_empty(), "the binder keeps at least one name");
         let mut present = Vec::with_capacity(names.len());
         for name in names {
+            if self.catalog.get_view(&name).is_some() {
+                return Err(Error::SqlParse(format!(
+                    "\"{name}\" is not a table (use DROP VIEW to remove a view)"
+                )));
+            }
             match self.catalog.get_table(&name) {
-                Ok(_) => present.push(name),
+                Ok(_) => {
+                    crate::catalog::manager::refuse_dependents(
+                        &self.catalog.view_dependents(&name),
+                        "table",
+                        &name,
+                    )?;
+                    present.push(name)
+                }
                 Err(Error::TableNotFound { .. }) if if_exists => {}
                 Err(e) => return Err(e),
             }
@@ -721,6 +741,29 @@ impl<E: StorageEngine + 'static> Session<E> {
             if let Err(e) = self.delete_dropped_rows(schema, indexes) {
                 eprintln!("DROP TABLE {name}: row cleanup failed, rows left as garbage: {e}");
             }
+        }
+        Ok(QueryResult::Ack)
+    }
+
+    /// `DROP VIEW [IF EXISTS] a, b` (DB-22). As for DROP TABLE, every name is
+    /// checked before anything is dropped. A view has no rows to clean up.
+    fn handle_drop_view(&mut self, names: Vec<String>, if_exists: bool) -> Result<QueryResult> {
+        assert!(!names.is_empty(), "the binder keeps at least one name");
+        let mut present = Vec::with_capacity(names.len());
+        for name in names {
+            if self.catalog.get_table(&name).is_ok() {
+                return Err(Error::SqlParse(format!(
+                    "\"{name}\" is not a view (use DROP TABLE to remove a table)"
+                )));
+            }
+            match self.catalog.get_view(&name) {
+                Some(_) => present.push(name),
+                None if if_exists => {}
+                None => return Err(Error::SqlParse(format!("view \"{name}\" does not exist"))),
+            }
+        }
+        if !present.is_empty() {
+            self.catalog.drop_views(&present)?;
         }
         Ok(QueryResult::Ack)
     }

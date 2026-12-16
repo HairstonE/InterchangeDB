@@ -911,14 +911,10 @@ async fn sqlstate_by_error_kind() {
         ("SELECT nosuch_not_supported FROM k", "42703"),
         // The client's string holds the words of the other mapping: the code
         // follows the engine's message start or the error kind, not the text.
-        (
-            "CREATE VIEW v AS SELECT 'unknown column' AS status",
-            "0A000",
-        ),
-        (
-            "CREATE VIEW v AS SELECT 'column ''x'' not found' AS status",
-            "0A000",
-        ),
+        // (The refusal echoes the statement. DB-22 moved these rows off
+        // CREATE VIEW, which now runs.)
+        ("COMMENT ON TABLE k IS 'unknown column'", "0A000"),
+        ("COMMENT ON TABLE k IS 'column ''x'' not found'", "0A000"),
         ("SELECT 'not supported' FROM nosuch", "42P01"),
         (
             "SELECT 'column ''x'' not found' FROM k WHERE nosuch = 1",
@@ -1104,16 +1100,40 @@ fn first_cell(messages: &[Message]) -> String {
 /// after the engine accepted a statement; it guards the first DB-36 commit
 /// (257897d), which looked the tag up before the engine and panicked here. No
 /// statement kind that the binder accepts lacks a `command_name` arm. (Postgres
-/// runs DROP VIEW; 0A000 is this server's refusal.)
+/// refuses DROP SEQUENCE of a table with 42809; 0A000 is this server's refusal
+/// of every DROP kind but TABLE and VIEW. DB-22 moved this off DROP VIEW,
+/// which now runs.)
 #[tokio::test]
 async fn unsupported_statement_kind_is_refused_not_fatal() {
     let (mut stream, _) = raw_connect(start(8).await).await;
     raw_query(&mut stream, "CREATE TABLE d (id INT PRIMARY KEY)").await;
-    let reply = raw_query(&mut stream, "DROP VIEW d").await;
+    let reply = raw_query(&mut stream, "DROP SEQUENCE d").await;
     assert_eq!(error_code(&reply).as_deref(), Some("0A000"));
     assert_eq!(status(&reply), b'I');
     let again = raw_query(&mut stream, "SELECT id FROM d").await;
     assert_eq!(tags(&again), vec!["SELECT 0"]);
+}
+
+/// Covers: the view tags (DB-22) as Postgres 18 sends them: `CREATE VIEW` for
+/// CREATE VIEW and for CREATE OR REPLACE VIEW, `DROP VIEW` for DROP VIEW, and
+/// a SELECT through the view.
+#[tokio::test]
+async fn view_tags() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(&mut stream, "CREATE TABLE vt (id INT PRIMARY KEY)").await;
+    raw_query(&mut stream, "INSERT INTO vt VALUES (1), (2)").await;
+    let create = raw_query(&mut stream, "CREATE VIEW vv AS SELECT id FROM vt").await;
+    assert_eq!(tags(&create), vec!["CREATE VIEW"]);
+    let replace = "CREATE OR REPLACE VIEW vv AS SELECT id FROM vt WHERE id > 1";
+    assert_eq!(
+        tags(&raw_query(&mut stream, replace).await),
+        vec!["CREATE VIEW"]
+    );
+    let read = raw_query(&mut stream, "SELECT id FROM vv").await;
+    assert_eq!(tags(&read), vec!["SELECT 1"]);
+    let drop = raw_query(&mut stream, "DROP VIEW vv").await;
+    assert_eq!(tags(&drop), vec!["DROP VIEW"]);
+    assert_eq!(status(&drop), b'I');
 }
 
 /// Covers: the command tags of the DDL statements DB-06 builds, as Postgres 18

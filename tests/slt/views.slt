@@ -1,0 +1,221 @@
+# DB-22: views. A view is stored as the text of its query; a FROM item that
+# names it binds that text there as a derived table. Every result and error
+# below was read from Postgres 18 with the same statements on TEMP tables and
+# TEMP views (this engine refuses TEMP views, so the file makes plain ones).
+
+statement ok
+CREATE TABLE vt (id INT PRIMARY KEY, v INT, name VARCHAR(10))
+
+statement ok
+INSERT INTO vt VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')
+
+statement ok
+CREATE VIEW vv AS SELECT id, v FROM vt WHERE v > 10
+
+query II rowsort
+SELECT * FROM vv
+----
+2 20
+3 30
+
+# The view's columns are named and filtered like a table's.
+query I
+SELECT v FROM vv WHERE id = 3
+----
+30
+
+# An alias on the view, and a join of the view with its own table.
+query IT rowsort
+SELECT w.id, t.name FROM vv AS w JOIN vt AS t ON t.id = w.id
+----
+2 b
+3 c
+
+# A view's column list renames the first columns; the rest keep their names.
+statement ok
+CREATE VIEW vn (a) AS SELECT id, v FROM vt
+
+query II rowsort
+SELECT a, v FROM vn
+----
+1 10
+2 20
+3 30
+
+statement error CREATE VIEW specifies more column names than columns
+CREATE VIEW vbad (a, b, c) AS SELECT id, v FROM vt
+
+statement error column "a" specified more than once
+CREATE VIEW vbad AS SELECT id AS a, v AS a FROM vt
+
+# A view over a view expands the same way.
+statement ok
+CREATE VIEW vvv AS SELECT id + v AS s FROM vv
+
+query I rowsort
+SELECT s FROM vvv
+----
+22
+33
+
+# Aggregates, ORDER BY and LIMIT in the stored query.
+statement ok
+CREATE VIEW vagg AS SELECT count(*) AS n, sum(v) AS total FROM vt
+
+query II
+SELECT n, total FROM vagg
+----
+3 60
+
+statement ok
+CREATE VIEW vtop AS SELECT id FROM vt ORDER BY v DESC LIMIT 2
+
+query I rowsort
+SELECT id FROM vtop
+----
+2
+3
+
+# A view with its own WITH clause.
+statement ok
+CREATE VIEW vwith AS WITH big AS (SELECT id FROM vt WHERE v >= 20) SELECT count(*) AS n FROM big
+
+query I
+SELECT n FROM vwith
+----
+2
+
+# The view reads the table as it is when the view is used, not when it was made.
+statement ok
+INSERT INTO vt VALUES (4, 40, 'd')
+
+query I
+SELECT count(*) FROM vv
+----
+3
+
+# An error in the query is an error at CREATE.
+statement error column 'nope' not found
+CREATE VIEW vbad AS SELECT nope FROM vt
+
+# Views and tables share one namespace.
+statement error already exists
+CREATE VIEW vt AS SELECT 1 AS x
+
+statement error already exists
+CREATE TABLE vv (a INT PRIMARY KEY)
+
+statement error already exists
+CREATE VIEW vv AS SELECT id FROM vt
+
+statement error "vv" is not a table
+DROP TABLE vv
+
+statement error "vt" is not a view
+DROP VIEW vt
+
+# DROP of a table or view that a view names is refused (no CASCADE).
+statement error cannot drop table vt because other objects depend on it
+DROP TABLE vt
+
+statement error cannot drop view vv because other objects depend on it
+DROP VIEW vv
+
+# CREATE OR REPLACE keeps the old columns, by name and type, and may add more.
+statement error cannot change name of view column "id" to "x"
+CREATE OR REPLACE VIEW vv AS SELECT id AS x, v FROM vt
+
+statement error cannot change data type of view column "v"
+CREATE OR REPLACE VIEW vv AS SELECT id, name AS v FROM vt
+
+statement error cannot drop columns from view
+CREATE OR REPLACE VIEW vv AS SELECT id FROM vt
+
+statement ok
+CREATE OR REPLACE VIEW vv AS SELECT id, v, v + 1 AS w FROM vt WHERE v > 20
+
+query III rowsort
+SELECT * FROM vv
+----
+3 30 31
+4 40 41
+
+# A view over the replaced view sees the new query.
+query I rowsort
+SELECT s FROM vvv
+----
+33
+44
+
+# OR REPLACE could make two views name each other. Postgres accepts that
+# REPLACE and fails each use of the view with this message; this engine fails
+# the REPLACE itself with the same message (NOTE in binder/view.rs), so the
+# old definition stays and the view still works.
+statement ok
+CREATE VIEW ca AS SELECT 1 AS x
+
+statement ok
+CREATE VIEW cb AS SELECT x FROM ca
+
+statement error infinite recursion detected in rules for relation "ca"
+CREATE OR REPLACE VIEW ca AS SELECT x FROM cb
+
+query I
+SELECT x FROM ca
+----
+1
+
+# Writes, TRUNCATE and indexes on a view are refused by name.
+statement error INSERT on a view is not supported
+INSERT INTO vagg VALUES (1, 2)
+
+statement error UPDATE on a view is not supported
+UPDATE vagg SET n = 1
+
+statement error DELETE on a view is not supported
+DELETE FROM vagg
+
+statement error TRUNCATE on a view is not supported
+TRUNCATE vagg
+
+statement error CREATE INDEX on a view is not supported
+CREATE INDEX vagg_n ON vagg (n)
+
+# Forms not built are refused by name.
+statement error CREATE MATERIALIZED VIEW is not supported
+CREATE MATERIALIZED VIEW vm AS SELECT id FROM vt
+
+statement error CREATE TEMPORARY VIEW is not supported
+CREATE TEMP VIEW vtemp AS SELECT id FROM vt
+
+statement error view options \(WITH \.\.\.\) is not supported
+CREATE VIEW vopt WITH (security_barrier = true) AS SELECT id FROM vt
+
+statement error DROP VIEW \.\.\. CASCADE is not supported
+DROP VIEW vv CASCADE
+
+# DROP VIEW [IF EXISTS], one or several names.
+statement ok
+DROP VIEW IF EXISTS nothere
+
+statement error view "nothere" does not exist
+DROP VIEW nothere
+
+statement ok
+DROP VIEW vvv, vagg
+
+statement error table 'vvv' not found
+SELECT * FROM vvv
+
+# Views that name each other drop together, in one statement.
+statement error cannot drop view ca because other objects depend on it
+DROP VIEW ca
+
+statement ok
+DROP VIEW ca, cb
+
+statement ok
+DROP VIEW vv, vn, vtop, vwith
+
+statement ok
+DROP TABLE vt

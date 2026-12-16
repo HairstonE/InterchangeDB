@@ -30,8 +30,9 @@ use std::sync::Arc;
 
 use crate::catalog::ids::{
     SYS_COLUMNS_ID, SYS_COLUMN_STATS_ID, SYS_INDEXES_ID, SYS_TABLES_ID, SYS_TABLE_STATS_ID,
+    SYS_VIEWS_ID,
 };
-use crate::catalog::{ColumnDef, Schema};
+use crate::catalog::{ColumnDef, Schema, TableId, ViewDef};
 use crate::common::{Error, Result};
 use crate::layout::{DataLayout, LayoutCtx, RowLayout};
 use crate::storage::StorageEngine;
@@ -246,16 +247,53 @@ pub fn sys_column_stats_schema() -> Schema {
     }
 }
 
-/// All five system schemas, in initialization order. Earlier schemas
+/// Bytes of a view definition per `__sys_views` row: a row must fit one
+/// B-tree leaf (about 4 KB), and a view's text can be longer.
+const VIEW_CHUNK_BYTES: usize = 3072;
+
+/// Hardcoded schema for `__sys_views` (DB-22). A view's definition is a
+/// bincode blob cut into `VIEW_CHUNK_BYTES` pieces, one row each, keyed by
+/// (view id, piece number). View ids come from the table id space, so a view
+/// and a table never share an id.
+pub fn sys_views_schema() -> Schema {
+    Schema {
+        name: "__sys_views".to_string(),
+        table_id: SYS_VIEWS_ID,
+        columns: vec![
+            ColumnDef {
+                name: "view_id".to_string(),
+                ty: ColumnType::Int64,
+                nullable: false,
+                default: None,
+            },
+            ColumnDef {
+                name: "part".to_string(),
+                ty: ColumnType::Int64,
+                nullable: false,
+                default: None,
+            },
+            ColumnDef {
+                name: "def_part".to_string(),
+                ty: ColumnType::Bytes(VIEW_CHUNK_BYTES as u16),
+                nullable: false,
+                default: None,
+            },
+        ],
+        primary_key: vec![0, 1],
+    }
+}
+
+/// All six system schemas, in initialization order. Earlier schemas
 /// must be initialized first because each `create_table` step writes a
 /// row into `__sys_tables` + `__sys_columns`.
-fn all_system_schemas() -> [Schema; 5] {
+fn all_system_schemas() -> [Schema; 6] {
     [
         sys_tables_schema(),
         sys_columns_schema(),
         sys_indexes_schema(),
         sys_table_stats_schema(),
         sys_column_stats_schema(),
+        sys_views_schema(),
     ]
 }
 
@@ -318,6 +356,16 @@ pub fn load_system_tables<E: StorageEngine>(engine: &E) -> Result<HashMap<String
         };
         let schema = Schema::deserialize_from_blob(blob)?;
         schemas.insert(schema.name.clone(), Arc::new(schema));
+    }
+
+    // NOTE (DB-22): a catalog made before views has no `__sys_views`. It is
+    // created here, once, so such a catalog opens (instead of failing the
+    // drift check below); every other missing system table is still drift.
+    if !schemas.contains_key("__sys_views") && schemas.contains_key("__sys_tables") {
+        let views = sys_views_schema();
+        write_sys_tables_row(engine, &views)?;
+        write_sys_columns_rows(engine, &views)?;
+        schemas.insert(views.name.clone(), Arc::new(views));
     }
 
     // Drift detection — every hardcoded system schema must be present and
@@ -721,6 +769,100 @@ pub fn write_id_marks<E: StorageEngine>(
             row_count: packed as i64,
         },
     )
+}
+
+fn sys_views_ctx_types() -> Vec<ColumnType> {
+    sys_views_schema().column_types()
+}
+
+/// Write the rows of a view's definition under `view_id`. `old_parts` rows of
+/// an earlier definition (CREATE OR REPLACE) are removed first.
+pub fn write_view_rows<E: StorageEngine>(
+    engine: &E,
+    view_id: TableId,
+    def: &ViewDef,
+    old_parts: usize,
+) -> Result<usize> {
+    delete_view_rows(engine, view_id, old_parts)?;
+    let column_types = sys_views_ctx_types();
+    let ctx = LayoutCtx {
+        column_types: &column_types,
+        table_id: SYS_VIEWS_ID,
+    };
+    let blob = to_blob(def, "ViewDef")?;
+    let parts: Vec<&[u8]> = blob.chunks(VIEW_CHUNK_BYTES).collect();
+    for (part, bytes) in parts.iter().enumerate() {
+        let pk = encode_int64_pair_pk(i64::from(view_id.0), part as i64)?;
+        let values = [
+            Value::Int64(i64::from(view_id.0)),
+            Value::Int64(part as i64),
+            Value::Bytes(bytes.to_vec()),
+        ];
+        RowLayout.put_row(engine, ctx, &pk, &values)?;
+    }
+    assert!(!parts.is_empty(), "a serialized view is never empty");
+    Ok(parts.len())
+}
+
+/// Remove the `parts` rows of the view `view_id`.
+pub fn delete_view_rows<E: StorageEngine>(
+    engine: &E,
+    view_id: TableId,
+    parts: usize,
+) -> Result<()> {
+    let column_types = sys_views_ctx_types();
+    let ctx = LayoutCtx {
+        column_types: &column_types,
+        table_id: SYS_VIEWS_ID,
+    };
+    for part in 0..parts {
+        let pk = encode_int64_pair_pk(i64::from(view_id.0), part as i64)?;
+        RowLayout.delete_row(engine, ctx, &pk)?;
+    }
+    Ok(())
+}
+
+/// Every stored view as `(view id, piece count, definition)`. Rows come in key
+/// order, so a view's pieces arrive together and in order.
+pub fn read_all_views<E: StorageEngine>(engine: &E) -> Result<Vec<(TableId, usize, ViewDef)>> {
+    let column_types = sys_views_ctx_types();
+    let ctx = LayoutCtx {
+        column_types: &column_types,
+        table_id: SYS_VIEWS_ID,
+    };
+    let corrupt = |what: &str| Error::StorageCorrupted(format!("__sys_views: {what}"));
+    let mut pieces: Vec<(i64, Vec<u8>, usize)> = Vec::new();
+    for row in RowLayout.scan_table(engine, ctx) {
+        let (_pk, values) = row?;
+        let [Value::Int64(view_id), Value::Int64(part), Value::Bytes(bytes)] = values.as_slice()
+        else {
+            return Err(corrupt("row shape"));
+        };
+        match pieces.last_mut() {
+            Some((id, blob, count)) if id == view_id => {
+                if *part != *count as i64 {
+                    return Err(corrupt("pieces out of order"));
+                }
+                blob.extend_from_slice(bytes);
+                *count += 1;
+            }
+            _ => {
+                if *part != 0 {
+                    return Err(corrupt("first piece missing"));
+                }
+                pieces.push((*view_id, bytes.clone(), 1));
+            }
+        }
+    }
+    pieces
+        .into_iter()
+        .map(|(id, blob, count)| {
+            let def: ViewDef = bincode::deserialize(&blob)
+                .map_err(|e| corrupt(&format!("decode view {id}: {e}")))?;
+            let id = u32::try_from(id).map_err(|_| corrupt("view id out of range"))?;
+            Ok((TableId(id), count, def))
+        })
+        .collect()
 }
 
 /// Upsert a `__sys_column_stats` row.

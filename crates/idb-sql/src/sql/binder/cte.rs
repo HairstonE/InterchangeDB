@@ -386,6 +386,21 @@ impl<E: StorageEngine> Binder<E> {
         self.cte.borrow_mut().recursive = Some(scope);
     }
 
+    /// Bind a view's query (DB-22) as the body of a derived table, in a WITH
+    /// state of its own: the using statement's WITH names are not visible
+    /// inside the view, and the view's own WITH is allowed.
+    pub(super) fn bind_view_body(&self, mut query: Query, depth: usize) -> Result<BoundSelect> {
+        let saved = std::mem::take(&mut *self.cte.borrow_mut());
+        let result = match query.with.take() {
+            Some(with) => self
+                .declare_ctes(with)
+                .and_then(|()| self.bind_select_query(query, depth, Vec::new())),
+            None => self.bind_select_query(query, depth, Vec::new()),
+        };
+        *self.cte.borrow_mut() = saved;
+        result
+    }
+
     /// True while the step of a recursive name is being bound, where a
     /// subquery in FROM is refused.
     pub(super) fn in_recursive_step(&self) -> bool {

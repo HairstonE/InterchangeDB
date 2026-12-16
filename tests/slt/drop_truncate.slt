@@ -116,10 +116,11 @@ DROP TABLE keep PURGE
 statement error DROP TEMPORARY TABLE is not supported
 DROP TEMPORARY TABLE keep
 
-statement error DROP of anything but a table is not supported
+# DB-22: DROP VIEW runs; of a table it is an error, as in Postgres 18.
+statement error "keep" is not a view
 DROP VIEW keep
 
-statement error DROP of anything but a table is not supported
+statement error DROP of anything but a table or a view is not supported
 DROP INDEX t_by_b
 
 # Every refused DROP left the table alone.

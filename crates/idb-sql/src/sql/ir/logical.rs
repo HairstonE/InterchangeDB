@@ -18,7 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{ColumnDef, IndexBackend, Schema};
+use crate::catalog::{ColumnDef, IndexBackend, Schema, ViewDef};
 use crate::common::{Error, Result};
 use crate::sql::ir::expr::{Expression, Predicate};
 use crate::sql::ir::function::STRING_CHARS_MAX;
@@ -54,6 +54,19 @@ pub enum LogicalPlan {
 
     /// `DROP TABLE [IF EXISTS] name [, name ...]`. Session-handled DDL.
     DropTable {
+        names: Vec<String>,
+        if_exists: bool,
+    },
+
+    /// `CREATE [OR REPLACE] VIEW` (DB-22), its query already bound once to
+    /// check it and to fix `view.columns`. Session-handled DDL.
+    CreateView {
+        view: ViewDef,
+        or_replace: bool,
+    },
+
+    /// `DROP VIEW [IF EXISTS] name [, name ...]`. Session-handled DDL.
+    DropView {
         names: Vec<String>,
         if_exists: bool,
     },
@@ -631,6 +644,8 @@ impl LogicalPlan {
             plan @ (LogicalPlan::CreateTable { .. }
             | LogicalPlan::CreateTableWithIndexes { .. }
             | LogicalPlan::DropTable { .. }
+            | LogicalPlan::CreateView { .. }
+            | LogicalPlan::DropView { .. }
             | LogicalPlan::CreateIndex { .. }
             | LogicalPlan::Analyze { .. }
             | LogicalPlan::BeginTxn

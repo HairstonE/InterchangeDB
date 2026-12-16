@@ -168,3 +168,32 @@ EXPLAIN SELECT region, SUM(total), SUM(total) * 2 FROM sales GROUP BY region
 Compute[c0, c1, (c1 * 2)]
 HashAggregate[group=(c1), SUM(c2)]
 SeqScan(sales)
+
+# DB-22: a CASE whose branches are strings of different lengths types as the
+# longer string (Postgres: text), at the top level and as a derived table's
+# column, as the upstream render_3d_frame view does. Values from Postgres 18.
+statement ok
+CREATE TABLE cs (id INT PRIMARY KEY, d INT)
+
+statement ok
+INSERT INTO cs VALUES (1, 1), (2, 5), (3, 9)
+
+query IT
+SELECT id, CASE WHEN d < 2 THEN '-' WHEN d < 6 THEN '█' ELSE 'far' END AS ch FROM cs ORDER BY id
+----
+1 -
+2 █
+3 far
+
+query IT
+SELECT x.id, x.ch FROM (SELECT id, CASE WHEN d < 2 THEN '.' ELSE '▓▓' END AS ch FROM cs) x WHERE x.ch <> '.' ORDER BY x.id
+----
+2 ▓▓
+3 ▓▓
+
+query I
+SELECT length(CASE WHEN id = 1 THEN 'ab' ELSE 'abcd' END) FROM cs ORDER BY id
+----
+2
+4
+4

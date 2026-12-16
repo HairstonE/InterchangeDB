@@ -584,3 +584,20 @@ query T
 SELECT ('a' || 'b') || 'c'
 ----
 abc
+
+# DB-22: rpad, as the upstream screen view pads its rows. A `|` is appended
+# so the padding shows. Values from Postgres 18.
+query TTTTTTT
+SELECT rpad('ab', 5, '*') || '|', rpad('abcdef', 3) || '|', rpad('ab', 0) || '|', rpad('ab', -2) || '|', rpad('ab', 6, 'xy') || '|', rpad('ab', 4, '') || '|', rpad('é', 3, '█') || '|'
+----
+ab***| abc| | | abxyxy| ab| é██|
+
+query T
+SELECT rpad('ab', 4) || '|'
+----
+ab  |
+
+query BBB
+SELECT rpad(NULL, 3) IS NULL, rpad('a', NULL) IS NULL, rpad('a', 3, NULL) IS NULL
+----
+true true true

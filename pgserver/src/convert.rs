@@ -4,7 +4,7 @@
 use interchangedb::types::{civil, float8_text, ColumnType, Value};
 use interchangedb::Error;
 use pgwire::api::Type;
-use sqlparser::ast::Statement;
+use sqlparser::ast::{ObjectType, Statement};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
@@ -192,7 +192,14 @@ pub fn command_name(statement: &Statement) -> &'static str {
         Statement::Rollback { .. } => "ROLLBACK",
         Statement::Explain { .. } => "EXPLAIN",
         Statement::Analyze { .. } => "ANALYZE",
-        // The binder accepts only DROP TABLE; every other DROP kind is refused.
+        // Postgres sends `CREATE VIEW` also for CREATE OR REPLACE VIEW.
+        Statement::CreateView { .. } => "CREATE VIEW",
+        Statement::Drop {
+            object_type: ObjectType::View,
+            ..
+        } => "DROP VIEW",
+        // The binder accepts only DROP TABLE and DROP VIEW; every other DROP
+        // kind is refused.
         Statement::Drop { .. } => "DROP TABLE",
         Statement::Truncate { .. } => "TRUNCATE TABLE",
         // The binder refuses every other kind, so no result reaches here for

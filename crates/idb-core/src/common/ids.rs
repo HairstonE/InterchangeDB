@@ -30,6 +30,9 @@ pub const SYS_TABLE_STATS_ID: TableId = TableId(0xFFFF_0004);
 /// One row per (table_id, column_id), carrying per-column NDV +
 /// histogram blob.
 pub const SYS_COLUMN_STATS_ID: TableId = TableId(0xFFFF_0005);
+/// Hardcoded id of the `__sys_views` system table (DB-22). One row per
+/// chunk of a view's serialized definition.
+pub const SYS_VIEWS_ID: TableId = TableId(0xFFFF_0006);
 
 /// Identifier for a table — user or system. Persisted in `__sys_tables` and
 /// embedded as the prefix of every storage key for that table's rows.

@@ -173,7 +173,7 @@ statement error REPLACE INTO is not supported
 REPLACE INTO a VALUES (1, 1)
 
 # CREATE TABLE
-statement error IF NOT EXISTS is not supported
+statement ok
 CREATE TABLE IF NOT EXISTS a (id INT PRIMARY KEY)
 
 statement error DEFAULT is not supported

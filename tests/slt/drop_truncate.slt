@@ -1,0 +1,275 @@
+# DB-06: DROP TABLE, CREATE TABLE IF NOT EXISTS, TRUNCATE. DOOMbench's
+# schema.sql starts every table with DROP TABLE IF EXISTS and a seed file
+# uses TRUNCATE. Expected results follow Postgres (not re-checked against a
+# live Postgres 18 for this file; see the DB-06 report).
+
+# --- DROP TABLE IF EXISTS on a table that is not there: success ------------
+statement ok
+DROP TABLE IF EXISTS nothing_here
+
+statement error table 'nothing_here' not found
+DROP TABLE nothing_here
+
+# --- drop, then recreate with another column list: empty, new definition ----
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, a INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20)
+
+statement ok
+DROP TABLE t
+
+statement error table 't' not found
+SELECT * FROM t
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(8), b INT)
+
+query I
+SELECT COUNT(*) FROM t
+----
+0
+
+# The same key as an old row inserts without a duplicate-key error.
+statement ok
+INSERT INTO t VALUES (1, 'x', 5)
+
+query ITI
+SELECT id, name, b FROM t
+----
+1 x 5
+
+# --- drop with an index, recreate the index name ---------------------------
+statement ok
+CREATE INDEX t_by_b ON t (b)
+
+statement ok
+DROP TABLE IF EXISTS t
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, b INT)
+
+statement ok
+CREATE INDEX t_by_b ON t (b)
+
+query I
+SELECT COUNT(*) FROM t WHERE b = 5
+----
+0
+
+statement ok
+INSERT INTO t VALUES (7, 5)
+
+query I
+SELECT id FROM t WHERE b = 5
+----
+7
+
+# --- several tables in one DROP --------------------------------------------
+statement ok
+CREATE TABLE u (id INT PRIMARY KEY)
+
+statement ok
+DROP TABLE u, t
+
+statement error table 'u' not found
+SELECT * FROM u
+
+statement error table 't' not found
+SELECT * FROM t
+
+# A missing name fails the whole statement; the present table survives.
+statement ok
+CREATE TABLE u (id INT PRIMARY KEY)
+
+statement error table 'missing' not found
+DROP TABLE u, missing
+
+statement ok
+SELECT * FROM u
+
+# With IF EXISTS the present one is dropped and the missing one skipped.
+statement ok
+DROP TABLE IF EXISTS u, missing
+
+statement error table 'u' not found
+SELECT * FROM u
+
+# RESTRICT is the default.
+statement ok
+CREATE TABLE r (id INT PRIMARY KEY)
+
+statement ok
+DROP TABLE r RESTRICT
+
+# --- DROP refusals ----------------------------------------------------------
+statement ok
+CREATE TABLE keep (id INT PRIMARY KEY, v INT)
+
+statement error DROP TABLE \.\.\. CASCADE is not supported
+DROP TABLE keep CASCADE
+
+statement error DROP TABLE \.\.\. PURGE is not supported
+DROP TABLE keep PURGE
+
+statement error DROP TEMPORARY TABLE is not supported
+DROP TEMPORARY TABLE keep
+
+statement error DROP of anything but a table is not supported
+DROP VIEW keep
+
+statement error DROP of anything but a table is not supported
+DROP INDEX t_by_b
+
+# Every refused DROP left the table alone.
+statement ok
+SELECT * FROM keep
+
+# --- CREATE TABLE IF NOT EXISTS ---------------------------------------------
+statement ok
+INSERT INTO keep VALUES (1, 100)
+
+# Exists, other column list: success, nothing changes (as Postgres).
+statement ok
+CREATE TABLE IF NOT EXISTS keep (other VARCHAR(8) PRIMARY KEY, more INT)
+
+query II
+SELECT id, v FROM keep
+----
+1 100
+
+statement ok
+CREATE TABLE IF NOT EXISTS fresh (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO fresh VALUES (1)
+
+# The table now exists, so the second one changes nothing and keeps the row.
+statement ok
+CREATE TABLE IF NOT EXISTS fresh (id INT PRIMARY KEY)
+
+query I
+SELECT COUNT(*) FROM fresh
+----
+1
+
+# Without IF NOT EXISTS an existing table is still an error.
+statement error already exists
+CREATE TABLE keep (id INT PRIMARY KEY)
+
+# --- TRUNCATE ----------------------------------------------------------------
+statement ok
+CREATE TABLE tr (id INT PRIMARY KEY, k INT)
+
+statement ok
+CREATE INDEX tr_by_k ON tr (k)
+
+statement ok
+INSERT INTO tr VALUES (1, 5), (2, 5), (3, 6)
+
+statement ok
+TRUNCATE TABLE tr
+
+query I
+SELECT COUNT(*) FROM tr
+----
+0
+
+# Index entries are gone too, and the definition (and index) stays usable.
+query I
+SELECT COUNT(*) FROM tr WHERE k = 5
+----
+0
+
+statement ok
+INSERT INTO tr VALUES (1, 5), (9, 5)
+
+query I rowsort
+SELECT id FROM tr WHERE k = 5
+----
+1
+9
+
+# Without the TABLE keyword.
+statement ok
+TRUNCATE tr
+
+query I
+SELECT COUNT(*) FROM tr
+----
+0
+
+statement error table 'no_such' not found
+TRUNCATE no_such
+
+# TRUNCATE is transactional: ROLLBACK restores the rows, COMMIT keeps it empty.
+statement ok
+INSERT INTO tr VALUES (1, 5), (2, 6)
+
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE tr
+
+query I
+SELECT COUNT(*) FROM tr
+----
+0
+
+statement ok
+ROLLBACK
+
+query I
+SELECT COUNT(*) FROM tr
+----
+2
+
+statement ok
+BEGIN
+
+statement ok
+TRUNCATE tr
+
+statement ok
+COMMIT
+
+query I
+SELECT COUNT(*) FROM tr
+----
+0
+
+# --- TRUNCATE refusals --------------------------------------------------------
+statement error TRUNCATE \.\.\. PARTITION is not supported
+TRUNCATE tr PARTITION (1)
+
+# Several tables, RESTART IDENTITY, CASCADE and ONLY are parse errors in the
+# parser, so they fail loudly before the binder.
+statement error
+TRUNCATE tr, keep
+
+statement error
+TRUNCATE tr RESTART IDENTITY
+
+statement error
+TRUNCATE tr CASCADE
+
+statement error
+TRUNCATE ONLY tr
+
+# --- DROP inside an explicit transaction: not undone by ROLLBACK (like CREATE TABLE) ---
+statement ok
+CREATE TABLE intx (id INT PRIMARY KEY)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE intx
+
+statement ok
+ROLLBACK
+
+statement error table 'intx' not found
+SELECT * FROM intx

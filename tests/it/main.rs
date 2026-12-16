@@ -55,6 +55,7 @@ mod deterministic_test;
 mod disk_manager_conformance;
 mod doombench_test;
 mod doombench_upstream_parse_test;
+mod drop_table_reopen_test;
 mod dst_recovery_test;
 mod elle_history_test;
 mod engine_conformance;

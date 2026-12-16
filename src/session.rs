@@ -219,7 +219,9 @@ impl<E: StorageEngine + 'static> Session<E> {
                 name,
                 columns,
                 primary_key,
-            } => self.handle_create_table(name, columns, primary_key),
+                if_not_exists,
+            } => self.handle_create_table(name, columns, primary_key, if_not_exists),
+            LogicalPlan::DropTable { names, if_exists } => self.handle_drop_table(names, if_exists),
             LogicalPlan::CreateIndex {
                 name,
                 table,
@@ -626,6 +628,7 @@ impl<E: StorageEngine + 'static> Session<E> {
         name: String,
         columns: Vec<ColumnDef>,
         primary_key: Vec<usize>,
+        if_not_exists: bool,
     ) -> Result<QueryResult> {
         // Catalog assigns the real `table_id` — we pass 0 as a placeholder.
         let schema = Schema {
@@ -634,8 +637,73 @@ impl<E: StorageEngine + 'static> Session<E> {
             columns,
             primary_key,
         };
-        self.catalog.create_table(name, schema)?;
+        match self.catalog.create_table(name, schema) {
+            Ok(_) => Ok(QueryResult::Ack),
+            // As Postgres: an existing table is success even if its columns differ.
+            Err(Error::TableAlreadyExists { .. }) if if_not_exists => Ok(QueryResult::Ack),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `DROP TABLE [IF EXISTS] a, b`. All names are checked first, so a missing
+    /// one fails the whole statement before anything is dropped (as Postgres).
+    ///
+    /// NOTE: DDL is not transactional in this engine. Like CREATE TABLE, a DROP
+    /// takes effect at once and ROLLBACK does not undo it. The catalog entries
+    /// go first; the table's rows and index entries are deleted afterwards as
+    /// cleanup, in a transaction of their own (in the session's, a ROLLBACK
+    /// would bring them back). Table and index ids are never reused, so rows
+    /// the cleanup cannot see or delete (for example rows inserted by a
+    /// transaction still open) are unreachable garbage, not another table's
+    /// rows; the DROP has succeeded either way. Dropped index files stay on
+    /// disk (leaked space).
+    fn handle_drop_table(&mut self, names: Vec<String>, if_exists: bool) -> Result<QueryResult> {
+        assert!(!names.is_empty(), "the binder keeps at least one name");
+        let mut present = Vec::with_capacity(names.len());
+        for name in names {
+            match self.catalog.get_table(&name) {
+                Ok(_) => present.push(name),
+                Err(Error::TableNotFound { .. }) if if_exists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for name in present {
+            let (schema, indexes) = self.catalog.drop_table(&name)?;
+            if let Err(e) = self.delete_dropped_rows(schema, indexes) {
+                eprintln!("DROP TABLE {name}: row cleanup failed, rows left as garbage: {e}");
+            }
+        }
         Ok(QueryResult::Ack)
+    }
+
+    /// Delete every row (and index entry) of a table already removed from the
+    /// catalog, in one transaction of its own.
+    fn delete_dropped_rows(
+        &self,
+        schema: Arc<Schema>,
+        indexes: Vec<crate::catalog::IndexHandle>,
+    ) -> Result<()> {
+        let txn_id = self.database.begin_txn(TxnMode::ReadWrite)?;
+        let run = || -> Result<()> {
+            let table = crate::table::Table::with_indexes(
+                Arc::new(self.database.txn_engine_handle(txn_id)?),
+                schema.clone(),
+                crate::layout::RowLayout,
+                indexes,
+            );
+            for row in table.scan()? {
+                let pk: Vec<Value> = schema.primary_key.iter().map(|&i| row[i].clone()).collect();
+                table.delete_by_pk(&pk)?;
+            }
+            Ok(())
+        };
+        match run() {
+            Ok(()) => self.database.commit_txn(txn_id),
+            Err(e) => {
+                let _ = self.database.txn_abort(txn_id);
+                Err(e)
+            }
+        }
     }
 
     /// P14.2: ANALYZE TABLE. Single full-table scan that materializes

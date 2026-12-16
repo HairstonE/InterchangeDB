@@ -666,6 +666,8 @@ where
                 client,
                 match statement {
                     Statement::Insert(_) => Tag::new(name).with_oid(0).with_rows(count),
+                    // TRUNCATE runs as a DELETE here, but Postgres sends no count.
+                    Statement::Truncate { .. } => Tag::new(name),
                     _ => Tag::new(name).with_rows(count),
                 },
             )

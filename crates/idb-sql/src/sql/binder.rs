@@ -344,6 +344,20 @@ impl<E: StorageEngine> Binder<E> {
         match stmt {
             Statement::CreateTable(ct) => self.bind_create_table(ct),
             Statement::CreateIndex(ci) => self.bind_create_index(ci),
+            Statement::Drop {
+                object_type,
+                if_exists,
+                names,
+                cascade,
+                restrict: _, // The Postgres default; accepting it changes nothing.
+                purge,
+                temporary,
+            } => bind_drop(object_type, if_exists, names, cascade, purge, temporary),
+            Statement::Truncate {
+                table_name,
+                partitions,
+                table: _, // The optional TABLE keyword.
+            } => self.bind_truncate(&table_name, partitions.is_some()),
             Statement::Query(q) => self.bind_query(*q),
             Statement::Insert(ins) => self.bind_insert(ins),
             Statement::Update {
@@ -621,6 +635,7 @@ impl<E: StorageEngine> Binder<E> {
             name,
             columns,
             primary_key,
+            if_not_exists: ct.if_not_exists,
         })
     }
 
@@ -1468,6 +1483,20 @@ impl<E: StorageEngine> Binder<E> {
         })
     }
 
+    /// `TRUNCATE [TABLE] name` is an unfiltered DELETE: same row and index
+    /// maintenance, and it is transactional (ROLLBACK restores the rows), as in
+    /// Postgres. The parser rejects several tables, ONLY, RESTART IDENTITY and
+    /// CASCADE before the binder sees them; PARTITION it accepts, so we refuse it.
+    fn bind_truncate(&self, name: &ObjectName, has_partitions: bool) -> Result<LogicalPlan> {
+        refuse_present(&[(has_partitions, "TRUNCATE ... PARTITION")])?;
+        let table = object_name_to_string(name);
+        self.catalog.get_table(&table)?;
+        Ok(LogicalPlan::Delete {
+            table,
+            filter: None,
+        })
+    }
+
     // -----------------------------------------------------------------------
     // DELETE
     // -----------------------------------------------------------------------
@@ -1626,6 +1655,32 @@ fn refused(clause: &str) -> Error {
     Error::SqlParse(format!("binder: {clause} is not supported"))
 }
 
+/// `DROP TABLE [IF EXISTS] name [, name ...]`. Other object kinds, CASCADE,
+/// PURGE and TEMPORARY are refused.
+fn bind_drop(
+    object_type: ast::ObjectType,
+    if_exists: bool,
+    names: Vec<ObjectName>,
+    cascade: bool,
+    purge: bool,
+    temporary: bool,
+) -> Result<LogicalPlan> {
+    refuse_present(&[
+        (
+            object_type != ast::ObjectType::Table,
+            "DROP of anything but a table",
+        ),
+        (cascade, "DROP TABLE ... CASCADE"),
+        (purge, "DROP TABLE ... PURGE"),
+        (temporary, "DROP TEMPORARY TABLE"),
+    ])?;
+    assert!(!names.is_empty(), "the parser requires at least one name");
+    Ok(LogicalPlan::DropTable {
+        names: names.iter().map(object_name_to_string).collect(),
+        if_exists,
+    })
+}
+
 /// The table an UPDATE or DELETE writes to. Every field of the table factor
 /// is named so that a new one cannot be dropped silently; `name` is the only
 /// one the binder reads. An alias is refused because the WHERE and SET
@@ -1665,15 +1720,15 @@ fn dml_target_name(relation: &TableFactor, verb: &str) -> Result<String> {
 /// field sqlparser adds later fails to compile here instead of being ignored.
 /// Only `name`, `columns` and `constraints` are read elsewhere (constraints
 /// are checked in `refuse_unread_constraints`); every other field is refused
-/// when set. `CREATE TABLE IF NOT EXISTS` is refused too: accepting it without
-/// the existence check would be wrong when the table exists.
+/// when set. `CREATE TABLE IF NOT EXISTS` is read by `bind_create_table`
+/// and checked against the catalog by the session.
 fn refuse_unread_create_table_clauses(ct: &ast::CreateTable) -> Result<()> {
     let ast::CreateTable {
         or_replace,
         temporary,
         external,
         global,
-        if_not_exists,
+        if_not_exists: _, // Read by `bind_create_table`.
         transient,
         volatile,
         name: _,
@@ -1716,7 +1771,6 @@ fn refuse_unread_create_table_clauses(ct: &ast::CreateTable) -> Result<()> {
         (*or_replace, "CREATE OR REPLACE TABLE"),
         (*temporary || global.is_some(), "CREATE TEMPORARY TABLE"),
         (*external, "CREATE EXTERNAL TABLE"),
-        (*if_not_exists, "CREATE TABLE IF NOT EXISTS"),
         (*transient, "CREATE TRANSIENT TABLE"),
         (*volatile, "CREATE VOLATILE TABLE"),
         (
@@ -5583,6 +5637,7 @@ mod tests {
                 name,
                 columns,
                 primary_key,
+                if_not_exists: _,
             } => {
                 assert_eq!(name, "t");
                 assert_eq!(columns.len(), 2);
@@ -5691,6 +5746,7 @@ mod tests {
                 name,
                 columns,
                 primary_key,
+                if_not_exists: _,
             } => {
                 let schema = Schema {
                     name: name.clone(),

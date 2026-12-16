@@ -185,6 +185,9 @@ pub fn command_name(statement: &Statement) -> &'static str {
         Statement::Rollback { .. } => "ROLLBACK",
         Statement::Explain { .. } => "EXPLAIN",
         Statement::Analyze { .. } => "ANALYZE",
+        // The binder accepts only DROP TABLE; every other DROP kind is refused.
+        Statement::Drop { .. } => "DROP TABLE",
+        Statement::Truncate { .. } => "TRUNCATE TABLE",
         // The binder refuses every other kind, so no result reaches here for
         // one; the tag is still total so that client input can never panic.
         _ => "OK",

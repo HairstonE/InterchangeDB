@@ -446,6 +446,20 @@ pub fn write_index_row<E: StorageEngine>(
     RowLayout.put_row(engine, ctx, &pk, &values)
 }
 
+/// Delete the `__sys_indexes` row of `index_id` (called by `Catalog::drop_table`).
+pub fn delete_index_row<E: StorageEngine>(
+    engine: &E,
+    index_id: crate::catalog::IndexId,
+) -> Result<()> {
+    let sys_indexes = sys_indexes_schema();
+    let column_types = sys_indexes.column_types();
+    let ctx = LayoutCtx {
+        column_types: &column_types,
+        table_id: SYS_INDEXES_ID,
+    };
+    RowLayout.delete_row(engine, ctx, &encode_int64_pk(index_id.0 as i64)?)
+}
+
 /// Scan all `__sys_indexes` rows back into `(IndexId, IndexDef)` pairs.
 /// Used by `Catalog::open` (P12.3) to re-instantiate index engines on
 /// reopen, and by tests that need to round-trip the persistence path.
@@ -602,6 +616,39 @@ pub fn read_table_stats<E: StorageEngine>(
         }
     };
     Ok(Some(TableStats { row_count }))
+}
+
+/// Pseudo table id under which `__sys_table_stats` keeps the id high-water
+/// marks. Real ids start at `FIRST_USER_TABLE_ID` (1), so 0 never collides, and
+/// an older catalog simply has no such row. Reusing this table avoids a new
+/// system table, which older catalogs would fail to load (drift check).
+const ID_MARKS_KEY: crate::catalog::TableId = crate::catalog::TableId(0);
+
+/// The next table id and the next index id that were ever handed out
+/// (`None` if the catalog predates the marks). Packed into the one
+/// `row_count` field: low 32 bits table mark, high 32 bits index mark.
+pub fn read_id_marks<E: StorageEngine>(engine: &E) -> Result<Option<(u32, u32)>> {
+    Ok(read_table_stats(engine, ID_MARKS_KEY)?.map(|s| {
+        let packed = s.row_count as u64;
+        (packed as u32, (packed >> 32) as u32)
+    }))
+}
+
+/// Persist the id high-water marks. Ids only grow, so a dropped table's or
+/// index's id is never handed out again, even after a reopen.
+pub fn write_id_marks<E: StorageEngine>(
+    engine: &E,
+    next_table_id: u32,
+    next_index_id: u32,
+) -> Result<()> {
+    let packed = (u64::from(next_index_id) << 32) | u64::from(next_table_id);
+    write_table_stats(
+        engine,
+        ID_MARKS_KEY,
+        &TableStats {
+            row_count: packed as i64,
+        },
+    )
 }
 
 /// Upsert a `__sys_column_stats` row.

@@ -205,11 +205,15 @@ where
             name,
             columns,
             primary_key,
+            if_not_exists: _,
         } => Ok(PhysicalPlan::CreateTable {
             name,
             columns,
             primary_key,
         }),
+        LogicalPlan::DropTable { .. } => Err(crate::common::Error::Internal(
+            "DROP TABLE is run by the session, never planned".into(),
+        )),
         LogicalPlan::Analyze { table } => Ok(PhysicalPlan::Analyze { table }),
         LogicalPlan::BeginTxn => Ok(PhysicalPlan::BeginTxn),
         LogicalPlan::CommitTxn => Ok(PhysicalPlan::CommitTxn),

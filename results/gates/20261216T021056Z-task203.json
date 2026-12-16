@@ -1,0 +1,222 @@
+{
+  "task": 203,
+  "message": "DB-06: DROP TABLE, CREATE TABLE IF NOT EXISTS, TRUNCATE; table and index ids are never reused",
+  "parent": "37011f3d54b142b115553964bd6707285649b214",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/catalog/manager.rs",
+    "crates/idb-sql/src/catalog/system_tables.rs",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/ir/logical.rs",
+    "crates/idb-sql/src/sql/planner.rs",
+    "pgserver/src/convert.rs",
+    "pgserver/src/handlers.rs",
+    "pgserver/tests/server.rs",
+    "src/session.rs",
+    "tests/it/drop_table_reopen_test.rs",
+    "tests/it/main.rs",
+    "tests/it/slt.rs",
+    "tests/slt/drop_truncate.slt",
+    "tests/slt/unread_clauses.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 34.4,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.6,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 26.0,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1971.9,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1276.0,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 910.0,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 4220.7,
+  "started_at": "2026-12-16T02:10:56Z",
+  "finished_at": "2026-12-16T03:21:17Z",
+  "diff_stat": {
+    "files": 14,
+    "insertions": 763,
+    "deletions": 19
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-16T01:14:00+00:00",
+      "to": "2026-12-16T03:21:17+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 132,
+          "output": 22987,
+          "cache_write_5m": 0,
+          "cache_write_1h": 52253,
+          "cache_read": 12687792,
+          "responses": 42,
+          "usd": 4.2941424
+        },
+        "claude-sonnet-5-5": {
+          "input": 120,
+          "output": 47018,
+          "cache_write_5m": 349398,
+          "cache_write_1h": 0,
+          "cache_read": 8371436,
+          "responses": 59,
+          "usd": 2.1810586
+        },
+        "claude-opus-5-5": {
+          "input": 430,
+          "output": 96263,
+          "cache_write_5m": 1361779,
+          "cache_write_1h": 0,
+          "cache_read": 39137867,
+          "responses": 197,
+          "usd": 16.5634484
+        }
+      },
+      "usd": 23.038649399999997
+    },
+    "droid": {
+      "runs": 2,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 20,
+          "output": 7753,
+          "cache_write_5m": 68000,
+          "cache_write_1h": 0,
+          "cache_read": 269057,
+          "runs": 2,
+          "factory_credits": 0,
+          "usd": 0.5489514
+        }
+      },
+      "usd": 0.5489514,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 23.587600799999997,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/catalog/manager.rs",
+        "line": 195,
+        "summary": "With CREATE TABLE IF NOT EXISTS, the primary-key and nullability checks run before the existence check, so an existing table can still produce an error where Postgres succeeds.",
+        "failure_scenario": "`keep` exists. `CREATE TABLE IF NOT EXISTS keep (x INT)` has no primary key, so create_table returns ConstraintViolation PkNotNull before it reaches the TableAlreadyExists branch. Postgres 18 skips the statement with a NOTICE. Under ruling 1 this is a refusal where Postgres gives an answer, not a wrong answer. Every IF NOT EXISTS form that the upstream schema uses declares a primary key, so this does not block."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/catalog/manager.rs",
+        "line": 228,
+        "summary": "The id mark and the catalog rows are written straight to the engine without the WAL, so after a crash before a checkpoint the mark can be older than a drop that did reach disk. This inherits the old Q-56 limit (catalog changes are not logged).",
+        "failure_scenario": "CREATE TABLE t (id 5), then DROP TABLE t. Buffer eviction writes the __sys_tables page that no longer has t, but not the __sys_table_stats page that holds the new mark, and then the process crashes before a checkpoint. On reopen the mark and max+1 can both be at or below 5, so id 5 is handed out again. Whether any rows reach the new table depends on what WAL replay restores. The cause is the old missing catalog logging (ruling 7 / Q-56), not this diff."
+      }
+    ],
+    "droid_file": "results/droid/20261216T021056Z-task203-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.3588476,
+    "input_tokens": 8,
+    "output_tokens": 3395
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      203
+    ],
+    "tested_tree": "b2efd22b824e74e51867c36d51ec605998efc30b",
+    "position": 1
+  }
+}

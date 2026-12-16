@@ -32,7 +32,7 @@ use parking_lot::{Mutex, RwLock};
 use crate::catalog::ids::{FIRST_SYSTEM_TABLE_ID, FIRST_USER_TABLE_ID, SYS_INDEXES_ID};
 use crate::catalog::system_tables::{
     initialize_system_tables, is_initialized, load_system_tables, read_all_index_rows,
-    sys_indexes_schema,
+    read_id_marks, sys_indexes_schema, write_id_marks,
 };
 use crate::catalog::{IndexDef, IndexId, Schema, TableId};
 use crate::common::{ConstraintRule, Error, Result};
@@ -138,6 +138,16 @@ impl<E: StorageEngine> Catalog<E> {
 
         let max_index_id = read_max_index_id(&*engine)?;
 
+        // The marks keep an id from being handed out twice: the highest-id
+        // table or index may have been dropped, so max+1 alone would reuse it
+        // (and a new table would then read the old one's leftover rows).
+        let (mark_table, mark_index) = read_id_marks(&*engine)?.unwrap_or((0, 0));
+        let next_table = mark_table.max(max_user_id + 1);
+        let next_index = mark_index.max(max_index_id + 1);
+        if (next_table, next_index) != (mark_table, mark_index) {
+            write_id_marks(&*engine, next_table, next_index)?;
+        }
+
         // P12.3: repopulate per-index engines if we have a data dir.
         // Without a dir, tests will register manually.
         let mut index_engines: HashMap<IndexId, Arc<dyn StorageEngine>> = HashMap::new();
@@ -153,8 +163,8 @@ impl<E: StorageEngine> Catalog<E> {
             engine,
             ddl_mutex: Mutex::new(()),
             tables: RwLock::new(tables),
-            next_user_table_id: AtomicU32::new(max_user_id + 1),
-            next_index_id: AtomicU32::new(max_index_id + 1),
+            next_user_table_id: AtomicU32::new(next_table),
+            next_index_id: AtomicU32::new(next_index),
             index_engines: RwLock::new(index_engines),
             index_data_dir,
             index_opener,
@@ -213,6 +223,14 @@ impl<E: StorageEngine> Catalog<E> {
         schema.name = name.clone();
         schema.table_id = table_id;
 
+        // The mark goes first: a crash between the two writes strands an id,
+        // never hands one out twice.
+        write_id_marks(
+            &*self.engine,
+            id + 1,
+            self.next_index_id.load(Ordering::SeqCst),
+        )?;
+
         // Persist into __sys_tables and __sys_columns. (Internal helpers in
         // system_tables that take a Schema and write the corresponding rows.)
         crate::catalog::system_tables::write_user_table_rows(&*self.engine, &schema)?;
@@ -233,9 +251,13 @@ impl<E: StorageEngine> Catalog<E> {
     }
 
     /// Drop a table by name. Removes catalog metadata (`__sys_tables` +
-    /// `__sys_columns` rows) and the cache entry. Does **not** remove the
-    /// table's data rows — that's a sweep we defer (Phase 11+).
-    pub fn drop_table(&self, name: &str) -> Result<()> {
+    /// `__sys_columns` rows), the table's `__sys_indexes` rows and index
+    /// engine handles, and the cache entry. Does **not** remove the table's
+    /// data rows or index entries (MVCC data, which this catalog cannot see):
+    /// it returns the schema and index handles so the caller can delete them
+    /// as cleanup. Ids are never reused (see the id marks), so rows left
+    /// behind are unreachable garbage, never another table's rows.
+    pub fn drop_table(&self, name: &str) -> Result<(Arc<Schema>, Vec<IndexHandle>)> {
         let _guard = self.ddl_mutex.lock();
         let schema = self
             .tables
@@ -252,9 +274,14 @@ impl<E: StorageEngine> Catalog<E> {
             });
         }
 
+        let handles = self.indexes_for_table(schema.table_id, &schema)?;
+        for handle in &handles {
+            crate::catalog::system_tables::delete_index_row(&*self.engine, handle.id)?;
+            self.index_engines.write().remove(&handle.id);
+        }
         crate::catalog::system_tables::delete_user_table_rows(&*self.engine, &schema)?;
         self.tables.write().remove(name);
-        Ok(())
+        Ok((schema, handles))
     }
 
     /// Register an index in the catalog. Returns its assigned `IndexId`.
@@ -278,6 +305,11 @@ impl<E: StorageEngine> Catalog<E> {
 
         let id = self.next_index_id.fetch_add(1, Ordering::SeqCst);
         let index_id = IndexId(id);
+        write_id_marks(
+            &*self.engine,
+            self.next_user_table_id.load(Ordering::SeqCst),
+            id + 1,
+        )?;
         crate::catalog::system_tables::write_index_row(&*self.engine, index_id, &def)?;
 
         if let (Some(dir), Some(opener)) = (&self.index_data_dir, &self.index_opener) {
@@ -566,14 +598,14 @@ mod tests {
     #[test]
     fn drop_table_unknown_errors() {
         let (catalog, _dir) = fresh_catalog();
-        let err = catalog.drop_table("ghost").unwrap_err();
+        let err = catalog.drop_table("ghost").err().unwrap();
         assert!(matches!(err, Error::TableNotFound { .. }));
     }
 
     #[test]
     fn drop_table_rejects_system_tables() {
         let (catalog, _dir) = fresh_catalog();
-        let err = catalog.drop_table("__sys_tables").unwrap_err();
+        let err = catalog.drop_table("__sys_tables").err().unwrap();
         assert!(matches!(err, Error::ConstraintViolation { .. }));
     }
 

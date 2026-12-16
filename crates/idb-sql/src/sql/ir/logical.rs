@@ -40,6 +40,14 @@ pub enum LogicalPlan {
         columns: Vec<ColumnDef>,
         /// Column indices that compose the primary key.
         primary_key: Vec<usize>,
+        /// `IF NOT EXISTS`: an existing table of this name is success, unchanged.
+        if_not_exists: bool,
+    },
+
+    /// `DROP TABLE [IF EXISTS] name [, name ...]`. Session-handled DDL.
+    DropTable {
+        names: Vec<String>,
+        if_exists: bool,
     },
 
     /// `CREATE [UNIQUE] INDEX name ON table [USING backend] (columns)`.
@@ -581,6 +589,7 @@ impl LogicalPlan {
             ))),
             // No parameters in DDL, transaction control, ANALYZE or the work table.
             plan @ (LogicalPlan::CreateTable { .. }
+            | LogicalPlan::DropTable { .. }
             | LogicalPlan::CreateIndex { .. }
             | LogicalPlan::Analyze { .. }
             | LogicalPlan::BeginTxn

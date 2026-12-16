@@ -324,6 +324,11 @@ fn slt_select_shapes() {
 }
 
 #[test]
+fn slt_drop_truncate() {
+    run_slt("drop_truncate.slt");
+}
+
+#[test]
 fn slt_cte() {
     run_slt("cte.slt");
 }

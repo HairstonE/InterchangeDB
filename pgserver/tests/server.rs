@@ -1062,22 +1062,47 @@ fn first_cell(messages: &[Message]) -> String {
     String::from_utf8(body[6..6 + length].to_vec()).expect("UTF-8 cell")
 }
 
-/// Covers: a statement that parses but the engine does not build (`DROP TABLE`)
+/// Covers: a statement that parses but the engine does not build (`DROP VIEW`)
 /// is answered with an ErrorResponse 0A000 and ReadyForQuery, and the
 /// connection keeps working. A PIN against DB-35, which only looked the tag up
 /// after the engine accepted a statement; it guards the first DB-36 commit
 /// (257897d), which looked the tag up before the engine and panicked here. No
 /// statement kind that the binder accepts lacks a `command_name` arm. (Postgres
-/// runs DROP TABLE; 0A000 is this server's refusal.)
+/// runs DROP VIEW; 0A000 is this server's refusal.)
 #[tokio::test]
 async fn unsupported_statement_kind_is_refused_not_fatal() {
     let (mut stream, _) = raw_connect(start(8).await).await;
     raw_query(&mut stream, "CREATE TABLE d (id INT PRIMARY KEY)").await;
-    let reply = raw_query(&mut stream, "DROP TABLE d").await;
+    let reply = raw_query(&mut stream, "DROP VIEW d").await;
     assert_eq!(error_code(&reply).as_deref(), Some("0A000"));
     assert_eq!(status(&reply), b'I');
     let again = raw_query(&mut stream, "SELECT id FROM d").await;
     assert_eq!(tags(&again), vec!["SELECT 0"]);
+}
+
+/// Covers: the command tags of the DDL statements DB-06 builds, as Postgres 18
+/// sends them: `CREATE TABLE` for a CREATE TABLE IF NOT EXISTS (also when the
+/// table exists), `TRUNCATE TABLE`, and `DROP TABLE` (also for IF EXISTS on a
+/// missing table).
+#[tokio::test]
+async fn drop_truncate_and_if_not_exists_tags() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    let create = "CREATE TABLE IF NOT EXISTS g (id INT PRIMARY KEY)";
+    assert_eq!(
+        tags(&raw_query(&mut stream, create).await),
+        vec!["CREATE TABLE"]
+    );
+    assert_eq!(
+        tags(&raw_query(&mut stream, create).await),
+        vec!["CREATE TABLE"]
+    );
+    raw_query(&mut stream, "INSERT INTO g VALUES (1)").await;
+    let truncate = raw_query(&mut stream, "TRUNCATE TABLE g").await;
+    assert_eq!(tags(&truncate), vec!["TRUNCATE TABLE"]);
+    let drop = raw_query(&mut stream, "DROP TABLE IF EXISTS g").await;
+    assert_eq!(tags(&drop), vec!["DROP TABLE"]);
+    let again = raw_query(&mut stream, "DROP TABLE IF EXISTS g").await;
+    assert_eq!(tags(&again), vec!["DROP TABLE"]);
 }
 
 /// Covers: extended-protocol messages with no Parse before them. Each of

@@ -1,0 +1,85 @@
+{
+  "task": 238,
+  "message": "DB-40: upstream adapter file and launcher for IDB",
+  "parent": "00cca3e49413931a7fd39516baac9e6762524a37",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/doombench/adapters/interchangedb.py",
+    "scripts/doombench/run_upstream.py",
+    "scripts/doombench/test_adapter.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 31.1,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 31.1,
+  "started_at": "2026-12-16T15:31:59Z",
+  "finished_at": "2026-12-16T15:32:30Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 308,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-16T14:45:38+00:00",
+      "to": "2026-12-16T15:32:30+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 30,
+          "output": 10991,
+          "cache_write_5m": 0,
+          "cache_write_1h": 18845,
+          "cache_read": 2368777,
+          "responses": 10,
+          "usd": 1.2151554
+        },
+        "claude-sonnet-5-5": {
+          "input": 52,
+          "output": 19548,
+          "cache_write_5m": 122958,
+          "cache_write_1h": 0,
+          "cache_read": 2329493,
+          "responses": 25,
+          "usd": 0.7359283000000001
+        },
+        "claude-opus-5-5": {
+          "input": 94,
+          "output": 26271,
+          "cache_write_5m": 373920,
+          "cache_write_1h": 0,
+          "cache_read": 6768940,
+          "responses": 47,
+          "usd": 3.749184
+        }
+      },
+      "usd": 5.7002677
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 5.7002677,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      238
+    ],
+    "tested_tree": "81c759194ad070c071f0267eaf624225d29dc64b",
+    "position": 1
+  }
+}

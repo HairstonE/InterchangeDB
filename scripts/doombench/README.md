@@ -67,3 +67,7 @@ The shot cooldown (0.5 s) is kept out of the comparison by sleeping `--tick-inte
 ## Not covered
 
 The replay scenario (`seeds/replay_players.sql` and its input cycle), concurrency, and the extended query protocol (client-side parameters only).
+
+The fresh Postgres database runs with `timezone = 'UTC'` (`ALTER DATABASE ... SET
+timezone`). IDB has no time zones and its `now()` is UTC, so a `TIMESTAMP DEFAULT
+NOW()` column such as `inputs.timestamp` compares without a fixed offset.

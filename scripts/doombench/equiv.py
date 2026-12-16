@@ -554,16 +554,21 @@ def main(argv=None):
     n_files = check_inputs_unmodified()
     print(f"input SQL: {n_files} files in {SQL_DIR} are byte-equal to {UPSTREAM_DIR / 'sql'}")
     print("cursor class: psycopg.ClientCursor on both sides (client-side parameter filling), autocommit on")
+    # IDB has no time zones: its now() is UTC. The Postgres side runs at UTC too,
+    # so a TIMESTAMP DEFAULT NOW() column compares without a fixed offset.
+    print("time zone: the Postgres database is set to UTC (ALTER DATABASE ... SET timezone), as IDB's now() is UTC")
 
     info, proc, started_pg, dbs, sides = {}, None, False, [], []
     try:
         started_pg = start_postgres()
         db_b = f"equiv_{os.getpid()}"
         admin(f"CREATE DATABASE {db_b}"); dbs.append(db_b)
+        admin(f"ALTER DATABASE {db_b} SET timezone = 'UTC'")
         side_b = Side(args.label_b, "localhost", PG_PORT, db_b, timeout_s=args.timeout_s); sides.append(side_b)
         if args.self_check:
             db_a = f"equiv_{os.getpid()}_b"
             admin(f"CREATE DATABASE {db_a}"); dbs.append(db_a)
+            admin(f"ALTER DATABASE {db_a} SET timezone = 'UTC'")
             side_a = Side(args.label_a, "localhost", PG_PORT, db_a, timeout_s=args.timeout_s)
         else:
             mtime = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(args.idb_server)))

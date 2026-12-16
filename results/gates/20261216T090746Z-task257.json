@@ -1,0 +1,151 @@
+{
+  "task": 257,
+  "message": "DB-49: the comparison tool sets its Postgres database to UTC",
+  "parent": "d62c4c086a6330c9d3ecdd3e4a768167142d8609",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/doombench/README.md",
+    "scripts/doombench/equiv.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 37.0,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 3.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 85.0,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 3185.0,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 2213.6,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 103.9,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 5628.0,
+  "started_at": "2026-12-16T09:07:46Z",
+  "finished_at": "2026-12-16T10:43:10Z",
+  "diff_stat": {
+    "files": 2,
+    "insertions": 9,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-16T09:06:22+00:00",
+      "to": "2026-12-16T10:43:10+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 42,
+          "output": 8087,
+          "cache_write_5m": 0,
+          "cache_write_1h": 18175,
+          "cache_read": 2414495,
+          "responses": 14,
+          "usd": 1.097515
+        },
+        "claude-opus-5-5": {
+          "input": 174,
+          "output": 46493,
+          "cache_write_5m": 1999415,
+          "cache_write_1h": 0,
+          "cache_read": 11357604,
+          "responses": 78,
+          "usd": 13.199151800000001
+        }
+      },
+      "usd": 14.2966668
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 30,
+          "output": 9893,
+          "cache_write_5m": 79685,
+          "cache_write_1h": 0,
+          "cache_read": 967819,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.7899688
+        }
+      },
+      "usd": 0.7899688,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 15.086635600000001,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      257,
+      258
+    ],
+    "tested_tree": "be982f605ccde97c388072d0bca3ec9050edb5d4",
+    "position": 1
+  }
+}

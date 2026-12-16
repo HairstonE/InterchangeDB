@@ -1,0 +1,67 @@
+{
+  "task": 264,
+  "message": "DB-56: comparison tool compares bullet ids up to renaming and accepts the minimap tie order",
+  "parent": "25d5e176a84cc017cbfc8bc042f09bfd43f161fb",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/doombench/README.md",
+    "scripts/doombench/equiv.py",
+    "scripts/doombench/test_equiv.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 34.5,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 34.5,
+  "started_at": "2026-12-16T21:32:58Z",
+  "finished_at": "2026-12-16T21:33:33Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 206,
+    "deletions": 9
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-16T21:32:40+00:00",
+      "to": "2026-12-16T21:33:33+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 10,
+          "output": 1922,
+          "cache_write_5m": 0,
+          "cache_write_1h": 2402,
+          "cache_read": 542494,
+          "responses": 4,
+          "usd": 0.2238908
+        }
+      },
+      "usd": 0.2238908
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.2238908,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      264
+    ],
+    "tested_tree": "04f010236a7dae2fee9aa3862ff7854e9aa1a186",
+    "position": 1
+  }
+}

@@ -64,6 +64,26 @@ wall-clock seconds. The command tag of that refill statement is ignored for the 
 The shot cooldown (0.5 s) is kept out of the comparison by sleeping `--tick-interval-s`
 (0.6) before each tick. All of this is printed in the report.
 
+## Relaxed rules (DB-56)
+
+Two differences are not wrong answers, so two rules relax the state comparison. Every report
+prints one line per rule with the number of rows where it was used (0 when unused).
+
+- `bullet_id_renaming`: `mobs.id` is an identity column; with two or more shots in one tick
+  Postgres hands out ids in heap order and IDB in key order. Bullet ids (`mobs.id` where
+  `kind = 'bullet'`, and `collisions.bullet_id`) are compared as names: IDB bullet ids are
+  mapped one-to-one to Postgres ids, new bullets paired by their other columns, and the
+  mapping is kept for the whole run, so a bullet must keep its pair on every later tick (a
+  bullet gone on one side only is a divergence). The mapping is shared by all tables of a
+  check. Ids of non-bullet mobs (`players.id`, `collisions.player_id`, player rows of `mobs`)
+  must match exactly.
+- `minimap_tie_order`: `minimap.row` is `string_agg(ch, '' ORDER BY x)` over one row per mob
+  on a tile, so a player and its new bullet on one tile tie on `x` and print `1*` in
+  Postgres and `*1` in IDB. For `minimap.row` and `screen.full_row` only, two strings are
+  equal if they have the same length and the span from the first to the last differing
+  index is at most 3 characters, is a permutation of the other side's span, and holds only
+  mob icons (`1234*`). Any other difference still fails.
+
 ## Not covered
 
 The replay scenario (`seeds/replay_players.sql` and its input cycle), concurrency, and the extended query protocol (client-side parameters only).

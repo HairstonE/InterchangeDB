@@ -39,6 +39,25 @@ CLOCK_COLUMNS = {
     ("players", "last_shot_time"): ("tolerance", "set to EXTRACT(EPOCH FROM now()) when a player fires (tick.sql:79)"),
     ("players", "ammo"): ("ignore", "tick.sql refill adds floor((now - last_ammo_refill)/2) bullets: wall-clock seconds"),
 }
+# Bullet ids are names (DB-56). mobs.id comes from an identity column: with two or more
+# shots in one tick Postgres hands the ids out in heap order and IDB in key order, so the
+# rows are equal apart from the id. A mob id is a bullet id where mobs.kind = 'bullet';
+# collisions.bullet_id (schema.sql:79) is always one. Other tables and views carry no mob
+# id of a bullet (players.id and collisions.player_id are players; the renderer views
+# output text and coordinates). Non-bullet ids are compared exactly.
+BULLET_KIND = "bullet"
+BULLET_ID_COLUMNS = {"mobs": "id", "collisions": "bullet_id"}
+
+# Minimap tie order (DB-56). minimap.row is string_agg(ch, '' ORDER BY x) over one row per
+# (tile, mob on that tile): a player and its new bullet on one tile tie on x, so Postgres
+# prints "1*" and IDB "*1". Rule, for these text columns only: equal length, and the
+# differing span (first to last differing index) is at most TIE_RUN_MAX characters, is a
+# permutation of itself, and holds only mob icons (the minimap_icon values of the seeds).
+# A different character, a longer span, or a wall/floor/border character in the span fails.
+TIE_COLUMNS = {("minimap", "row"), ("screen", "full_row")}
+TIE_RUN_MAX = 3
+MOB_ICONS = frozenset("1234*")
+
 # Statements whose command tag depends on the wall clock (refill touches rows only when 2 s passed).
 CLOCK_STATEMENT_MARKER = "last_ammo_refill"
 
@@ -125,6 +144,17 @@ def clock_equal(a, b, tolerance_s):
     return values_equal(a, b)
 
 
+def tie_equal(a, b):
+    """True if the strings differ only by a permutation that a string_agg tie on x can make."""
+    if not (isinstance(a, str) and isinstance(b, str)) or len(a) != len(b):
+        return False
+    diff = [i for i in range(len(a)) if a[i] != b[i]]
+    if not diff:
+        return True
+    ra, rb = a[diff[0]:diff[-1] + 1], b[diff[0]:diff[-1] + 1]
+    return len(ra) <= TIE_RUN_MAX and sorted(ra) == sorted(rb) and set(ra) <= MOB_ICONS
+
+
 def sort_key(v):
     """Total order over values for sorting; floats rounded to 6 significant digits so that
     values equal within tolerance sort the same way on both sides."""
@@ -150,16 +180,19 @@ def row_sort_key(row, skip=()):
     return tuple(sort_key(v) for i, v in enumerate(row) if i not in skip)
 
 
-def rows_equal(rows_a, rows_b, ordered, columns=None, table=None, clock_tolerance_s=5.0):
+def rows_equal(rows_a, rows_b, ordered, columns=None, table=None, clock_tolerance_s=5.0, stats=None):
     """Compare two row lists. Returns (equal, differing_count, first_diffs).
     ordered=False compares as multisets (both sorted by a total order first).
-    columns/table select CLOCK_COLUMNS handling for state comparisons."""
+    columns/table select CLOCK_COLUMNS and TIE_COLUMNS handling for state comparisons;
+    stats (a dict) gets "minimap_tie_order" += rows where the tie rule made a text equal."""
     modes = {}
     if table is not None and columns is not None:
         for i, name in enumerate(columns):
             if (table, name) in CLOCK_COLUMNS:
                 modes[i] = CLOCK_COLUMNS[(table, name)][0]
-    skip = tuple(modes)  # clock columns never take part in the sort key
+            elif (table, name) in TIE_COLUMNS:
+                modes[i] = "tie"
+    skip = tuple(modes)  # clock and tie columns never take part in the sort key
     if not ordered:
         rows_a = sorted(rows_a, key=lambda r: row_sort_key(r, skip))
         rows_b = sorted(rows_b, key=lambda r: row_sort_key(r, skip))
@@ -171,7 +204,12 @@ def rows_equal(rows_a, rows_b, ordered, columns=None, table=None, clock_toleranc
             mode = modes.get(i)
             if mode == "ignore":
                 continue
-            same = clock_equal(x, y, clock_tolerance_s) if mode == "tolerance" else values_equal(x, y)
+            if mode == "tie":
+                same = tie_equal(x, y)
+                if same and x != y and stats is not None:
+                    stats["minimap_tie_order"] = stats.get("minimap_tie_order", 0) + 1
+            else:
+                same = clock_equal(x, y, clock_tolerance_s) if mode == "tolerance" else values_equal(x, y)
             if not same:
                 ok = False
                 break
@@ -184,6 +222,48 @@ def rows_equal(rows_a, rows_b, ordered, columns=None, table=None, clock_toleranc
         for r in longer[min(len(rows_a), len(rows_b)):][: 3 - len(diffs)]:
             diffs.append({"only_in_" + side: [str(v) for v in r]})
     return count == 0, count, diffs
+
+
+# ── Bullet ids as names ───────────────────────────────────────────────────────
+def update_bullet_map(mapping, rows_a, rows_b, columns):
+    """mapping: {IDB bullet id: Postgres bullet id}, kept across state checks (a bullet keeps
+    its id for its whole life and ids are never reused). Pairs whose ids still exist on both
+    sides stay. New bullets (unmapped on both sides) are paired in content order (every
+    column but id). Returns an error string, or None if the mapping is consistent."""
+    ki, ii = columns.index("kind"), columns.index("id")
+    ids_a = {r[ii] for r in rows_a if r[ki] == BULLET_KIND}
+    ids_b = {r[ii] for r in rows_b if r[ki] == BULLET_KIND}
+    for ia, ib in list(mapping.items()):
+        if (ia in ids_a) != (ib in ids_b):
+            return f"bullet {ia} ({'present' if ia in ids_a else 'gone'}) maps to {ib} ({'present' if ib in ids_b else 'gone'})"
+        if ia not in ids_a:
+            del mapping[ia]
+    new_a = [r for r in rows_a if r[ki] == BULLET_KIND and r[ii] not in mapping]
+    new_b = [r for r in rows_b if r[ki] == BULLET_KIND and r[ii] not in mapping.values()]
+    new_a.sort(key=lambda r: row_sort_key(r, (ii,)))
+    new_b.sort(key=lambda r: row_sort_key(r, (ii,)))
+    for ra, rb in zip(new_a, new_b):
+        mapping[ra[ii]] = rb[ii]
+    return None
+
+
+def rename_bullet_ids(rows, columns, table, mapping, stats):
+    """Translate IDB bullet ids into Postgres ids; an id with no partner becomes a string so it never matches.
+    stats["bullet_id_renaming"] counts rows where a translated id differs from the original."""
+    col = BULLET_ID_COLUMNS.get(table)
+    if col is None or col not in columns:
+        return rows
+    ci = columns.index(col)
+    ki = columns.index("kind") if table == "mobs" else None
+    out = []
+    for r in rows:
+        if ki is None or r[ki] == BULLET_KIND:
+            new = mapping.get(r[ci], f"unmapped:{r[ci]}")
+            if new != r[ci]:
+                stats["bullet_id_renaming"] = stats.get("bullet_id_renaming", 0) + 1
+            r = tuple(r[:ci]) + (new,) + tuple(r[ci + 1:])
+        out.append(r)
+    return out
 
 
 # ── Connections ───────────────────────────────────────────────────────────────
@@ -308,6 +388,8 @@ class Report:
         self.statements, self.states, self.notes = [], [], []
         self.first_divergence = None
         self.slow_views = set()
+        self.bullet_map = {}  # IDB bullet id -> Postgres bullet id, across ticks
+        self.relaxed = {"bullet_id_renaming": 0, "minimap_tie_order": 0}
 
     def all_equal(self):
         return all(s["equal"] for s in self.statements) and all(s["equal"] for s in self.states if not s.get("skipped"))
@@ -362,7 +444,13 @@ def list_relations(side_b):
 
 def compare_state(report, label, side_a, side_b, args):
     """Compare every Postgres table and view; IDB is just asked for SELECT * FROM each."""
-    for name, ttype in list_relations(side_b):
+    relations = list_relations(side_b)
+    map_error = None
+    if any(n == "mobs" for n, _ in relations):
+        ma, mb = side_a.run('SELECT * FROM "mobs"'), side_b.run('SELECT * FROM "mobs"')
+        if ma.ok and mb.ok and [c[0] for c in ma.columns] == [c[0] for c in mb.columns]:
+            map_error = update_bullet_map(report.bullet_map, ma.rows, mb.rows, [c[0] for c in mb.columns])
+    for name, ttype in relations:
         is_view = ttype == "VIEW"
         limit = args.view_rows_max if is_view else None
         sql = f'SELECT * FROM "{name}"'
@@ -391,9 +479,13 @@ def compare_state(report, label, side_a, side_b, args):
                 entry["equal"] = False
                 entry["detail"] = f"columns differ: {[c[0] for c in ra.columns]} vs {[c[0] for c in rb.columns]}"
             else:
-                ok, count, diffs = rows_equal(ra.rows, rb.rows, False, [c[0] for c in rb.columns], name, args.clock_tolerance_s)
+                cols = [c[0] for c in rb.columns]
+                rows_a = rename_bullet_ids(ra.rows, cols, name, report.bullet_map, report.relaxed)
+                ok, count, diffs = rows_equal(rows_a, rb.rows, False, cols, name, args.clock_tolerance_s, report.relaxed)
+                if name in BULLET_ID_COLUMNS and map_error:
+                    ok, entry["detail"] = False, f"bullet id mapping inconsistent: {map_error}; "
                 entry["equal"] = ok
-                entry["detail"] = "" if ok else f"{count} differing rows ({len(ra.rows)} vs {len(rb.rows)}); first 3: {diffs}"
+                entry["detail"] += "" if ok else f"{count} differing rows ({len(ra.rows)} vs {len(rb.rows)}); first 3: {diffs}"
         if not entry["equal"] and report.first_divergence is None:
             report.first_divergence = entry["id"]
         entry["rows_a"] = len(ra.rows) if ra.rows is not None else None
@@ -463,6 +555,10 @@ def print_report(report, out=sys.stdout):
     se = sum(1 for s in report.states if s["equal"] and not s["skipped"])
     st = sum(1 for s in report.states if not s["skipped"])
     print(f"\nstate checks equal: {se} of {st}; skipped views: {sum(1 for s in report.states if s['skipped'])}", file=out)
+    print(f"relaxed rule bullet_id_renaming: used on {report.relaxed['bullet_id_renaming']} rows "
+          f"(bullet ids compared as names: {', '.join(f'{t}.{c}' for t, c in BULLET_ID_COLUMNS.items())}; one mapping for the whole run)", file=out)
+    print(f"relaxed rule minimap_tie_order: used on {report.relaxed['minimap_tie_order']} rows "
+          f"({', '.join(f'{t}.{c}' for t, c in sorted(TIE_COLUMNS))}: differing span of at most {TIE_RUN_MAX} mob icons, same characters)", file=out)
     print("clock-dependent columns: " + "; ".join(f"{t}.{c} [{m}: {why}]" for (t, c), (m, why) in CLOCK_COLUMNS.items()), file=out)
     print(f"equal: {eq} of {n} statements; first divergence: {report.first_divergence or 'none'}", file=out)
 
@@ -470,7 +566,7 @@ def print_report(report, out=sys.stdout):
 def report_json(report, args, extra):
     return {
         "labels": [report.label_a, report.label_b], "args": {k: str(v) for k, v in vars(args).items()},
-        "first_divergence": report.first_divergence, "all_equal": report.all_equal(), "info": extra,
+        "first_divergence": report.first_divergence, "relaxed_rows": report.relaxed, "all_equal": report.all_equal(), "info": extra,
         "clock_columns": {f"{t}.{c}": {"mode": m, "reason": why} for (t, c), (m, why) in CLOCK_COLUMNS.items()},
         "statements": [{"id": s["id"], "sql": s["sql"], "equal": s["equal"], "notes": s["notes"],
                         report.label_a: s["a"].to_json(), report.label_b: s["b"].to_json()} for s in report.statements],

@@ -1,0 +1,98 @@
+{
+  "task": 253,
+  "message": "F-17: a Claude Opus stand-in reviewer while Droid is out of quota",
+  "parent": "18642327c770f9fe617e946103ca906050c39101",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/gate.py",
+    "scripts/factory/review.py",
+    "scripts/factory/test_gate.py",
+    "scripts/factory/test_review.py",
+    "specs/01-software-factory-additions.md"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 39.4,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 39.4,
+  "started_at": "2026-12-16T01:13:14Z",
+  "finished_at": "2026-12-16T01:13:53Z",
+  "diff_stat": {
+    "files": 5,
+    "insertions": 238,
+    "deletions": 12
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-15T22:57:13+00:00",
+      "to": "2026-12-16T01:13:53+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 108,
+          "output": 30152,
+          "cache_write_5m": 0,
+          "cache_write_1h": 63121,
+          "cache_read": 9483266,
+          "responses": 38,
+          "usd": 4.1135332
+        },
+        "claude-sonnet-5-5": {
+          "input": 416,
+          "output": 125830,
+          "cache_write_5m": 456735,
+          "cache_write_1h": 0,
+          "cache_read": 40797495,
+          "responses": 199,
+          "usd": 6.480719
+        },
+        "claude-opus-5-5": {
+          "input": 636,
+          "output": 210348,
+          "cache_write_5m": 895829,
+          "cache_write_1h": 0,
+          "cache_read": 62231063,
+          "responses": 307,
+          "usd": 21.1348616
+        }
+      },
+      "usd": 31.7291138
+    },
+    "droid": {
+      "runs": 2,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 16,
+          "output": 7322,
+          "cache_write_5m": 56275,
+          "cache_write_1h": 0,
+          "cache_read": 190848,
+          "runs": 2,
+          "factory_credits": 0,
+          "usd": 0.4660486
+        }
+      },
+      "usd": 0.4660486,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 32.1951624,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      253
+    ],
+    "tested_tree": "1762aa39e2f23092d0f0c44c3f412c5871e45bef",
+    "position": 1
+  }
+}

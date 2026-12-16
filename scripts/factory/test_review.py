@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -59,7 +60,12 @@ class DroidFake:
 
 
 class ReviewTest(unittest.TestCase):
+    backend = "droid"
+
     def setUp(self):
+        patch = mock.patch.object(review, "REVIEW_BACKEND", self.backend)
+        patch.start()
+        self.addCleanup(patch.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
@@ -225,6 +231,120 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(review.parse_droid("warning: x\n" + line + "\n")["type"], "result")
         with self.assertRaises(ValueError):
             review.parse_droid("garbage")
+
+
+def claude_output(answer, is_error=False, cost=0.25):
+    text = answer if isinstance(answer, str) else json.dumps(answer)
+    return json.dumps({"type": "result", "subtype": "success", "is_error": is_error, "result": text,
+                       "total_cost_usd": cost, "duration_ms": 5, "num_turns": 2, "session_id": "s",
+                       "usage": {"input_tokens": 4, "output_tokens": 363, "cache_read_input_tokens": 8372,
+                                 "cache_creation_input_tokens": 1842}})
+
+
+class ClaudeFake:
+    """Real git; each claude call takes the next scripted RunResult and records argv, cwd and stdin."""
+
+    def __init__(self, *outputs):
+        self.outputs = list(outputs)
+        self.calls = []
+
+    def __call__(self, argv, timeout=None, cwd=None, env=None, stdin=None):
+        if argv[0] == "git":
+            return gate.default_runner(argv, timeout=timeout, cwd=cwd, env=env)
+        self.calls.append({"argv": list(argv), "timeout": timeout, "cwd": cwd, "stdin": stdin})
+        item = self.outputs.pop(0)
+        return item if isinstance(item, gate.RunResult) else gate.RunResult(0, item)
+
+
+class ClaudeReviewTest(unittest.TestCase):
+    """Same repository setup as ReviewTest (reused, not inherited, so its tests do not run twice)."""
+    backend = "claude"
+    setUp = ReviewTest.setUp
+
+    def run_review(self, *outputs, get=None, env=None):
+        fake = ClaudeFake(*outputs)
+        outcome = review.review_change(fake, self.root, 7, self.work,
+                                       get=get or (lambda task: {"title": "T", "body": "Done when X"}),
+                                       env=env if env is not None else {})
+        return outcome, fake
+
+    def test_command_line(self):
+        _, fake = self.run_review(claude_output(good()))
+        call = fake.calls[0]
+        self.assertEqual(call["argv"], [
+            "claude", "-p", "--model", "claude-opus-5-5", "--output-format", "json", "--safe-mode",
+            "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob",
+            "--permission-mode", "dontAsk", "--no-session-persistence"])
+        self.assertEqual((call["timeout"], call["cwd"]), (900, self.work))
+        self.assertIn("Done when X", call["stdin"])
+        self.assertIn("+print(1)", call["stdin"])
+        self.assertIn("weakened", call["stdin"])
+        for banned in ("--dangerously-skip-permissions", "Bash", "Edit", "Write"):
+            self.assertFalse(any(banned in a for a in call["argv"]), banned)
+
+    def test_pass_record(self):
+        outcome, _ = self.run_review(claude_output(good(findings=[finding("minor")]), cost=0.5))
+        self.assertEqual(outcome["status"], "pass")
+        detail = outcome["detail"]
+        self.assertEqual((detail["model"], detail["backend"], detail["second_review_owed"]),
+                         ("claude-opus-5-5", "claude", True))
+        self.assertEqual((detail["usd"], detail["input_tokens"], detail["output_tokens"]), (0.5, 4, 363))
+        self.assertNotIn("factory_credits", detail)
+
+    def test_block(self):
+        outcome, _ = self.run_review(claude_output(good("block", [finding("blocker")])))
+        self.assertEqual(outcome["status"], "fail")
+        self.assertIn("[blocker] a.py:3", outcome["output_tail"])
+        self.assertTrue(outcome["detail"]["second_review_owed"])
+
+    def assert_unavailable(self, first, second):
+        outcome, fake = self.run_review(first, second)
+        self.assertEqual((outcome["status"], outcome["output_tail"]), ("fail", "review unavailable"))
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_each_failure_is_unavailable(self):
+        bad_block = claude_output(good("block", [finding("note")]))
+        for bad in (gate.RunResult(1, "login required"), gate.RunResult(-1, "", timed_out=True),
+                    "not json at all", claude_output("I think it is fine."), claude_output("x", is_error=True),
+                    bad_block, json.dumps({"type": "other", "result": "{}"})):
+            with self.subTest(bad=str(bad)[:40]):
+                self.assert_unavailable(bad, bad)
+
+    def test_wrapper_file_and_cost(self):
+        import cost
+        outcome, _ = self.run_review(claude_output(good()))
+        wrapper = json.loads(Path(self.root, outcome["droid_file"]).read_text())
+        self.assertEqual((wrapper["backend"], wrapper["second_review_owed"], wrapper["model"]),
+                         ("claude", True, "claude-opus-5-5"))
+        runs, skipped = cost.droid_runs(str(Path(self.root, "results/droid")), 7)
+        self.assertEqual((len(runs), skipped), (1, 0))
+        self.assertEqual(runs[0]["tokens"]["output"], 363)
+
+    def test_env_model_ignored(self):
+        _, fake = self.run_review(claude_output(good()), env={"IDB_REVIEW_MODEL": "other-model"})
+        self.assertNotIn("other-model", fake.calls[0]["argv"])
+
+    def test_summary_line_before_the_table(self):
+        detail = {"second_review_owed": True, "findings": []}
+        results = [("review", gate.GateResult(gate.PASS, 1.0, "c", "", detail))]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gate.print_summary(results, "code")
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[0], "REVIEW STAND-IN: Claude Opus reviewed this change; "
+                                   "a Droid review is owed after the quota reset")
+        self.assertEqual(lines[1], "tier: code")
+
+    def test_no_line_for_droid_review(self):
+        results = [("review", gate.GateResult(gate.PASS, 1.0, "c", "", {"findings": []}))]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gate.print_summary(results, "code")
+        self.assertNotIn("STAND-IN", out.getvalue())
+
+    def test_real_runner_passes_stdin(self):
+        done = gate.default_runner(["cat"], timeout=10, stdin="x" * 300_000)
+        self.assertEqual(len(done.output), 300_000)
 
 
 if __name__ == "__main__":

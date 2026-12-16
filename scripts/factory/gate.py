@@ -73,20 +73,22 @@ class GateResult:
     detail: object = None  # Data for the record, such as the review result.
 
 
-def default_runner(argv, timeout=None, cwd=None, env=None, new_session=True):
+def default_runner(argv, timeout=None, cwd=None, env=None, new_session=True, stdin=None):
     """The one place that executes commands. Tests replace it.
 
     On a timeout the whole process group gets SIGTERM, then SIGKILL after KILL_GRACE_S, so no child
     survives. `new_session=False` keeps the child in the caller's group (perf.py uses it, so that the gate's
     kill of perf.py's group reaches cargo and doombench); a timeout then kills the child alone.
+    `stdin` is text written to the child's standard input (the claude reviewer takes its prompt there).
     """
     merged = {**os.environ, **(env or {})}
     proc = subprocess.Popen(
         argv, cwd=cwd, env=merged, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, errors="replace", start_new_session=new_session,
+        stdin=None if stdin is None else subprocess.PIPE,
     )
     try:
-        output, _ = proc.communicate(timeout=timeout)
+        output, _ = proc.communicate(input=stdin, timeout=timeout)
         return RunResult(proc.returncode, output)
     except subprocess.TimeoutExpired:
         send = (lambda number: os.killpg(proc.pid, number)) if new_session else proc.send_signal
@@ -380,7 +382,7 @@ def run_review(ctx):
             outcome = review.review_change(ctx.runner, ctx.root, ctx.task, work)
     except SnapshotError as error:
         return GateResult(FAIL, ctx.clock() - start, "git worktree add", str(error))
-    return GateResult(outcome["status"], ctx.clock() - start, "droid exec (blind review)",
+    return GateResult(outcome["status"], ctx.clock() - start, review.command_label(),
                       outcome["output_tail"], outcome["detail"])
 
 
@@ -544,7 +546,14 @@ def print_other_workloads(workloads):
             print(f"PERF WARNING: workload {name}: head is slower than base by {entry['slowdown_percent']:+.2f}%")
 
 
+def print_stand_in(results):
+    """One line, before the stage table, when a claude stand-in reviewed any change in `results`."""
+    if any(n == "review" and r.detail and r.detail.get("second_review_owed") for n, r in results):
+        print(review.STAND_IN_LINE)
+
+
 def print_summary(results, tier):
+    print_stand_in(results)
     for name, result in results:
         if name == "perf" and (result.status != SKIPPED or result.detail):  # The numbers come first.
             print(perf_line(result))
@@ -804,6 +813,7 @@ def batch_command(args, root, runner, gates=None, tracker=default_tracker, clock
     tier, results, began = tier_of(changed), [], clock()
     failed = run_gates(Context(root, runner, changed, tier, clock, None),
                        [g for g in gates if g.name != "review"], results)
+    print_stand_in([("review", reviewed) for _, _, reviewed in items if reviewed])  # Once per batch.
     print_summary(results, tier)
     if failed:
         restore(runner, root, start)

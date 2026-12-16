@@ -62,7 +62,7 @@ class FakeRunner:
         self.script = script or {}
         self.calls = []
 
-    def __call__(self, argv, timeout=None, cwd=None, env=None):
+    def __call__(self, argv, timeout=None, cwd=None, env=None, stdin=None):
         if argv[0] == "git":
             return gate.default_runner(argv, timeout=timeout, cwd=cwd, env=env)
         self.calls.append((list(argv), timeout, cwd))
@@ -101,6 +101,9 @@ def run_main(argv, root, runner, gates=None, tracker=None):
 
 DROID_PASS = json.dumps({"type": "result", "is_error": False, "result": '{"verdict": "pass", "findings": []}',
                          "usage": {"factory_credits": 42}})
+CLAUDE_PASS = json.dumps({"type": "result", "is_error": False, "total_cost_usd": 0.31,
+                          "result": '{"verdict": "pass", "findings": []}',
+                          "usage": {"input_tokens": 4, "output_tokens": 99}})
 DROID_BLOCK = json.dumps({"type": "result", "is_error": False, "usage": {"factory_credits": 7}, "result": json.dumps(
     {"verdict": "block", "findings": [{"severity": "blocker", "file": "src/a.rs", "line": 1,
                                        "summary": "drops data", "failure_scenario": "crash after ack"}]})})
@@ -111,6 +114,7 @@ def patched_review():
     stack = contextlib.ExitStack()
     stack.enter_context(mock.patch.object(gate.review, "default_get", lambda task: {"title": "T", "body": "B"}))
     stack.enter_context(mock.patch.dict(os.environ, {"IDB_REVIEW_MODEL": ""}))
+    stack.enter_context(mock.patch.object(gate.review, "REVIEW_BACKEND", "droid"))
     return stack
 
 
@@ -772,6 +776,19 @@ class BatchTest(unittest.TestCase):
         self.assertIn("Batch: tasks [1, 2], position 2", dict(seen)[2])
         self.assertEqual(sh(self.root, "git", "status", "--porcelain"), "")
 
+    def test_batch_prints_stand_in_line_once_per_batch(self):
+        # Chosen: once per batch, not once per task; the line says the same for every task in it.
+        self.two_branches()
+        Path(self.root, "results/droid").mkdir(parents=True)
+        Path(self.root, "results/droid/x.json").write_text("{}\n")
+        standin = gate.GateResult(gate.PASS, 1.0, "claude", "", {"second_review_owed": True, "findings": [], "droid_file": "results/droid/x.json"})
+        gates = [g if g.name != "review" else gate.Gate("review", g.applies, lambda ctx: standin)
+                 for g in self.gates()]
+        code, out, err = run_main(["batch", "--plan", self.plan_path], self.root, FakeRunner(), gates)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(out.count("REVIEW STAND-IN"), 1)
+        self.assertLess(out.index("REVIEW STAND-IN"), out.index("tier: code"))
+
     def test_batch_review_block(self):
         self.two_branches()
         code, out, _, _ = self.run_batch(review_fails_for=2)
@@ -926,6 +943,36 @@ class ReviewGateTest(unittest.TestCase):
         self.assertIn(field["droid_file"], committed)
         self.assertEqual(json.loads(Path(self.root, field["droid_file"]).read_text())["kind"], "review")
         self.assertEqual(sh(self.root, "git", "status", "--porcelain"), "")
+
+    def claude_patch(self):
+        stack = contextlib.ExitStack()
+        stack.enter_context(patched_review())
+        stack.enter_context(mock.patch.object(gate.review, "REVIEW_BACKEND", "claude"))
+        return stack
+
+    def test_claude_record_and_printed_line(self):
+        stage(self.root, "src/a.rs")
+        runner = FakeRunner({"claude": gate.RunResult(0, CLAUDE_PASS)})
+        with self.claude_patch():
+            code, out, _ = run_main(self.argv, self.root, runner, self.gates)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("REVIEW STAND-IN: Claude Opus reviewed this change; "
+                                   "a Droid review is owed after the quota reset"), 1)
+        self.assertLess(out.index("REVIEW STAND-IN"), out.index("tier: code"))
+        field = json.loads(next(Path(self.root, "results/gates").glob("*-task7.json")).read_text())["review"]
+        self.assertEqual((field["model"], field["backend"], field["second_review_owed"], field["usd"]),
+                         ("claude-opus-5-5", "claude", True, 0.31))
+        self.assertEqual(runner.calls[0][0][0], "claude")
+
+    def test_claude_unavailable_does_not_land(self):
+        stage(self.root, "src/a.rs")
+        head = sh(self.root, "git", "rev-parse", "HEAD")
+        runner = FakeRunner({"claude": gate.RunResult(1, "login required")})
+        with self.claude_patch():
+            code, out, _ = run_main(self.argv, self.root, runner, self.gates)
+        self.assertEqual(code, 1)
+        self.assertIn("review unavailable", out)
+        self.assertEqual(sh(self.root, "git", "rev-parse", "HEAD"), head)
 
     def test_model_override_by_environment(self):
         stage(self.root, "src/a.rs")

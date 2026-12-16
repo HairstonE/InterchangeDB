@@ -15,19 +15,31 @@ from pathlib import Path
 
 # The authors are Claude models. A different vendor's model gives a more independent read.
 REVIEW_MODEL_DEFAULT = "gpt-6.2-sol"
-MODEL_ENV = "IDB_REVIEW_MODEL"
+MODEL_ENV = "IDB_REVIEW_MODEL"  # Droid backend only; the claude backend ignores it.
+# NOTE: owner decision 2026-12-16, tracker task 253: Droid is out of weekly quota, so the claude
+# program stands in. Set to "droid" to restore. Every claude review is marked second_review_owed.
+REVIEW_BACKEND = "claude"
+CLAUDE_REVIEW_MODEL = "claude-opus-5-5"
+STAND_IN_LINE = "REVIEW STAND-IN: Claude Opus reviewed this change; a Droid review is owed after the quota reset"
 TIMEOUT_S = 900
 ATTEMPTS_MAX = 2  # One try and one retry.
 DIFF_BYTES_MAX = 400_000  # Past this the diff is cut and the reviewer is told to read the files.
 # Read and search tools only. The `droid exec` default autonomy is read-only as well.
 TOOLS = "Read,Grep,Glob,LS"
+CLAUDE_TOOLS = "Read,Grep,Glob"
 PROMPT_PATH = Path(__file__).with_name("review_prompt.md")
 SEVERITIES = ("blocker", "major", "minor", "note")  # A note is a defect outside the change.
 TASK_UNAVAILABLE = "task text unavailable"
 
 
 def review_model(env=None):
+    if REVIEW_BACKEND == "claude":
+        return CLAUDE_REVIEW_MODEL  # IDB_REVIEW_MODEL is ignored here: the stand-in model is fixed.
     return (env if env is not None else os.environ).get(MODEL_ENV) or REVIEW_MODEL_DEFAULT
+
+
+def command_label():
+    return "claude -p (blind review)" if REVIEW_BACKEND == "claude" else "droid exec (blind review)"
 
 
 def default_get(task):
@@ -83,6 +95,14 @@ def parse_answer(text):
     return answer
 
 
+def parse_claude(output):
+    """The wrapper object printed by `claude -p --output-format json`. Tolerates noise around it."""
+    wrapper = parse_droid(output)
+    if wrapper.get("type") != "result":
+        raise ValueError("no claude result object in the output")
+    return wrapper
+
+
 def format_finding(f):
     lines = [f"- [{f['severity']}] {f.get('file')}:{f.get('line')} {f.get('summary')}"]
     if f.get("failure_scenario"):
@@ -113,19 +133,36 @@ def droid_argv(model, prompt_file, work):
             "-f", str(prompt_file), "--cwd", str(work)]
 
 
+def claude_argv(model):
+    """Read and search tools only; --tools removes the others, dontAsk denies anything unlisted.
+
+    --safe-mode keeps the user's CLAUDE.md, memory, skills, hooks and MCP servers out of the
+    review. (--bare would too, but it refuses the login and needs an API key.) The prompt goes in
+    on stdin: it can be 400 kB, over the 128 kB limit of one argument.
+    """
+    return ["claude", "-p", "--model", model, "--output-format", "json", "--safe-mode",
+            "--tools", CLAUDE_TOOLS, "--allowedTools", CLAUDE_TOOLS,
+            "--permission-mode", "dontAsk", "--no-session-persistence"]
+
+
 def utc_iso(moment):
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def attempt(runner, model, prompt_file, work):
-    """One droid run. Returns (droid object or None, answer or None, started_at, finished_at)."""
+    """One reviewer run. Returns (wrapper object or None, answer or None, started_at, finished_at)."""
     started = datetime.datetime.now(datetime.timezone.utc)
-    done = runner(droid_argv(model, prompt_file, work), timeout=TIMEOUT_S, cwd=work)
+    if REVIEW_BACKEND == "claude":
+        done = runner(claude_argv(model), timeout=TIMEOUT_S, cwd=work, stdin=Path(prompt_file).read_text())
+        parse = parse_claude
+    else:
+        done = runner(droid_argv(model, prompt_file, work), timeout=TIMEOUT_S, cwd=work)
+        parse = parse_droid
     finished = datetime.datetime.now(datetime.timezone.utc)
     if done.timed_out or done.code != 0:
         return None, None, started, finished
     try:
-        droid = parse_droid(done.output)
+        droid = parse(done.output)
     except ValueError:
         return None, None, started, finished
     if droid.get("is_error"):
@@ -139,10 +176,13 @@ def attempt(runner, model, prompt_file, work):
 def save_wrapper(root, relative, model, task, droid, started, finished):
     path = Path(root) / relative
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
-        "started_at": utc_iso(started), "finished_at": utc_iso(finished),
-        "model": model, "task": task, "kind": "review", "droid": droid,
-    }, indent=2) + "\n")
+    # NOTE: a claude wrapper is stored under "droid" too: its usage block has the token fields
+    # cost.py reads, so the cost summary needs no change (the credits count as 0).
+    record = {"started_at": utc_iso(started), "finished_at": utc_iso(finished),
+              "model": model, "task": task, "kind": "review", "droid": droid}
+    if REVIEW_BACKEND == "claude":
+        record.update(backend="claude", second_review_owed=True)
+    path.write_text(json.dumps(record, indent=2) + "\n")
 
 
 def review_change(runner, root, task, work, get=None, env=None):
@@ -174,6 +214,13 @@ def review_change(runner, root, task, work, get=None, env=None):
                     "droid_file": relative,
                     "factory_credits": (droid.get("usage") or {}).get("factory_credits"),
                 }
+                if REVIEW_BACKEND == "claude":
+                    usage = droid.get("usage") or {}
+                    del detail["factory_credits"]
+                    detail.update(backend="claude", second_review_owed=True,
+                                  usd=droid.get("total_cost_usd"),
+                                  input_tokens=usage.get("input_tokens"),
+                                  output_tokens=usage.get("output_tokens"))
                 failed = blocks(answer)
                 return {"status": "fail" if failed else "pass",
                         "output_tail": format_findings(answer) if failed else "",

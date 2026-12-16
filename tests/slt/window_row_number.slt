@@ -1,0 +1,118 @@
+# DB-53 item 2: row_number() OVER ([PARTITION BY ...] [ORDER BY ...]), the one
+# window function DOOMbench's renderer.sql uses (`row_number() OVER (ORDER BY
+# p.id) - 1`). Expected rows are PostgreSQL 18's (psql, TEMP tables). The file
+# runs under every planner and both execution models (doombench_forms_test.rs).
+
+statement ok
+CREATE TABLE p (id INT PRIMARY KEY, g INT, name VARCHAR(10))
+
+statement ok
+INSERT INTO p VALUES (3, 1, 'c'), (1, 2, 'a'), (4, 1, NULL), (2, 2, 'b'), (5, NULL, 'e')
+
+statement ok
+CREATE TABLE m (id INT PRIMARY KEY, score INT)
+
+statement ok
+INSERT INTO m VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)
+
+# The upstream shape: numbered over a join, in an expression.
+query IT
+SELECT row_number() OVER (ORDER BY p.id) - 1 AS y, p.name FROM p JOIN m ON p.id = m.id ORDER BY y
+----
+0 a
+1 b
+2 c
+3 NULL
+4 e
+
+query II
+SELECT id, row_number() OVER (ORDER BY id DESC) FROM p ORDER BY id
+----
+1 5
+2 4
+3 3
+4 2
+5 1
+
+# PARTITION BY restarts the count; NULL is one partition.
+query III
+SELECT id, g, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM p ORDER BY id
+----
+1 2 1
+2 2 2
+3 1 1
+4 1 2
+5 NULL 1
+
+# WHERE runs before the numbering.
+query II
+SELECT id, row_number() OVER (ORDER BY g, id DESC) AS rn FROM p WHERE id > 1 ORDER BY id
+----
+2 3
+3 2
+4 1
+5 4
+
+# NULL sorts first under DESC.
+query II
+SELECT id, row_number() OVER (ORDER BY name DESC) AS rn FROM p ORDER BY id
+----
+1 5
+2 4
+3 3
+4 1
+5 2
+
+# As a WITH query's body, read by an outer query.
+query IT
+WITH pl AS (SELECT row_number() OVER (ORDER BY p.id) - 1 AS y, p.name || ':' || m.score AS r FROM p JOIN m ON p.id = m.id) SELECT pl.y + 2 AS y, r FROM pl ORDER BY y
+----
+2 a:10
+3 b:20
+4 c:30
+5 NULL
+6 e:50
+
+query II
+SELECT x.id, x.rn FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM p) x WHERE x.rn > 3 ORDER BY x.id
+----
+4 4
+5 5
+
+# The same window twice; LIMIT runs after the numbering.
+query III
+SELECT id, row_number() OVER (ORDER BY id), row_number() OVER (ORDER BY id) * 10 FROM p ORDER BY id LIMIT 2
+----
+1 1 10
+2 2 20
+
+# ---- refusals ----------------------------------------------------------------
+
+statement error window function rank \(only row_number\) is not supported
+SELECT rank() OVER (ORDER BY id) FROM p
+
+statement error a window frame clause is not supported
+SELECT row_number() OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM p
+
+# The parser takes FILTER only after an aggregate's name (Postgres refuses it
+# too: FILTER is not implemented for non-aggregate window functions).
+statement error sql parser error
+SELECT row_number() FILTER (WHERE id > 1) OVER (ORDER BY id) FROM p
+
+statement error a named window is not supported
+SELECT row_number() OVER w FROM p
+
+statement error WINDOW
+SELECT row_number() OVER (w) FROM p WINDOW w AS (ORDER BY id)
+
+statement error window function row_number outside the SELECT list is not supported
+SELECT id FROM p WHERE row_number() OVER (ORDER BY id) > 1
+
+statement error two different windows in one SELECT is not supported
+SELECT row_number() OVER (ORDER BY id), row_number() OVER (ORDER BY g) FROM p
+
+statement error a window function in a SELECT with GROUP BY, aggregates, subqueries or outer references is not supported
+SELECT g, row_number() OVER (ORDER BY g) FROM p GROUP BY g
+
+statement error a window function in a SELECT with GROUP BY, aggregates, subqueries or outer references is not supported
+SELECT id, row_number() OVER (ORDER BY id) FROM p WHERE id IN (SELECT id FROM m)

@@ -484,6 +484,33 @@ impl<E: StorageEngine + 'static> Session<E> {
             };
             return Ok((logical, in_sets, correlated));
         }
+        // A window (DB-53) has no subqueries of its own; its input may.
+        if let LogicalPlan::RowNumber { input, partition } = logical {
+            let (input, in_sets, correlated) =
+                self.resolve_subqueries(*input, engine, returns_no_row)?;
+            let logical = LogicalPlan::RowNumber {
+                input: Box::new(input),
+                partition,
+            };
+            return Ok((logical, in_sets, correlated));
+        }
+        // A union (DB-53): each branch is a SELECT with subqueries of its
+        // own; the later branches' slots follow the earlier ones'.
+        if let LogicalPlan::UnionAll { branches, casts } = logical {
+            let (mut in_sets, mut correlated) = (Vec::new(), Vec::new());
+            let mut resolved = Vec::with_capacity(branches.len());
+            for branch in branches {
+                let (mut branch, b_in, b_corr) =
+                    self.resolve_subqueries(branch, engine, returns_no_row)?;
+                renumber_subquery_slots(&mut branch, &mut in_sets, &mut correlated, b_in, b_corr);
+                resolved.push(branch);
+            }
+            let logical = LogicalPlan::UnionAll {
+                branches: resolved,
+                casts,
+            };
+            return Ok((logical, in_sets, correlated));
+        }
         // A recursive query (DB-48 B): the start and the step are each a
         // SELECT with subqueries of their own, resolved here once per
         // statement. The step runs once per round over the same sets and

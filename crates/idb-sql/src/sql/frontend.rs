@@ -19,10 +19,13 @@ use crate::common::{Error, Result};
 /// nested subquery than 0.50 did: at its default (50) a scalar subquery
 /// nested 16 deep (the binder's bound) no longer parses. At 58 a 17-deep one
 /// parses, so the binder names the bound.
+/// DB-53: 72, so that a scalar subquery 21 deep (one past the binder's bound
+/// of 20) parses and the binder names the bound; the stack this takes is in
+/// `MAX_DERIVED_DEPTH`'s measurement, which parses too.
 /// NOTE (DB-44): measured worst-case stack at 58 is no larger than 0.50's at
 /// 50 for nested subqueries, derived tables and parentheses (release 2 MiB,
 /// debug 8 MiB for 200 nested derived tables, half of 0.50's).
-pub const RECURSION_LIMIT: usize = 58;
+pub const RECURSION_LIMIT: usize = 72;
 
 /// Parse a SQL string into one or more statements.
 ///

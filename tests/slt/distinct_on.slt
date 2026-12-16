@@ -1,0 +1,104 @@
+# DB-53: SELECT DISTINCT ON (exprs) ... ORDER BY exprs, more (DOOMbench
+# renderer.sql's closest_sprite_pixel): the first row of each group of equal
+# keys, in ORDER BY order. Expected rows are PostgreSQL 18's (psql, TEMP
+# tables); no query here has rows that tie on its whole ORDER BY, where
+# Postgres picks any row. The file runs under every planner and both
+# execution models (doombench_forms_test.rs).
+
+statement ok
+CREATE TABLE v (k INT PRIMARY KEY, player_id INT, px INT, py INT, ch VARCHAR(1), depth DOUBLE PRECISION)
+
+statement ok
+INSERT INTO v VALUES (1,1,0,0,'a',2.5), (2,1,0,0,'b',1.5), (3,1,0,1,'c',3.0), (4,2,0,0,'d',0.5), (5,2,0,0,'e',0.75), (6,1,0,1,'f',NULL), (7,1,1,0,'g',NULL)
+
+# The upstream shape.
+query IIITR
+SELECT DISTINCT ON (player_id, px, py) player_id, px, py, ch, depth FROM v ORDER BY player_id, px, py, depth ASC
+----
+1 0 0 b 1.5
+1 0 1 c 3
+1 1 0 g NULL
+2 0 0 d 0.5
+
+# NULL sorts last under ASC, first under DESC.
+query IT
+SELECT DISTINCT ON (player_id) player_id, ch FROM v ORDER BY player_id, depth DESC, ch
+----
+1 f
+2 e
+
+# The ORDER BY may list the DISTINCT ON expressions in another order.
+query IIT
+SELECT DISTINCT ON (px, py) px, py, ch FROM v ORDER BY py, px, ch
+----
+0 0 a
+1 0 g
+0 1 c
+
+query II
+SELECT DISTINCT ON (px, py) px, py FROM v ORDER BY py, px
+----
+0 0
+1 0
+0 1
+
+# The DISTINCT ON columns need not be shown; LIMIT runs after.
+query T
+SELECT DISTINCT ON (player_id, px) ch FROM v ORDER BY player_id, px, ch DESC LIMIT 2
+----
+f
+g
+
+query I
+SELECT DISTINCT ON (k % 3) k FROM v ORDER BY k % 3, k LIMIT 2
+----
+3
+1
+
+# Expressions as keys and as ORDER BY operands (one more derived level).
+query IT
+SELECT DISTINCT ON (player_id + 1) player_id, ch FROM v ORDER BY player_id + 1, ch
+----
+1 a
+2 d
+
+query T
+SELECT DISTINCT ON (py) ch FROM v ORDER BY py, coalesce(depth, 9) DESC, ch
+----
+g
+f
+
+# A position and an output alias name a select item, as in ORDER BY.
+query IT
+SELECT DISTINCT ON (1) player_id AS p, ch FROM v ORDER BY p, ch DESC
+----
+1 g
+2 e
+
+query IT
+SELECT DISTINCT ON (px, px) px, ch FROM v ORDER BY px, px, ch
+----
+0 a
+1 g
+
+# Without ORDER BY each group's row is any of its rows (Postgres too); the
+# groups are exact.
+query I
+SELECT px FROM (SELECT DISTINCT ON (px) px, ch FROM v) d ORDER BY px
+----
+0
+1
+
+# Postgres's errors: a key missing from the start of the ORDER BY.
+statement error SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (px) px FROM v ORDER BY py
+
+statement error SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (px, py) px FROM v ORDER BY px, depth, py
+
+statement error SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+SELECT DISTINCT ON (px, py) px FROM v ORDER BY px, depth
+
+# Not built (Postgres runs it): DISTINCT ON over grouped rows.
+statement error DISTINCT ON together with GROUP BY, HAVING or an aggregate is not supported
+SELECT DISTINCT ON (px) px, count(*) FROM v GROUP BY px ORDER BY px

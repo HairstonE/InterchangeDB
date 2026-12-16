@@ -276,6 +276,28 @@ pub enum LogicalPlan {
         input: Box<LogicalPlan>,
         call: TableFunctionCall,
     },
+
+    // --- Window functions (DB-53) ------------------------------------------
+    /// `row_number() OVER ([PARTITION BY p] ORDER BY o)`: each `input` row
+    /// with its 1-based position (Int64) appended. `input` is a SELECT whose
+    /// ORDER BY is the partition columns, then the window's order; the number
+    /// restarts at 1 where the `partition` columns of the input row change.
+    /// Appears only as the `plan` of a `DerivedTable`.
+    RowNumber {
+        input: Box<LogicalPlan>,
+        partition: Vec<usize>,
+    },
+
+    // --- Set operations (DB-53) --------------------------------------------
+    /// `b0 UNION ALL b1 UNION ALL ...`: the rows of every branch (each a
+    /// query plan), in branch order. `casts[b]` converts a row of branch `b`
+    /// to the union's column types (one expression per column over that
+    /// row), or is empty when the branch has them already. Appears only as
+    /// the `plan` of a `DerivedTable`.
+    UnionAll {
+        branches: Vec<LogicalPlan>,
+        casts: Vec<Vec<Expression>>,
+    },
 }
 
 /// The table functions FROM supports (DB-45). Each argument is an expression
@@ -811,6 +833,18 @@ impl LogicalPlan {
                 input: Box::new(input.substitute_params(params)?),
                 call: call.map_arguments(|e| e.substitute_params(params))?,
             }),
+            LogicalPlan::RowNumber { input, partition } => Ok(LogicalPlan::RowNumber {
+                input: Box::new(input.substitute_params(params)?),
+                partition,
+            }),
+            // The casts read only columns.
+            LogicalPlan::UnionAll { branches, casts } => Ok(LogicalPlan::UnionAll {
+                branches: branches
+                    .into_iter()
+                    .map(|b| b.substitute_params(params))
+                    .collect::<Result<_>>()?,
+                casts,
+            }),
             // EXPLAIN plans the inner statement, so its parameters must be
             // bound (or refused) like any other statement's.
             LogicalPlan::Explain(inner) => Ok(LogicalPlan::Explain(Box::new(
@@ -1087,7 +1121,14 @@ impl LogicalPlan {
                 start.for_each_subquery_slot(f);
                 step.for_each_subquery_slot(f);
             }
-            LogicalPlan::TableFunction { input, .. } => input.for_each_subquery_slot(f),
+            LogicalPlan::TableFunction { input, .. } | LogicalPlan::RowNumber { input, .. } => {
+                input.for_each_subquery_slot(f)
+            }
+            LogicalPlan::UnionAll { branches, casts: _ } => {
+                for b in branches {
+                    b.for_each_subquery_slot(f);
+                }
+            }
             LogicalPlan::WorkTable => {}
             other => unreachable!(
                 "for_each_subquery_slot: not a query plan: {:?}",

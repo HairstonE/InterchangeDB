@@ -46,10 +46,16 @@ use crate::types::{ColumnType, Decimal, Float8, Value};
 /// risking a stack-deep bind. WHY a bound at all: bind recursion is the only
 /// thing that depends on it (no fixed array or slot space is sized by it; the
 /// plan and executor trees recurse once per level too). NOTE: it was 4, which
-/// the DoomBench frame query wrapped in a string_agg exceeds (five levels);
-/// 16 leaves a wide margin for generated queries and stays far below any
-/// stack limit.
-pub const MAX_DERIVED_DEPTH: usize = 16;
+/// the DoomBench frame query wrapped in a string_agg exceeds (five levels),
+/// then 16. DB-53: the upstream DOOMbench SQL needs 17 (CREATE VIEW screen)
+/// and 18 (the frame query); 20 leaves two levels. Measured smallest stack
+/// that parses, binds, plans and runs a chain at 20 under both models
+/// (`nesting_stack_probe`; derived tables / scalar subqueries): release
+/// 751 / 687 KiB, debug 1582 / 1806 KiB, against the 2 MiB (2048 KiB) of a
+/// tokio worker or a test thread. The debug scalar chain is what limits it:
+/// 2205 KiB at 20 before `bind_from_list` took the FROM list's temporaries
+/// out of `bind_select_core`'s frame (57 KiB per level in debug, now 36).
+pub const MAX_DERIVED_DEPTH: usize = 20;
 
 /// Bound SELECT items: `(projection, aggregates, select_list, output_aliases)`.
 /// The per-item output `AS` aliases (H4a step 1) ride alongside the three
@@ -64,6 +70,7 @@ type BoundSelectItems = (
 mod cte;
 mod insert_select;
 mod table_function;
+mod union_all;
 mod view;
 
 /// Bind one SQL statement against the catalog.
@@ -138,7 +145,28 @@ struct SubqueryCtx<'a, E: StorageEngine> {
     /// `CorrelatedExists` / `CorrelatedScalar` that references them. Each still
     /// carries `OuterRef` placeholders for the outer columns it correlates on.
     correlated_subqueries: Vec<LogicalPlan>,
+    /// `Some(width)` while the SELECT list binds: a window call there binds
+    /// as column `width` of the input row (one past the FROM columns).
+    /// `None` elsewhere, where a window call is refused.
+    window_column: Option<usize>,
+    /// The window of this SELECT's window call: `(partition, order)` in input
+    /// coordinates. One window per SELECT (DB-53).
+    window: Option<RowNumberWindow>,
 }
+
+/// `row_number() OVER (PARTITION BY .. ORDER BY ..)`, bound: the partition
+/// columns and the order keys, in input coordinates.
+type RowNumberWindow = (Vec<usize>, Vec<(usize, OrderDir)>);
+
+/// NOTE: the upstream SQL numbers the rows of a plain join; a window over
+/// groups, or beside subqueries (whose slots would have to be split between
+/// the two SELECTs a window makes), is refused.
+const WINDOW_BESIDE_GROUPING: &str = "binder: a window function in a SELECT with GROUP BY, \
+     aggregates, subqueries or outer references is not supported";
+
+/// The derived table a SELECT with a window call reads (DB-53); the `$`
+/// keeps it apart from every name a statement can write unquoted.
+const WINDOW_ALIAS: &str = "$window";
 
 impl<'a, E: StorageEngine> SubqueryCtx<'a, E> {
     fn new(binder: &'a Binder<E>, depth: usize) -> Self {
@@ -148,6 +176,8 @@ impl<'a, E: StorageEngine> SubqueryCtx<'a, E> {
             scalar_subqueries: Vec::new(),
             in_subqueries: Vec::new(),
             correlated_subqueries: Vec::new(),
+            window_column: None,
+            window: None,
         }
     }
 
@@ -931,15 +961,13 @@ impl<E: StorageEngine> Binder<E> {
         depth: usize,
         correlated_columns: Vec<OuterColumn>,
     ) -> Result<BoundSelect> {
+        // A top-level WITH was taken off by `bind_with_query`, so one seen
+        // here sits inside a subquery, a derived table or a WITH query.
+        if q.with.is_some() {
+            return self.bind_nested_with(q, depth, correlated_columns);
+        }
         // Forms the plan IR cannot carry are refused before anything is
         // dropped: a silently ignored OFFSET or NULLS clause is a wrong answer.
-        // A top-level WITH was taken off by `bind_with_query`, so one seen
-        // here sits inside a subquery or a derived table.
-        if q.with.is_some() {
-            return Err(Error::SqlParse(
-                "binder: WITH inside a subquery or derived table is not supported".into(),
-            ));
-        }
         if q.offset.is_some() {
             return Err(Error::SqlParse("binder: OFFSET not supported".into()));
         }
@@ -959,6 +987,9 @@ impl<E: StorageEngine> Binder<E> {
                 ));
             }
         }
+        if matches!(*q.body, SetExpr::SetOperation { .. }) {
+            return self.bind_union_query(q, depth, correlated_columns);
+        }
         self.bind_select_core(q, depth, correlated_columns, true)
     }
 
@@ -973,21 +1004,7 @@ impl<E: StorageEngine> Binder<E> {
         reshape: bool,
     ) -> Result<BoundSelect> {
         let original = reshape.then(|| (q.clone(), correlated_columns.clone()));
-        let limit = match q.limit {
-            Some(AstExpr::Value(ast::ValueWithSpan {
-                value: AstValue::Number(n, _),
-                ..
-            })) => Some(n.parse::<usize>().map_err(|e| {
-                Error::SqlParse(format!("LIMIT must be a non-negative integer: {}", e))
-            })?),
-            Some(other) => {
-                return Err(Error::SqlParse(format!(
-                    "binder: only literal integer LIMIT supported, got {:?}",
-                    other
-                )))
-            }
-            None => None,
-        };
+        let limit = bind_limit(q.limit)?;
 
         let select = match *q.body {
             SetExpr::Select(s) => s,
@@ -1027,112 +1044,15 @@ impl<E: StorageEngine> Binder<E> {
         // FROM-subqueries collected as we resolve the FROM factors (H4a).
         let mut derived: Vec<DerivedTable> = Vec::new();
 
-        for twj in select.from {
-            if table_function::is_table_function(&twj.relation) {
-                let on = self.bind_table_function(
-                    twj.relation,
-                    None,
-                    &mut scope,
-                    &mut items,
-                    &mut derived,
-                    &mut ctx,
-                )?;
-                assert!(on.is_none(), "a comma-joined function has no ON");
-            } else {
-                // The "head" relation of this TableWithJoins — a catalog table
-                // or a derived table (FROM-subquery).
-                let (head_name, head_alias, head_schema) =
-                    self.resolve_from_factor(twj.relation, depth, &mut derived)?;
-                scope.push(head_name.clone(), head_alias.clone(), head_schema)?;
-                if items.head.is_none() {
-                    items.head = Some(head_name);
-                } else {
-                    // Implicit cross join with the running scope.
-                    items
-                        .joins
-                        .push((head_name, head_alias, None, JoinKind::Inner));
-                }
-            }
-
-            // Explicit joins attached to this entry.
-            for j in twj.joins {
-                if table_function::is_table_function(&j.relation) {
-                    let on = function_join_on(j.join_operator)?;
-                    if let Some(filter) = self.bind_table_function(
-                        j.relation,
-                        on,
-                        &mut scope,
-                        &mut items,
-                        &mut derived,
-                        &mut ctx,
-                    )? {
-                        function_filters.push(filter);
-                    }
-                    continue;
-                }
-                let derived_before = derived.len();
-                let (right_name, right_alias, right_schema) =
-                    self.resolve_from_factor(j.relation, depth, &mut derived)?;
-                let right_is_work_table = derived.len() > derived_before
-                    && matches!(derived.last(), Some(d) if matches!(*d.plan, LogicalPlan::WorkTable));
-                // The ON predicate (when present) must bind against a scope
-                // that already includes the right side, so push first.
-                scope.push(right_name.clone(), right_alias.clone(), right_schema)?;
-
-                // R1 (H3b): a LEFT OUTER join's ON filters the *match*, so it
-                // must carry an ON — an outer join without one can never leave
-                // a row unmatched and is meaningless; reject it loudly. RIGHT
-                // and FULL OUTER are named rejections (unsupported, not silent
-                // mis-plans).
-                // sqlparser 0.55 keeps the spelling: `JOIN` is `Join` and
-                // `INNER JOIN` is `Inner`; `LEFT JOIN` is `Left` and `LEFT
-                // OUTER JOIN` is `LeftOuter`. Each pair is one join.
-                let (kind, on_expr) = match j.join_operator {
-                    ast::JoinOperator::Inner(ast::JoinConstraint::On(e))
-                    | ast::JoinOperator::Join(ast::JoinConstraint::On(e)) => {
-                        (JoinKind::Inner, Some(e))
-                    }
-                    ast::JoinOperator::Inner(ast::JoinConstraint::None)
-                    | ast::JoinOperator::Join(ast::JoinConstraint::None) => (JoinKind::Inner, None),
-                    ast::JoinOperator::CrossJoin => (JoinKind::Inner, None),
-                    ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(e))
-                    | ast::JoinOperator::Left(ast::JoinConstraint::On(e)) => {
-                        (JoinKind::LeftOuter, Some(e))
-                    }
-                    ast::JoinOperator::LeftOuter(_) | ast::JoinOperator::Left(_) => {
-                        return Err(Error::SqlParse(
-                            "binder: LEFT OUTER JOIN requires an ON clause".into(),
-                        ))
-                    }
-                    ast::JoinOperator::RightOuter(_) | ast::JoinOperator::Right(_) => {
-                        return Err(Error::SqlParse(
-                            "binder: RIGHT OUTER JOIN not supported".into(),
-                        ))
-                    }
-                    ast::JoinOperator::FullOuter(_) => {
-                        return Err(Error::SqlParse(
-                            "binder: FULL OUTER JOIN not supported".into(),
-                        ))
-                    }
-                    other => {
-                        return Err(Error::SqlParse(format!(
-                            "binder: only INNER, CROSS, and LEFT OUTER JOIN supported, got {:?}",
-                            other
-                        )))
-                    }
-                };
-                // The work table of a recursive step must not be padded with
-                // NULLs: rows it lacks would be re-fed to the next round.
-                if right_is_work_table && kind == JoinKind::LeftOuter {
-                    return Err(Error::SqlParse(
-                        "binder: the recursive name must not be on the nullable side of an \
-                         outer join in its step"
-                            .into(),
-                    ));
-                }
-                items.joins.push((right_name, right_alias, on_expr, kind));
-            }
-        }
+        self.bind_from_list(
+            select.from,
+            depth,
+            &mut scope,
+            &mut items,
+            &mut function_filters,
+            &mut ctx,
+            &mut derived,
+        )?;
 
         // Expression keys, aliases, positions and DISTINCT are rewritten into
         // a normal form (plain-column keys, direct sort keys) over a derived
@@ -1142,6 +1062,9 @@ impl<E: StorageEngine> Binder<E> {
                 return self.bind_select_core(expanded, depth, outer_columns, true);
             }
             if let Some(rewritten) = distinct_over_grouped(&original)? {
+                return self.bind_select_core(rewritten, depth, outer_columns, true);
+            }
+            if let Some(rewritten) = distinct_on_over_row_number(&scope, &original)? {
                 return self.bind_select_core(rewritten, depth, outer_columns, true);
             }
             if let Some(reshaped) = reshape_query(&scope, &original)? {
@@ -1210,8 +1133,27 @@ impl<E: StorageEngine> Binder<E> {
         // `output_aliases` (H4a step 1) names the derived-table schema when
         // this SELECT is a FROM-subquery; it is positionally aligned with the
         // output columns and ignored for top-level queries.
-        let (projection, mut aggregates, mut select_list, output_aliases) =
-            bind_select_items(&scope, &select.projection, &group_cols, &mut ctx)?;
+        // A window call binds as one more input column (DB-53). While the
+        // items bind, that column is in scope as a relation of its own, so
+        // the expressions around the call see its type; its `$` names cannot
+        // be written unquoted.
+        let windowed = select.projection.iter().any(has_over_keyword);
+        if windowed {
+            ctx.window_column = Some(scope_column_types(&scope).len());
+            let number = Schema {
+                name: WINDOW_ALIAS.into(),
+                table_id: TableId(0),
+                columns: vec![row_number_column()],
+                primary_key: vec![],
+            };
+            scope.push(WINDOW_ALIAS.into(), None, Arc::new(number))?;
+        }
+        let items = bind_select_items(&scope, &select.projection, &group_cols, &mut ctx);
+        if windowed {
+            scope.tables.pop();
+            ctx.window_column = None;
+        }
+        let (projection, mut aggregates, mut select_list, output_aliases) = items?;
 
         // A query is aggregated iff it groups OR the SELECT list already
         // contains an aggregate. HAVING / ORDER BY may reference an aggregate
@@ -1371,6 +1313,17 @@ impl<E: StorageEngine> Binder<E> {
                 });
             }
         }
+        // A window call reads column `input_columns.len()`: its number.
+        let window = ctx.window.take();
+        if window.is_some() {
+            if !aggregates.is_empty()
+                || ctx.slot_count() > 0
+                || !scope.outer_refs.borrow().is_empty()
+            {
+                return Err(Error::SqlParse(WINDOW_BESIDE_GROUPING.into()));
+            }
+            input_columns.push(row_number_column());
+        }
         let input = Schema {
             name: "derived-input".into(),
             table_id: TableId(0),
@@ -1393,6 +1346,12 @@ impl<E: StorageEngine> Binder<E> {
             having,
             limit,
         };
+        let plan = match window {
+            Some((partition, order)) => {
+                select_over_row_number(plan, partition, order, input.columns.clone())
+            }
+            None => plan,
+        };
         // The correlated references THIS SELECT made to its enclosing scope, in
         // `OuterRef` slot order — empty unless it was a correlated subquery.
         let outer_cols = scope.outer_refs.into_inner();
@@ -1402,6 +1361,123 @@ impl<E: StorageEngine> Binder<E> {
             output_aliases,
             outer_cols,
         })
+    }
+
+    /// The FROM list of `bind_select_core`: each item into `scope`, `items`
+    /// and `derived`. A function of its own (never inlined) so that its
+    /// temporaries are not in the frame of `bind_select_core`, which every
+    /// nesting level of a query holds on the stack (DB-53: in a debug build
+    /// that frame bounds how deep a query can nest on a 2 MiB thread).
+    // CLIPPY-ALLOW(too_many_arguments): the pieces `bind_select_core` builds
+    // up and reads after the FROM list.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn bind_from_list(
+        &self,
+        from: Vec<ast::TableWithJoins>,
+        depth: usize,
+        scope: &mut Scope,
+        items: &mut table_function::FromItems,
+        function_filters: &mut Vec<AstExpr>,
+        ctx: &mut SubqueryCtx<E>,
+        derived: &mut Vec<DerivedTable>,
+    ) -> Result<()> {
+        for twj in from {
+            if table_function::is_table_function(&twj.relation) {
+                let on =
+                    self.bind_table_function(twj.relation, None, scope, items, derived, ctx)?;
+                assert!(on.is_none(), "a comma-joined function has no ON");
+            } else {
+                // The "head" relation of this TableWithJoins — a catalog table
+                // or a derived table (FROM-subquery).
+                let (head_name, head_alias, head_schema) =
+                    self.resolve_from_factor(twj.relation, depth, derived)?;
+                scope.push(head_name.clone(), head_alias.clone(), head_schema)?;
+                if items.head.is_none() {
+                    items.head = Some(head_name);
+                } else {
+                    // Implicit cross join with the running scope.
+                    items
+                        .joins
+                        .push((head_name, head_alias, None, JoinKind::Inner));
+                }
+            }
+
+            // Explicit joins attached to this entry.
+            for j in twj.joins {
+                if table_function::is_table_function(&j.relation) {
+                    let on = function_join_on(j.join_operator)?;
+                    if let Some(filter) =
+                        self.bind_table_function(j.relation, on, scope, items, derived, ctx)?
+                    {
+                        function_filters.push(filter);
+                    }
+                    continue;
+                }
+                let derived_before = derived.len();
+                let (right_name, right_alias, right_schema) =
+                    self.resolve_from_factor(j.relation, depth, derived)?;
+                let right_is_work_table = derived.len() > derived_before
+                    && matches!(derived.last(), Some(d) if matches!(*d.plan, LogicalPlan::WorkTable));
+                // The ON predicate (when present) must bind against a scope
+                // that already includes the right side, so push first.
+                scope.push(right_name.clone(), right_alias.clone(), right_schema)?;
+
+                // R1 (H3b): a LEFT OUTER join's ON filters the *match*, so it
+                // must carry an ON — an outer join without one can never leave
+                // a row unmatched and is meaningless; reject it loudly. RIGHT
+                // and FULL OUTER are named rejections (unsupported, not silent
+                // mis-plans).
+                // sqlparser 0.55 keeps the spelling: `JOIN` is `Join` and
+                // `INNER JOIN` is `Inner`; `LEFT JOIN` is `Left` and `LEFT
+                // OUTER JOIN` is `LeftOuter`. Each pair is one join.
+                let (kind, on_expr) = match j.join_operator {
+                    ast::JoinOperator::Inner(ast::JoinConstraint::On(e))
+                    | ast::JoinOperator::Join(ast::JoinConstraint::On(e)) => {
+                        (JoinKind::Inner, Some(e))
+                    }
+                    ast::JoinOperator::Inner(ast::JoinConstraint::None)
+                    | ast::JoinOperator::Join(ast::JoinConstraint::None) => (JoinKind::Inner, None),
+                    ast::JoinOperator::CrossJoin => (JoinKind::Inner, None),
+                    ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(e))
+                    | ast::JoinOperator::Left(ast::JoinConstraint::On(e)) => {
+                        (JoinKind::LeftOuter, Some(e))
+                    }
+                    ast::JoinOperator::LeftOuter(_) | ast::JoinOperator::Left(_) => {
+                        return Err(Error::SqlParse(
+                            "binder: LEFT OUTER JOIN requires an ON clause".into(),
+                        ))
+                    }
+                    ast::JoinOperator::RightOuter(_) | ast::JoinOperator::Right(_) => {
+                        return Err(Error::SqlParse(
+                            "binder: RIGHT OUTER JOIN not supported".into(),
+                        ))
+                    }
+                    ast::JoinOperator::FullOuter(_) => {
+                        return Err(Error::SqlParse(
+                            "binder: FULL OUTER JOIN not supported".into(),
+                        ))
+                    }
+                    other => {
+                        return Err(Error::SqlParse(format!(
+                            "binder: only INNER, CROSS, and LEFT OUTER JOIN supported, got {:?}",
+                            other
+                        )))
+                    }
+                };
+                // The work table of a recursive step must not be padded with
+                // NULLs: rows it lacks would be re-fed to the next round.
+                if right_is_work_table && kind == JoinKind::LeftOuter {
+                    return Err(Error::SqlParse(
+                        "binder: the recursive name must not be on the nullable side of an \
+                         outer join in its step"
+                            .into(),
+                    ));
+                }
+                items.joins.push((right_name, right_alias, on_expr, kind));
+            }
+        }
+        Ok(())
     }
 
     /// Bind a subquery's inner query in a FRESH scope, depth-bounded, with the
@@ -1902,6 +1978,23 @@ fn order_keys(order_by: &ast::OrderBy) -> &[ast::OrderByExpr] {
     match &order_by.kind {
         ast::OrderByKind::Expressions(keys) => keys,
         ast::OrderByKind::All(_) => &[],
+    }
+}
+
+/// `LIMIT n`: only a literal non-negative integer.
+fn bind_limit(limit: Option<AstExpr>) -> Result<Option<usize>> {
+    match limit {
+        Some(AstExpr::Value(ast::ValueWithSpan {
+            value: AstValue::Number(n, _),
+            ..
+        })) => Ok(Some(n.parse::<usize>().map_err(|e| {
+            Error::SqlParse(format!("LIMIT must be a non-negative integer: {}", e))
+        })?)),
+        Some(other) => Err(Error::SqlParse(format!(
+            "binder: only literal integer LIMIT supported, got {:?}",
+            other
+        ))),
+        None => Ok(None),
     }
 }
 
@@ -3069,6 +3162,9 @@ fn bind_output_expr<E: StorageEngine>(
     aggregates: &mut Vec<AggregateSpec>,
     ctx: &mut SubqueryCtx<E>,
 ) -> Result<Expression> {
+    if matches!(e, AstExpr::Function(f) if f.over.is_some()) {
+        return Err(Error::SqlParse(WINDOW_BESIDE_GROUPING.into()));
+    }
     if let Some((name, args)) = scalar_call_parts(e)? {
         let bound = args
             .iter()
@@ -4093,6 +4189,11 @@ fn bind_expression<E: StorageEngine>(
     e: AstExpr,
     ctx: &mut SubqueryCtx<E>,
 ) -> Result<Expression> {
+    if let AstExpr::Function(func) = &e {
+        if func.over.is_some() {
+            return bind_window_call(scope, func, ctx);
+        }
+    }
     if let Some((name, args)) = scalar_call_parts(&e)? {
         let bound = args
             .into_iter()
@@ -5424,6 +5525,190 @@ fn reject_nested_subqueries_in_correlated(plan: &LogicalPlan) -> Result<()> {
     Ok(())
 }
 
+/// `row_number() OVER ([PARTITION BY cols] [ORDER BY cols])` in the SELECT
+/// list (DB-53): records the window in `ctx` and binds the call as the input
+/// row's number column. Every other window form is refused by name.
+fn bind_window_call<E: StorageEngine>(
+    scope: &Scope,
+    func: &ast::Function,
+    ctx: &mut SubqueryCtx<E>,
+) -> Result<Expression> {
+    let name = object_name_to_string(&func.name);
+    let refuse = |what: &str| Err(Error::SqlParse(format!("binder: {what} is not supported")));
+    let Some(column) = ctx.window_column else {
+        return refuse(&format!("window function {name} outside the SELECT list"));
+    };
+    if name != "row_number" {
+        return refuse(&format!("window function {name} (only row_number)"));
+    }
+    let ast::Function {
+        name: _,
+        uses_odbc_syntax,
+        parameters,
+        args,
+        filter,
+        null_treatment,
+        over,
+        within_group,
+    } = func;
+    let no_arguments = matches!(args, ast::FunctionArguments::List(list)
+        if list.args.is_empty() && list.clauses.is_empty() && list.duplicate_treatment.is_none());
+    if *uses_odbc_syntax
+        || !matches!(parameters, ast::FunctionArguments::None)
+        || !no_arguments
+        || null_treatment.is_some()
+        || !within_group.is_empty()
+    {
+        return refuse("row_number with arguments, IGNORE NULLS or WITHIN GROUP");
+    }
+    if filter.is_some() {
+        return refuse("FILTER on a window function");
+    }
+    let spec = match over {
+        Some(ast::WindowType::WindowSpec(spec)) => spec,
+        Some(ast::WindowType::NamedWindow(_)) => return refuse("a named window"),
+        None => unreachable!("the caller saw OVER"),
+    };
+    let ast::WindowSpec {
+        window_name,
+        partition_by,
+        order_by,
+        window_frame,
+    } = spec;
+    if window_name.is_some() {
+        return refuse("a named window");
+    }
+    if window_frame.is_some() {
+        return refuse("a window frame clause");
+    }
+    let partition = partition_by
+        .iter()
+        .map(|e| resolve_column_expr(scope, e))
+        .collect::<Result<Vec<usize>>>()?;
+    let mut order = Vec::with_capacity(order_by.len());
+    for key in order_by {
+        let descending = key.options.asc == Some(false);
+        // NULLs sort last under ASC and first under DESC, as in Postgres.
+        if key.with_fill.is_some() || key.options.nulls_first.is_some_and(|f| f != descending) {
+            return refuse("WITH FILL or a non-default NULLS FIRST/LAST in a window ORDER BY");
+        }
+        let dir = if descending {
+            OrderDir::Desc
+        } else {
+            OrderDir::Asc
+        };
+        order.push((resolve_column_expr(scope, &key.expr)?, dir));
+    }
+    let window = (partition, order);
+    if ctx.window.as_ref().is_some_and(|w| *w != window) {
+        return refuse("two different windows in one SELECT");
+    }
+    ctx.window = Some(window);
+    Ok(Expression::Column(column))
+}
+
+/// The number column a window call reads.
+fn row_number_column() -> ColumnDef {
+    ColumnDef {
+        name: "$row_number".into(),
+        ty: ColumnType::Int64,
+        nullable: false,
+        default: None,
+    }
+}
+
+/// Does a SELECT item hold the keyword OVER (a window call)? Read from the
+/// item's tokens, as `inert_in_exists` does: a token scan cannot miss a node
+/// kind. A miss would only make the call refused as outside the SELECT list.
+fn has_over_keyword(item: &ast::SelectItem) -> bool {
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let text = item.to_string();
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, &text).tokenize() else {
+        return false;
+    };
+    tokens
+        .iter()
+        .any(|t| matches!(t, Token::Word(w) if w.keyword == Keyword::OVER))
+}
+
+/// A SELECT whose window call was bound as column `columns.len() - 1` of its
+/// input row becomes the same SELECT over a derived table: the FROM, the
+/// WHERE and the window's sort (partition, then order) number the rows below;
+/// the select list, ORDER BY and LIMIT run above, on the same coordinates
+/// (`SELECT *` of the FROM keeps every input column where it was).
+fn select_over_row_number(
+    plan: LogicalPlan,
+    partition: Vec<usize>,
+    order: Vec<(usize, OrderDir)>,
+    columns: Vec<ColumnDef>,
+) -> LogicalPlan {
+    let LogicalPlan::Select {
+        table,
+        joins,
+        derived,
+        scalar_subqueries,
+        in_subqueries,
+        correlated_subqueries,
+        projection,
+        aggregates,
+        select_list,
+        filter,
+        order_by,
+        having,
+        limit,
+    } = plan
+    else {
+        unreachable!("bind_select_core builds a Select");
+    };
+    assert!(
+        aggregates.is_empty() && having.is_none(),
+        "caller refused grouping"
+    );
+    assert!(scalar_subqueries.is_empty() && in_subqueries.is_empty());
+    assert!(correlated_subqueries.is_empty());
+    let mut keys: Vec<(usize, OrderDir)> = partition.iter().map(|&c| (c, OrderDir::Asc)).collect();
+    keys.extend(order);
+    let numbered = LogicalPlan::Select {
+        table,
+        joins,
+        derived,
+        scalar_subqueries: Vec::new(),
+        in_subqueries: Vec::new(),
+        correlated_subqueries: Vec::new(),
+        projection: Vec::new(),
+        aggregates: Vec::new(),
+        select_list: Vec::new(),
+        filter,
+        order_by: keys,
+        having: None,
+        limit: None,
+    };
+    LogicalPlan::Select {
+        table: WINDOW_ALIAS.into(),
+        joins: Vec::new(),
+        derived: vec![DerivedTable {
+            alias: WINDOW_ALIAS.into(),
+            plan: Box::new(LogicalPlan::RowNumber {
+                input: Box::new(numbered),
+                partition,
+            }),
+            schema: columns,
+        }],
+        scalar_subqueries: Vec::new(),
+        in_subqueries: Vec::new(),
+        correlated_subqueries: Vec::new(),
+        projection,
+        aggregates: Vec::new(),
+        select_list,
+        filter: None,
+        order_by,
+        having: None,
+        limit,
+    }
+}
+
 /// True if `plan` — or any derived table nested within it, recursively — carries
 /// its own scalar / IN / correlated subquery. Drives
 /// `reject_nested_subqueries_in_correlated`.
@@ -5442,8 +5727,12 @@ fn plan_contains_any_subquery(plan: &LogicalPlan) -> bool {
             || derived.iter().any(|d| plan_contains_any_subquery(&d.plan))
     } else if let LogicalPlan::RecursiveUnion { start, step } = plan {
         plan_contains_any_subquery(start) || plan_contains_any_subquery(step)
-    } else if let LogicalPlan::TableFunction { input, .. } = plan {
+    } else if let LogicalPlan::TableFunction { input, .. } | LogicalPlan::RowNumber { input, .. } =
+        plan
+    {
         plan_contains_any_subquery(input)
+    } else if let LogicalPlan::UnionAll { branches, .. } = plan {
+        branches.iter().any(plan_contains_any_subquery)
     } else {
         false
     }
@@ -6427,7 +6716,9 @@ fn reshape_query(scope: &Scope, q: &Query) -> Result<Option<Query>> {
     let distinct = match &select.distinct {
         None => false,
         Some(ast::Distinct::Distinct) => true,
-        Some(_) => return Err(Error::SqlParse("binder: DISTINCT ON not supported".into())),
+        Some(ast::Distinct::On(_)) => {
+            unreachable!("distinct_on_over_row_number rewrites DISTINCT ON first")
+        }
     };
     assert!(
         !distinct || group_given.is_empty(),
@@ -6499,6 +6790,188 @@ fn reshape_query(scope: &Scope, q: &Query) -> Result<Option<Query>> {
         out
     };
     Ok((reshaped != *q).then_some(reshaped))
+}
+
+/// `SELECT DISTINCT ON (keys) items FROM ... WHERE ... ORDER BY order` (DB-53)
+/// keeps the first row of each group of equal keys, in ORDER BY order. It is
+/// rewritten onto `row_number()`:
+///
+/// ```sql
+/// SELECT $s.. FROM (
+///   SELECT items AS $s.., order AS $o.., keys AS $o..,
+///          row_number() OVER (PARTITION BY keys ORDER BY order) AS $rn
+///   FROM ... WHERE ...) AS $shape
+/// WHERE $rn = 1 ORDER BY $o.. LIMIT ...
+/// ```
+///
+/// A window reads bare columns only, so when a key or an ORDER BY operand is
+/// an expression, one more derived table computes them first. Keys equal as
+/// in DISTINCT (NULL equals NULL). Rows that tie on the whole ORDER BY are
+/// an arbitrary pick in Postgres too.
+fn distinct_on_over_row_number(scope: &Scope, q: &Query) -> Result<Option<Query>> {
+    let SetExpr::Select(select) = &*q.body else {
+        return Ok(None);
+    };
+    let Some(ast::Distinct::On(on_given)) = &select.distinct else {
+        return Ok(None);
+    };
+    let refuse = |what: &str| -> Result<Option<Query>> {
+        Err(Error::SqlParse(format!(
+            "binder: DISTINCT ON {what} is not supported"
+        )))
+    };
+    let grouped = !matches!(&select.group_by, ast::GroupByExpr::Expressions(k, m) if k.is_empty() && m.is_empty());
+    let Some(items) = reshape_items(scope, &select.projection) else {
+        return refuse("with this select list");
+    };
+    if grouped || select.having.is_some() || items.iter().any(|(e, _)| expr_contains_aggregate(e)) {
+        return refuse("together with GROUP BY, HAVING or an aggregate");
+    }
+    if select.projection.iter().any(has_over_keyword) {
+        return refuse("together with a window function");
+    }
+    let mut keys: Vec<AstExpr> = Vec::with_capacity(on_given.len());
+    for key in on_given {
+        keys.push(resolve_operand(scope, &items, key, true, "DISTINCT ON")?);
+    }
+    let mut order: Vec<ast::OrderByExpr> = Vec::new();
+    for obe in q.order_by.iter().flat_map(order_keys) {
+        let mut obe = obe.clone();
+        obe.expr = resolve_operand(scope, &items, &obe.expr, true, "ORDER BY")?;
+        order.push(obe);
+    }
+    // Postgres's rule: the ORDER BY starts with the keys (any order, repeats
+    // allowed), and once it holds anything else, every key was already seen.
+    let is_key = |e: &AstExpr| keys.iter().any(|k| same_output_item(scope, k, e));
+    let prefix = order.iter().take_while(|o| is_key(&o.expr)).count();
+    let all_keys_in_prefix = keys.iter().all(|k| {
+        order[..prefix]
+            .iter()
+            .any(|o| same_output_item(scope, k, &o.expr))
+    });
+    let later_key = order[prefix..].iter().any(|o| is_key(&o.expr));
+    if later_key || (prefix < order.len() && !all_keys_in_prefix) {
+        return Err(Error::SqlParse(
+            "binder: SELECT DISTINCT ON expressions must match initial ORDER BY expressions".into(),
+        ));
+    }
+
+    // The window's operands as hidden columns: the ORDER BY operands, then the
+    // keys the ORDER BY does not hold (only when there is no ORDER BY tail).
+    let mut used: Vec<String> = Vec::new();
+    let mut inner_items = Vec::new();
+    let mut outer_items = Vec::new();
+    for (expr, alias) in &items {
+        let preferred = alias.clone().or_else(|| bare_column_name(expr));
+        let name = unique_name(&mut used, preferred, "$s");
+        inner_items.push(select_item(expr.clone(), &name));
+        outer_items.push(ast::SelectItem::UnnamedExpr(ast_ident(&name)));
+    }
+    let mut hidden: Vec<(AstExpr, String)> = Vec::new();
+    for operand in order.iter().map(|o| &o.expr).chain(&keys) {
+        if !hidden
+            .iter()
+            .any(|(e, _)| same_output_item(scope, e, operand))
+        {
+            let name = unique_name(&mut used, None, "$o");
+            hidden.push((operand.clone(), name));
+        }
+    }
+    let name_of = |e: &AstExpr| -> String {
+        let (_, name) = hidden
+            .iter()
+            .find(|(h, _)| same_output_item(scope, h, e))
+            .expect("every key and ORDER BY operand has a hidden column");
+        name.clone()
+    };
+    let window_reads_columns = hidden.iter().all(|(e, _)| is_bare_column_expr(e));
+    // Where the window reads its operands: straight from the FROM when they are
+    // bare columns, else from the `$o` columns of one more derived table.
+    let operand_of = |e: &AstExpr| {
+        if window_reads_columns {
+            e.clone()
+        } else {
+            ast_ident(&name_of(e))
+        }
+    };
+    let window_order: Vec<ast::OrderByExpr> = order
+        .iter()
+        .map(|o| ast::OrderByExpr {
+            expr: operand_of(&o.expr),
+            ..o.clone()
+        })
+        .collect();
+    let row_number = AstExpr::Function(ast::Function {
+        name: ast::ObjectName::from(vec![ast::Ident::new("row_number")]),
+        uses_odbc_syntax: false,
+        parameters: ast::FunctionArguments::None,
+        args: ast::FunctionArguments::List(ast::FunctionArgumentList {
+            duplicate_treatment: None,
+            args: Vec::new(),
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: Some(ast::WindowType::WindowSpec(ast::WindowSpec {
+            window_name: None,
+            partition_by: keys.iter().map(operand_of).collect(),
+            order_by: window_order,
+            window_frame: None,
+        })),
+        within_group: Vec::new(),
+    });
+    let rn_name = unique_name(&mut used, None, "$rn");
+
+    let mut numbered = select.clone();
+    numbered.distinct = None;
+    numbered.projection = if window_reads_columns {
+        let mut list = inner_items;
+        list.extend(hidden.iter().map(|(e, name)| select_item(e.clone(), name)));
+        list
+    } else {
+        // The extra level: items and operands computed below the window.
+        let mut computed = select.clone();
+        computed.distinct = None;
+        computed.projection = inner_items;
+        computed
+            .projection
+            .extend(hidden.iter().map(|(e, name)| select_item(e.clone(), name)));
+        let mut below = with_select(q, *computed);
+        below.order_by = None;
+        below.limit = None;
+        numbered = Box::new(derived_select(select, below));
+        numbered.projection = used[..items.len()]
+            .iter()
+            .chain(hidden.iter().map(|(_, name)| name))
+            .map(|name| ast::SelectItem::UnnamedExpr(ast_ident(name)))
+            .collect();
+        numbered.projection.clone()
+    };
+    numbered.projection.push(select_item(row_number, &rn_name));
+    let mut numbered = with_select(q, *numbered);
+    numbered.order_by = None;
+    numbered.limit = None;
+
+    let mut outer_select = derived_select(select, numbered);
+    outer_select.projection = outer_items;
+    outer_select.selection = Some(AstExpr::BinaryOp {
+        left: Box::new(ast_ident(&rn_name)),
+        op: ast::BinaryOperator::Eq,
+        right: Box::new(AstExpr::value(AstValue::Number("1".into(), false))),
+    });
+    let mut outer = with_select(q, outer_select);
+    if let Some(ob) = &mut outer.order_by {
+        let outer_order = order
+            .iter()
+            .map(|o| ast::OrderByExpr {
+                expr: ast_ident(&name_of(&o.expr)),
+                ..o.clone()
+            })
+            .collect();
+        *order_keys_mut(ob) = outer_order;
+    }
+    assert!(outer != *q, "the rewrite removes DISTINCT ON");
+    Ok(Some(outer))
 }
 
 /// ORDER BY on expressions: the sort runs over a derived table whose hidden

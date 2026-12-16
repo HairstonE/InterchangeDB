@@ -215,49 +215,89 @@ fn derived_schema_over_left_outer_join_marks_right_columns_nullable() {
     );
 }
 
-/// SQL-10 (path 2, both execution models): the nesting bound is 16. A chain of
-/// exactly 16 derived tables, and one of exactly 16 scalar subqueries, run and
-/// return the stored row; one level deeper is a bind error naming the limit.
-/// Why: the bound was 4 and rejected the DoomBench frame query wrapped in a
-/// string_agg; the bound must be both usable at its limit and still enforced.
+/// `levels` derived tables around `SELECT a FROM t`.
+fn derived_chain(levels: usize) -> String {
+    let mut q = "SELECT a FROM t".to_string();
+    for i in 0..levels {
+        q = format!("SELECT a FROM ({q}) AS d{i}");
+    }
+    q
+}
+
+/// `levels` scalar subqueries around `SELECT MIN(a) FROM t`.
+fn scalar_chain(levels: usize) -> String {
+    let mut q = "SELECT MIN(a) FROM t".to_string();
+    for _ in 0..levels {
+        q = format!("SELECT a FROM t WHERE a = ({q})");
+    }
+    q
+}
+
+/// SQL-10 (path 2, both execution models): the nesting bound is 20 (DB-53;
+/// it was 16). A chain of exactly 20 derived tables, and one of exactly 20 scalar
+/// subqueries, run and return the stored row; one level deeper is a bind
+/// error naming the limit. Why: the bound was 4 and rejected the DoomBench
+/// frame query wrapped in a string_agg; the bound must be both usable at its
+/// limit and still enforced; the DOOMbench frame query needs 18.
 #[test]
-fn nesting_bound_is_sixteen_under_both_models() {
-    let derived = |levels: usize| {
-        let mut q = "SELECT a FROM t".to_string();
-        for i in 0..levels {
-            q = format!("SELECT a FROM ({q}) AS d{i}");
-        }
-        q
-    };
-    let scalar = |levels: usize| {
-        let mut q = "SELECT MIN(a) FROM t".to_string();
-        for _ in 0..levels {
-            q = format!("SELECT a FROM t WHERE a = ({q})");
-        }
-        q
-    };
+fn nesting_bound_is_twenty_under_both_models() {
+    let (derived, scalar) = (derived_chain, scalar_chain);
     for model in ["volcano", "push"] {
         let (mut s, _dir) = session();
         s.set_execution_model(interchangedb::doombench::exec_model_by_name(model).unwrap());
         s.execute("CREATE TABLE t (a INT PRIMARY KEY)").unwrap();
         s.execute("INSERT INTO t VALUES (7)").unwrap();
-        // The top-level SELECT is depth 0, so 16 wrappers nest 16 levels.
+        // The top-level SELECT is depth 0, so 20 wrappers nest 20 levels.
         assert_eq!(
-            rows(&mut s, &derived(16)),
+            rows(&mut s, &derived(20)),
             vec![vec![Value::Int32(7)]],
             "{model}"
         );
         assert_eq!(
-            rows(&mut s, &scalar(16)),
+            rows(&mut s, &scalar(20)),
             vec![vec![Value::Int32(7)]],
             "{model}"
         );
-        for sql in [derived(17), scalar(17)] {
+        for sql in [derived(21), scalar(21)] {
             let err = s.execute(&sql).unwrap_err().to_string();
             assert!(
-                err.contains("nested deeper than 16 levels"),
+                err.contains("nested deeper than 20 levels"),
                 "{model}: {err}"
             );
         }
     }
+}
+
+/// DB-53 measuring tool (ignored): bind and run both chains `STACK_PROBE_LEVELS`
+/// deep, under both models, on a thread with a `STACK_PROBE_KB` KiB stack. A
+/// stack overflow aborts the process, so a driver finds the smallest stack
+/// that passes by running this once per size.
+#[test]
+#[ignore]
+fn nesting_stack_probe() {
+    let var = |name: &str| -> usize {
+        let text = std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        text.parse().unwrap()
+    };
+    let (kb, levels) = (var("STACK_PROBE_KB"), var("STACK_PROBE_LEVELS"));
+    // `STACK_PROBE_SHAPE` = derived or scalar: one chain only.
+    let shape = std::env::var("STACK_PROBE_SHAPE").unwrap_or_default();
+    let run = move || {
+        for model in ["volcano", "push"] {
+            let (mut s, _dir) = session();
+            s.set_execution_model(interchangedb::doombench::exec_model_by_name(model).unwrap());
+            s.execute("CREATE TABLE t (a INT PRIMARY KEY)").unwrap();
+            s.execute("INSERT INTO t VALUES (7)").unwrap();
+            let chains = match shape.as_str() {
+                "derived" => vec![derived_chain(levels)],
+                "scalar" => vec![scalar_chain(levels)],
+                _ => vec![derived_chain(levels), scalar_chain(levels)],
+            };
+            for sql in chains {
+                assert_eq!(rows(&mut s, &sql), vec![vec![Value::Int32(7)]], "{model}");
+            }
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(kb * 1024);
+    thread.spawn(run).unwrap().join().unwrap();
 }

@@ -426,12 +426,12 @@ SELECT d.id, d.id IN (SELECT id FROM cb WHERE w > 200) AS big FROM (SELECT id FR
 
 # ---- nesting bound -------------------------------------------------------------
 # Postgres has no such bound; this engine refuses subqueries nested deeper
-# than 16 levels (MAX_DERIVED_DEPTH) at bind time, in expression position too.
-statement error nested deeper than 16
-SELECT 1 + (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT 1)))))))))))))))))
+# than 20 levels (MAX_DERIVED_DEPTH) at bind time, in expression position too.
+statement error nested deeper than 20
+SELECT 1 + (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT 1)))))))))))))))))))))
 
-# Sixteen levels bind and run. Postgres: 2
+# Twenty levels bind and run. Postgres: 2
 query I
-SELECT 1 + (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT 1))))))))))))))))
+SELECT 1 + (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT 1))))))))))))))))))))
 ----
 2

@@ -310,6 +310,27 @@ where
             let physop = plan_delete(table, filter, catalog)?;
             Ok(PhysicalPlan::Query(physop))
         }
+        // A derived table's plan; the caller wraps it in its `DerivedScan`.
+        LogicalPlan::RowNumber { input, partition } => Ok(PhysicalPlan::Query(PhysOp::RowNumber {
+            input: Box::new(plan_query_op(&input, catalog, selection)?),
+            partition,
+        })),
+        LogicalPlan::UnionAll { branches, casts } => {
+            assert_eq!(branches.len(), casts.len());
+            let mut inputs = Vec::with_capacity(branches.len());
+            for (branch, exprs) in branches.iter().zip(casts) {
+                let op = plan_query_op(branch, catalog, selection)?;
+                inputs.push(if exprs.is_empty() {
+                    op
+                } else {
+                    PhysOp::Compute {
+                        input: Box::new(op),
+                        exprs,
+                    }
+                });
+            }
+            Ok(PhysicalPlan::Query(PhysOp::UnionAll { inputs }))
+        }
         // Planned through `plan_derived_leaves`, which knows the alias and
         // schema of the FROM-list use these belong to.
         LogicalPlan::RecursiveUnion { .. }
@@ -926,40 +947,95 @@ fn try_match_inlj(
     None
 }
 
-/// Try to lower a `WHERE` clause into a primary-key point lookup. Recognized
-/// shape: a single-column PK pinned by `Column(pk) = Literal(v)` (or the
-/// mirror). Returns the (PK-typed) key on match. Composite PKs and non-equality
-/// predicates fall through to the index / scan paths. This is the strongest
-/// access path for `WHERE pk = …`, so callers try it first.
+/// Try to lower a conjunction into a primary-key point lookup: every column
+/// of the primary key (one or several, DB-54) must be pinned by a conjunct
+/// `Column(pk) = constant` (or the mirror), in any order. Returns the key in
+/// PK column order and the positions in `conjuncts` of the conjuncts it
+/// consumed; the caller keeps the others as a residual filter. A prefix of
+/// the key, a non-equality, or a value the column type cannot hold exactly
+/// (1.5 against INT, out of range) or NULL falls through to the index / scan
+/// paths, where the residual filter gives the answer. This is the strongest
+/// access path for `WHERE pk = ...`, so callers try it first.
 /// `pub(crate)`: the memo planner's leaf candidates share this lowering
 /// verbatim (D6) — re-implementing it is forbidden (recheck bug class).
 pub(crate) fn try_lower_pk_lookup(
-    pred: &Predicate,
+    conjuncts: &[Predicate],
     schema: &Schema,
-) -> Option<Vec<crate::types::Value>> {
-    // First cut: single-column primary keys only.
-    if schema.primary_key.len() != 1 {
+) -> Option<(Vec<crate::types::Value>, Vec<usize>)> {
+    let mut key = Vec::with_capacity(schema.primary_key.len());
+    let mut used: Vec<usize> = Vec::with_capacity(schema.primary_key.len());
+    for &pk_col in &schema.primary_key {
+        let (position, value) = conjuncts.iter().enumerate().find_map(|(i, pred)| {
+            if used.contains(&i) {
+                return None;
+            }
+            // The key encoder demands the value's type match the PK column
+            // exactly (an unconstrained `1` binds as Int64 but a w_id PK is
+            // Int32), so coerce by the comparison rule; a value that does not
+            // survive cannot equal any stored key.
+            let value = pinned_value(pred, pk_col)?.coerce_exact(&schema.columns[pk_col].ty)?;
+            Some((i, value))
+        })?;
+        used.push(position);
+        key.push(value);
+    }
+    // Negative space: a table always has a key (a hidden one when declared
+    // without), so an empty key is never a lookup.
+    if key.is_empty() {
         return None;
     }
-    let pk_col = schema.primary_key[0];
-    let value = match pred {
-        Predicate::Compare {
-            op: crate::sql::ir::expr::CompareOp::Eq,
-            left: crate::sql::ir::expr::Expression::Column(i),
-            right: crate::sql::ir::expr::Expression::Literal(v),
-        }
-        | Predicate::Compare {
-            op: crate::sql::ir::expr::CompareOp::Eq,
-            left: crate::sql::ir::expr::Expression::Literal(v),
-            right: crate::sql::ir::expr::Expression::Column(i),
-        } if *i == pk_col => v,
+    assert_eq!(key.len(), schema.primary_key.len());
+    Some((key, used))
+}
+
+/// Drop the conjuncts at `positions` (the ones a key lookup consumed) from
+/// `conjuncts`, keeping the order of the rest.
+pub(crate) fn remove_positions(conjuncts: &mut Vec<Predicate>, positions: &[usize]) {
+    let count_before = conjuncts.len();
+    let mut i = 0;
+    conjuncts.retain(|_| {
+        i += 1;
+        !positions.contains(&(i - 1))
+    });
+    assert_eq!(
+        conjuncts.len() + positions.len(),
+        count_before,
+        "every position names a conjunct"
+    );
+}
+
+/// The value `pred` pins column `col` to, when it is `col = constant`: a
+/// literal (also a parameter or an outer value, which are literals by plan
+/// time) or a CAST of one (`m.x = CAST(rt.fx AS INT)` once `rt.fx` is
+/// substituted). The cast is the executor's own (`cast_value`); one that
+/// fails is left to the residual filter, which raises it. Never NULL.
+fn pinned_value(pred: &Predicate, col: usize) -> Option<crate::types::Value> {
+    use crate::sql::ir::expr::CompareOp;
+    let Predicate::Compare {
+        op: CompareOp::Eq,
+        left,
+        right,
+    } = pred
+    else {
+        return None;
+    };
+    let constant = match (left, right) {
+        (Expression::Column(i), other) | (other, Expression::Column(i)) if *i == col => other,
         _ => return None,
     };
-    // The key encoder demands the value's type match the PK column exactly
-    // (e.g. an unconstrained `1` literal binds as Int64 but a w_id PK is Int32),
-    // so coerce; bail to scan+filter if the value can't be represented.
-    let coerced = value.coerce_exact(&schema.columns[pk_col].ty)?;
-    Some(vec![coerced])
+    let value = constant_value(constant)?;
+    (!matches!(value, crate::types::Value::Null)).then_some(value)
+}
+
+/// The value of a literal, or of CASTs around one.
+fn constant_value(e: &Expression) -> Option<crate::types::Value> {
+    match e {
+        Expression::Literal(v) => Some(v.clone()),
+        Expression::Cast { input, to } => {
+            crate::sql::ir::cast::cast_value(constant_value(input)?, to).ok()
+        }
+        _ => None,
+    }
 }
 
 /// Result of attempting to lower a `WHERE` clause into an IndexScan.
@@ -1396,16 +1472,17 @@ fn build_left_leaf(
     }
     let mut access: Option<PhysOp> = None;
     let mut leftover: Vec<Predicate> = Vec::new();
+    let mut left_preds = left_preds;
+    if let Some((pk, used)) = try_lower_pk_lookup(&left_preds, schema) {
+        access = Some(PhysOp::PkLookup {
+            table: table_name.to_string(),
+            pk,
+        });
+        remove_positions(&mut left_preds, &used);
+    }
     for pred in left_preds {
         if access.is_some() {
             leftover.push(pred);
-            continue;
-        }
-        if let Some(pk) = try_lower_pk_lookup(&pred, schema) {
-            access = Some(PhysOp::PkLookup {
-                table: table_name.to_string(),
-                pk,
-            });
             continue;
         }
         match try_lower_index_predicate(pred, indexes) {
@@ -1641,12 +1718,14 @@ where
     let mut child: PhysOp;
     let mut residual_filter: Option<Predicate> = filter;
     if let Some(pred) = residual_filter {
-        if let Some(pk) = try_lower_pk_lookup(&pred, &schema) {
+        let mut conjuncts = flatten_conjuncts(pred.clone());
+        if let Some((pk, used)) = try_lower_pk_lookup(&conjuncts, &schema) {
             child = PhysOp::PkLookup {
                 table: table_name.clone(),
                 pk,
             };
-            residual_filter = None;
+            remove_positions(&mut conjuncts, &used);
+            residual_filter = and_all(conjuncts);
         } else {
             match try_lower_index_predicate(pred, &indexes) {
                 IndexLowering::Matched {
@@ -1704,12 +1783,14 @@ where
     let mut child: PhysOp;
     let mut residual_filter: Option<Predicate> = filter;
     if let Some(pred) = residual_filter {
-        if let Some(pk) = try_lower_pk_lookup(&pred, &schema) {
+        let mut conjuncts = flatten_conjuncts(pred.clone());
+        if let Some((pk, used)) = try_lower_pk_lookup(&conjuncts, &schema) {
             child = PhysOp::PkLookup {
                 table: table_name.clone(),
                 pk,
             };
-            residual_filter = None;
+            remove_positions(&mut conjuncts, &used);
+            residual_filter = and_all(conjuncts);
         } else {
             match try_lower_index_predicate(pred, &indexes) {
                 IndexLowering::Matched {

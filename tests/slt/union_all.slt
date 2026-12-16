@@ -1,0 +1,153 @@
+# DB-53 item 3: UNION ALL outside WITH RECURSIVE (DOOMbench renderer.sql's
+# gameview_frame and minimap_frame, tick.sql's new_positions). Column names
+# come from the first branch; each column takes one type by the CASE rule;
+# ORDER BY and LIMIT after the last branch apply to the whole result.
+# Expected rows are PostgreSQL 18's (psql, TEMP tables). The file runs under
+# every planner and both execution models (doombench_forms_test.rs).
+
+statement ok
+CREATE TABLE p (id INT PRIMARY KEY, name VARCHAR(10), big BIGINT, n NUMERIC(6,2), f DOUBLE PRECISION)
+
+statement ok
+INSERT INTO p VALUES (1, 'a', 100, 1.50, 0.5), (2, 'b', 200, 2.25, 1.5), (3, NULL, NULL, NULL, NULL)
+
+query IT
+SELECT id, name FROM p WHERE id < 3 UNION ALL SELECT id + 10, 'x' FROM p ORDER BY id
+----
+1 a
+2 b
+11 x
+12 x
+13 x
+
+# int and bigint meet in bigint.
+query I
+SELECT id AS k FROM p UNION ALL SELECT big FROM p ORDER BY k
+----
+1
+2
+3
+100
+200
+NULL
+
+# A branch converts to the union's type: the int rows take part in float
+# division and in bigint multiplication.
+query R
+SELECT x / 2 FROM (SELECT id AS x FROM p WHERE id < 3 UNION ALL SELECT f FROM p WHERE id = 1) u ORDER BY 1
+----
+0.25
+0.5
+1
+
+query I
+SELECT x * 2000000000 FROM (SELECT id AS x FROM p WHERE id < 3 UNION ALL SELECT big FROM p WHERE id = 1) u ORDER BY 1
+----
+2000000000
+4000000000
+200000000000
+
+# int and bigint meet in bigint, so the int row's sum does not overflow int.
+query I
+SELECT x + x FROM (SELECT 2000000000 AS x UNION ALL SELECT big FROM p WHERE id = 1) u ORDER BY 1
+----
+200
+4000000000
+
+# The int row is a bigint: it joins (and hashes) like the bigint column.
+query II
+SELECT u.x, q.id FROM (SELECT id * 100 AS x FROM p WHERE id = 1 UNION ALL SELECT big FROM p WHERE id = 2) u JOIN p q ON q.big = u.x ORDER BY u.x
+----
+100 1
+200 2
+
+query R
+SELECT f FROM p UNION ALL SELECT id FROM p ORDER BY f
+----
+0.5
+1
+1.5
+2
+3
+NULL
+
+# The upstream shape: a literal row, the rows of a query, a literal row.
+query IT
+SELECT -1 AS y, 'top' AS s UNION ALL SELECT id, name FROM p UNION ALL SELECT 99, 'bottom' ORDER BY y
+----
+-1 top
+1 a
+2 b
+3 NULL
+99 bottom
+
+query I
+SELECT * FROM (SELECT id FROM p UNION ALL SELECT id FROM p) u ORDER BY id DESC LIMIT 3
+----
+3
+3
+2
+
+query I
+WITH w AS (SELECT id, name FROM p UNION ALL SELECT 7, 'z') SELECT count(*) FROM w
+----
+4
+
+query I
+SELECT id FROM p UNION ALL SELECT id FROM p ORDER BY 1 DESC LIMIT 1
+----
+3
+
+# A parenthesized branch keeps its own ORDER BY and LIMIT.
+query I
+SELECT x FROM (SELECT 1 AS x UNION ALL (SELECT id FROM p ORDER BY id DESC LIMIT 1)) u ORDER BY x
+----
+1
+3
+
+# A union in a scalar subquery and in an IN subquery.
+query II
+SELECT id, (SELECT max(v) FROM (SELECT id AS v FROM p UNION ALL SELECT 7) q) FROM p WHERE id < 3 ORDER BY id
+----
+1 7
+2 7
+
+query I
+SELECT id FROM p WHERE id IN (SELECT 1 UNION ALL SELECT 3) ORDER BY id
+----
+1
+3
+
+# A WITH query read by a union's branches, the union read by a join.
+query ITI
+WITH g AS (SELECT id, name FROM p WHERE id < 3), f AS (SELECT id, 'top' AS c FROM g UNION ALL SELECT id, name FROM g) SELECT f.id, f.c, p.big FROM f JOIN p ON p.id = f.id ORDER BY f.id, f.c
+----
+1 a 100
+1 top 100
+2 b 200
+2 top 200
+
+# ---- refusals and errors -----------------------------------------------------
+
+statement error each UNION query must have the same number of columns
+SELECT id FROM p UNION ALL SELECT id, name FROM p
+
+statement error UNION types .* cannot be matched
+SELECT id FROM p UNION ALL SELECT name FROM p
+
+statement error invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+SELECT id FROM p UNION ALL SELECT id FROM p ORDER BY id + 1
+
+# Postgres runs these (1 1, 2 2, 3 3 for the first); the upstream SQL does
+# not use them.
+statement error a UNION ALL branch that reads the enclosing query is not supported
+SELECT id, (SELECT p.id UNION ALL SELECT 2 LIMIT 1) AS x FROM p ORDER BY id
+
+statement error UNION without ALL is not supported
+SELECT id FROM p UNION SELECT id FROM p
+
+statement error INTERSECT is not supported
+SELECT id FROM p INTERSECT SELECT id FROM p
+
+statement error EXCEPT is not supported
+SELECT id FROM p EXCEPT SELECT id FROM p

@@ -310,6 +310,20 @@ where
             Ok(Box::new(Limit::new(child, *max_rows)))
         }
         PhysOp::OneRow => Ok(Box::new(OneRow::new())),
+        PhysOp::UnionAll { inputs } => {
+            let children = inputs
+                .iter()
+                .map(|input| build_executor(input, engine, catalog))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Box::new(crate::execution::UnionAll::new(children)?))
+        }
+        PhysOp::RowNumber { input, partition } => {
+            let child = build_executor(input, engine, catalog)?;
+            Ok(Box::new(crate::execution::RowNumber::new(
+                child,
+                partition.clone(),
+            )))
+        }
         PhysOp::TableFunctionScan {
             alias,
             input,

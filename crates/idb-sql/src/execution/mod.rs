@@ -46,9 +46,11 @@ pub use operators::one_row::OneRow;
 pub use operators::pk_lookup::PkLookup;
 pub use operators::projection::Projection;
 pub use operators::recursive_union::{RecursiveUnion, WorkTableScan};
+pub use operators::row_number::RowNumber;
 pub use operators::seq_scan::SeqScan;
 pub use operators::sort::{Sort, SortDir};
 pub use operators::table_function::TableFunctionScan;
+pub use operators::union_all::UnionAll;
 pub use operators::update::{SetExpr, Update};
 
 use crate::catalog::{ColumnDef, Schema, TableId};

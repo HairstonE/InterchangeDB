@@ -477,11 +477,13 @@ WITH RECURSIVE c(n, m) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) S
 statement error plain SELECT
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 UNION ALL SELECT 9) SELECT n FROM c
 
-statement error WITH inside a subquery or derived table
+statement error a WITH inside its body is not supported
 WITH RECURSIVE c(n) AS (WITH d AS (SELECT 1 AS a) SELECT a FROM d UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
 
-# Without RECURSIVE a UNION body is refused.
-statement error only a WITH RECURSIVE
+# Without RECURSIVE the name is not in scope in its own body (Postgres 18:
+# relation "c" does not exist). DB-53: a UNION ALL body binds, so the error
+# is now the self-reference.
+statement error refers to itself
 WITH c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
 
 # Gate review round 1: a WITH name cannot take the name of a catalog table as

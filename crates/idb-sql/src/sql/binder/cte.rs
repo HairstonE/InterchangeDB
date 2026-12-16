@@ -94,9 +94,58 @@ impl<E: StorageEngine> Binder<E> {
         Ok(result?.plan)
     }
 
+    /// Bind a query whose WITH sits inside another query (a subquery, a
+    /// derived table, a WITH query's body). As in Postgres its names are
+    /// visible only inside this query and shadow the names visible here.
+    /// The query binds in a state of its own: the names visible here, then
+    /// its own; the outer state comes back on every exit.
+    pub(super) fn bind_nested_with(
+        &self,
+        mut query: Query,
+        depth: usize,
+        correlated_columns: Vec<super::OuterColumn>,
+    ) -> Result<BoundSelect> {
+        let with = query.with.take().expect("caller checked `with` is present");
+        // NOTE: WITH RECURSIVE nested in a query, and any WITH nested in a
+        // WITH RECURSIVE statement (where every name of the outer list is in
+        // scope everywhere, also inside the nested query) are refused: the
+        // upstream DOOMbench SQL needs neither.
+        if with.recursive {
+            return Err(Error::SqlParse(
+                "binder: WITH RECURSIVE inside a subquery, a derived table or a WITH query \
+                 is not supported"
+                    .into(),
+            ));
+        }
+        let outer = std::mem::take(&mut *self.cte.borrow_mut());
+        if outer.all_names_in_scope {
+            *self.cte.borrow_mut() = outer;
+            return Err(Error::SqlParse(
+                "binder: WITH inside a query of a WITH RECURSIVE statement is not supported".into(),
+            ));
+        }
+        assert!(
+            outer.recursive.is_none(),
+            "a recursive scope implies WITH RECURSIVE"
+        );
+        {
+            let mut state = self.cte.borrow_mut();
+            state.defs = outer.defs[..outer.visible].to_vec();
+            state.visible = state.defs.len();
+        }
+        let result = self
+            .declare_ctes(with)
+            .and_then(|()| self.bind_select_query(query, depth, correlated_columns));
+        *self.cte.borrow_mut() = outer;
+        result
+    }
+
     fn declare_ctes(&self, with: sqlparser::ast::With) -> Result<()> {
         let mut state = self.cte.borrow_mut();
         state.all_names_in_scope = with.recursive;
+        // The names of an enclosing query come first (a nested WITH); only
+        // this list's own names must be distinct.
+        let list_start = state.defs.len();
         for cte in with.cte_tables {
             let name = cte.alias.name.value.clone();
             super::refuse_empty_name(&name)?;
@@ -116,7 +165,7 @@ impl<E: StorageEngine> Binder<E> {
                     "binder: WITH query '{name}': only SELECT is supported"
                 )));
             }
-            if state.defs.iter().any(|d| d.name == name) {
+            if state.defs[list_start..].iter().any(|d| d.name == name) {
                 return Err(Error::SqlParse(format!(
                     "binder: WITH query name '{name}' specified more than once"
                 )));
@@ -174,9 +223,11 @@ impl<E: StorageEngine> Binder<E> {
                 let found = {
                     let state = self.cte.borrow();
                     let visible = &state.defs[..state.visible];
+                    // The last match: a nested WITH's name shadows an
+                    // enclosing query's name (they come first).
                     visible
                         .iter()
-                        .position(|d| d.name == name)
+                        .rposition(|d| d.name == name)
                         .map(|index| (index, visible[index].clone()))
                 };
                 let Some((index, def)) = found else {
@@ -253,12 +304,6 @@ impl<E: StorageEngine> Binder<E> {
         };
         let result = if def.recursive {
             self.bind_recursive_cte(def, depth)
-        } else if matches!(*def.query.body, SetExpr::SetOperation { .. }) {
-            Err(Error::SqlParse(format!(
-                "binder: WITH query '{}' uses a set operation; only a WITH RECURSIVE query \
-                 may (as `start UNION ALL step`)",
-                def.name
-            )))
         } else {
             self.bind_select_query(def.query.clone(), depth, Vec::new())
                 .and_then(|bound| {
@@ -288,9 +333,7 @@ impl<E: StorageEngine> Binder<E> {
             )))
         };
         if q.with.is_some() {
-            return Err(Error::SqlParse(
-                "binder: WITH inside a subquery or derived table is not supported".into(),
-            ));
+            return refuse("a WITH inside its body is not supported");
         }
         if q.order_by.is_some() || q.limit.is_some() || q.offset.is_some() || q.fetch.is_some() {
             return refuse("ORDER BY / LIMIT / OFFSET / FETCH are not supported");

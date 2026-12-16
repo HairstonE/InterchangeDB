@@ -31,7 +31,9 @@ use crate::sql::optimizer::join_order::{cost_seq_scan_leaf, RelId, RelSet};
 use crate::sql::optimizer::memo::memo::{full_relset, GroupId, Memo, PhysChoice, Winner};
 use crate::sql::optimizer::memo::normalize::{Edge, NormalizedQuery, RelInfo};
 use crate::sql::optimizer::memo::props::{merge_requirements, OrderKey};
-use crate::sql::planner::{and_all, try_lower_index_predicate, try_lower_pk_lookup, IndexLowering};
+use crate::sql::planner::{
+    and_all, remove_positions, try_lower_index_predicate, try_lower_pk_lookup, IndexLowering,
+};
 
 /// One physical implementation alternative for a group: the operator's
 /// own cost plus the child groups (with their order requirements) still
@@ -229,28 +231,21 @@ fn leaf_candidates(rel: RelId, info: &RelInfo, cost_model: &dyn CostModel) -> Ve
     let raw_rows = info.row_count;
     let mut candidates = Vec::new();
 
-    // 1. PkLookup — the first conjunct pinning the PK claims the access
-    // path. Cost per §5: one index probe (`cost_index_scan(1.0)`).
-    for (claimed, local) in info.local_preds.iter().enumerate() {
-        if let Some(pk) = try_lower_pk_lookup(&local.pred, &info.schema) {
-            let leftover: Vec<_> = info
-                .local_preds
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != claimed)
-                .map(|(_, other)| other.pred.clone())
-                .collect();
-            candidates.push(Candidate {
-                local_cost: cost_model.cost_index_scan(1.0),
-                children: Vec::new(),
-                plan: PhysChoice::PkLookup {
-                    rel,
-                    pk,
-                    residual: and_all(leftover),
-                },
-            });
-            break;
-        }
+    // 1. PkLookup — the conjuncts pinning every PK column claim the access
+    // path (DB-54: one or several columns). Cost per §5: one index probe (`cost_index_scan(1.0)`).
+    let conjuncts: Vec<_> = info.local_preds.iter().map(|l| l.pred.clone()).collect();
+    if let Some((pk, used)) = try_lower_pk_lookup(&conjuncts, &info.schema) {
+        let mut leftover = conjuncts;
+        remove_positions(&mut leftover, &used);
+        candidates.push(Candidate {
+            local_cost: cost_model.cost_index_scan(1.0),
+            children: Vec::new(),
+            plan: PhysChoice::PkLookup {
+                rel,
+                pk,
+                residual: and_all(leftover),
+            },
+        });
     }
 
     // 2. IndexScan — the first index-lowerable conjunct. The mandatory

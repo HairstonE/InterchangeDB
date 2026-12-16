@@ -53,6 +53,7 @@ mod decode_fuzz_test;
 mod derived_table_test;
 mod deterministic_test;
 mod disk_manager_conformance;
+mod doombench_forms_test;
 mod doombench_test;
 mod doombench_upstream_parse_test;
 mod drop_table_reopen_test;

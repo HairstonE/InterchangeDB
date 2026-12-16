@@ -1,0 +1,213 @@
+# DB-54: a point lookup on a primary key of several columns. When a WHERE
+# pins every key column with `column = constant` (any order; a CAST of a
+# constant counts, which is what a correlated `m.x = CAST(r.fx AS INT)`
+# becomes per outer row), the plan reads one key instead of scanning; the
+# other conjuncts stay as a filter. A prefix of the key, a NULL, or a value
+# the column type cannot hold keeps the scan. Expected rows were checked
+# against PostgreSQL 18 (psql, TEMP tables only). The file runs under every
+# planner and both execution models (doombench_forms_test.rs); the EXPLAIN
+# records pin the plan shape, which is the same under all three planners.
+
+statement ok
+CREATE TABLE pk2 (x INT, y INT, tile CHAR(1), PRIMARY KEY (x, y))
+
+statement ok
+INSERT INTO pk2 VALUES (1, 1, '#'), (1, 2, '.'), (2, 1, '.'), (2, 2, '#'), (3, 1, '#')
+
+statement ok
+CREATE TABLE big2 (a BIGINT, b INT, v VARCHAR(8), PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO big2 VALUES (5000000000, 1, 'far'), (1, 1, 'near')
+
+statement ok
+CREATE TABLE ray (id INT PRIMARY KEY, fx DOUBLE PRECISION, fy DOUBLE PRECISION)
+
+statement ok
+INSERT INTO ray VALUES (1, 1.2, 0.9), (2, 1.6, 2.4), (3, 2.0, 1.0), (4, 3.4, 3.4)
+
+# ---- hit, miss, NULL -------------------------------------------------------
+
+query T
+SELECT tile FROM pk2 WHERE x = 1 AND y = 2
+----
+.
+
+query T
+EXPLAIN SELECT tile FROM pk2 WHERE x = 1 AND y = 2
+----
+Projection([2])
+PkLookup(pk2)
+
+query I
+SELECT count(*) FROM pk2 WHERE x = 1 AND y = 3
+----
+0
+
+# NULL equals nothing: no row, and no lookup (the filter decides).
+query I
+SELECT count(*) FROM pk2 WHERE x = 1 AND y = NULL
+----
+0
+
+query T
+EXPLAIN SELECT tile FROM pk2 WHERE x = 1 AND y = NULL
+----
+Projection([2])
+Filter
+SeqScan(pk2)
+
+# ---- an extra conjunct stays as a filter over the lookup -------------------
+
+query I
+SELECT count(*) FROM pk2 WHERE x = 2 AND y = 2 AND tile = '#'
+----
+1
+
+query I
+SELECT count(*) FROM pk2 WHERE x = 2 AND y = 2 AND tile = '.'
+----
+0
+
+query T
+EXPLAIN SELECT tile FROM pk2 WHERE x = 2 AND y = 2 AND tile = '.'
+----
+Projection([2])
+Filter
+PkLookup(pk2)
+
+# ---- the key columns in the other order ------------------------------------
+
+query T
+SELECT tile FROM pk2 WHERE y = 1 AND x = 3
+----
+#
+
+query T
+EXPLAIN SELECT tile FROM pk2 WHERE y = 1 AND x = 3
+----
+Projection([2])
+PkLookup(pk2)
+
+# ---- an int8 literal against an int4 column --------------------------------
+
+query T
+SELECT tile FROM pk2 WHERE x = CAST(2 AS BIGINT) AND y = 1
+----
+.
+
+query T
+EXPLAIN SELECT tile FROM pk2 WHERE x = CAST(2 AS BIGINT) AND y = 1
+----
+Projection([2])
+PkLookup(pk2)
+
+# Out of the int4 range: equal to no stored key.
+query I
+SELECT count(*) FROM pk2 WHERE x = 5000000000 AND y = 1
+----
+0
+
+query T
+EXPLAIN SELECT tile FROM pk2 WHERE x = 5000000000 AND y = 1
+----
+Projection([2])
+Filter
+SeqScan(pk2)
+
+query T
+SELECT v FROM big2 WHERE a = 5000000000 AND b = 1
+----
+far
+
+query T
+EXPLAIN SELECT v FROM big2 WHERE a = 5000000000 AND b = 1
+----
+Projection([2])
+PkLookup(big2)
+
+# ---- a numeric literal: zero fraction finds the row, 1.5 finds none --------
+
+query T
+SELECT tile FROM pk2 WHERE x = 2.0 AND y = 2
+----
+#
+
+query T
+EXPLAIN SELECT tile FROM pk2 WHERE x = 2.0 AND y = 2
+----
+Projection([2])
+PkLookup(pk2)
+
+query T
+EXPLAIN SELECT tile FROM pk2 WHERE x = 1.5 AND y = 2
+----
+Projection([2])
+Filter
+SeqScan(pk2)
+
+query I
+SELECT count(*) FROM pk2 WHERE x = 1.5 AND y = 2
+----
+0
+
+query T
+SELECT tile FROM pk2 WHERE x = CAST(1.4 AS INT) AND y = CAST(2.0 AS INT)
+----
+.
+
+query T
+EXPLAIN SELECT tile FROM pk2 WHERE x = CAST(1.4 AS INT) AND y = CAST(2.0 AS INT)
+----
+Projection([2])
+PkLookup(pk2)
+
+# ---- only a prefix of the key: no point lookup -----------------------------
+
+query IT
+SELECT y, tile FROM pk2 WHERE x = 1 ORDER BY y
+----
+1 #
+2 .
+
+query T
+EXPLAIN SELECT y, tile FROM pk2 WHERE x = 1
+----
+Projection([1, 2])
+Filter
+SeqScan(pk2)
+
+# ---- correlated: the DOOMbench wall test, one lookup per outer row ---------
+
+query I
+SELECT r.id FROM ray r WHERE NOT EXISTS (SELECT 1 FROM pk2 m WHERE m.x = CAST(r.fx AS INT) AND m.y = CAST(r.fy AS INT) AND m.tile = '#') ORDER BY r.id
+----
+3
+4
+
+query IT
+SELECT r.id, (SELECT m.tile FROM pk2 m WHERE m.x = CAST(r.fx AS INT) AND m.y = CAST(r.fy AS INT)) FROM ray r ORDER BY r.id
+----
+1 #
+2 #
+3 .
+4 NULL
+
+# ---- UPDATE and DELETE take the same lookup --------------------------------
+
+statement ok
+UPDATE pk2 SET tile = 'o' WHERE y = 1 AND x = 2
+
+statement ok
+DELETE FROM pk2 WHERE x = 3 AND y = 1 AND tile = '.'
+
+statement ok
+DELETE FROM pk2 WHERE x = 1 AND y = 1
+
+query IIT
+SELECT x, y, tile FROM pk2 ORDER BY x, y
+----
+1 2 .
+2 1 o
+2 2 #
+3 1 #

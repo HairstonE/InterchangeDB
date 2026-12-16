@@ -414,8 +414,14 @@ SELECT DISTINCT c FROM t WHERE b > 1000
 statement error ORDER BY expressions must appear in the select list
 SELECT DISTINCT a FROM t ORDER BY b
 
-statement error DISTINCT ON not supported
+# DISTINCT ON (DB-53; distinct_on.slt covers it). NULL is one group.
+query I rowsort
 SELECT DISTINCT ON (a) a FROM t
+----
+1
+2
+3
+NULL
 
 statement error DISTINCT together with GROUP BY and ORDER BY, LIMIT or OFFSET is not supported
 SELECT DISTINCT a FROM t GROUP BY a ORDER BY a

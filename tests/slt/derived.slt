@@ -102,10 +102,10 @@ SELECT * FROM (SELECT e_id FROM emp)
 statement error column list has 1 names but the subquery produces 2 columns
 SELECT * FROM (SELECT e_id, salary FROM emp) AS d (only_one)
 
-# Derived tables nested deeper than MAX_DERIVED_DEPTH (16) are rejected
-# (17 levels here; exactly 16 is run in tests/it/derived_table_test.rs).
-statement error nested deeper than 16 levels
-SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT e_id FROM emp) AS d17) AS d16) AS d15) AS d14) AS d13) AS d12) AS d11) AS d10) AS d9) AS d8) AS d7) AS d6) AS d5) AS d4) AS d3) AS d2) AS d1
+# Derived tables nested deeper than MAX_DERIVED_DEPTH (20) are rejected
+# (21 levels here; exactly 20 is run in tests/it/derived_table_test.rs).
+statement error nested deeper than 20 levels
+SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT e_id FROM emp) AS d21) AS d20) AS d19) AS d18) AS d17) AS d16) AS d15) AS d14) AS d13) AS d12) AS d11) AS d10) AS d9) AS d8) AS d7) AS d6) AS d5) AS d4) AS d3) AS d2) AS d1
 
 # ---- duplicate FROM relation names (silent wrong results) -------------------
 # Two derived tables sharing an alias: the binder resolves per first-match

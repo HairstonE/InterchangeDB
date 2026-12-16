@@ -159,14 +159,21 @@ SeqScan(t)
 
 # ---- refusals ---------------------------------------------------------------
 
-statement error WITH inside a subquery or derived table
+# DB-53: a nested WITH runs (more in nested_with.slt); Postgres 18 values.
+query I
 SELECT * FROM (WITH x AS (SELECT 1 AS a) SELECT a FROM x) d
+----
+1
 
-statement error WITH inside a subquery or derived table
+query I
 SELECT id FROM t WHERE id IN (WITH x AS (SELECT 1 AS a) SELECT a FROM x)
+----
+1
 
-statement error WITH inside a subquery or derived table
+query I
 WITH x AS (WITH y AS (SELECT 1 AS a) SELECT a FROM y) SELECT * FROM x
+----
+1
 
 # DB-45: WITH in front of INSERT ... SELECT runs; u already holds id 1, so
 # Postgres 18 fails this one on the key and u is unchanged.

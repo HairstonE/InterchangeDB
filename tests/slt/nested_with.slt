@@ -1,0 +1,92 @@
+# DB-53 item 1: WITH inside a subquery, a derived table or a WITH query's
+# body (DOOMbench renderer.sql: `sprite_screen_pixels AS (WITH base AS ...)`).
+# As in Postgres, the inner names are visible only inside their query and
+# shadow the names of the enclosing query. Expected rows are PostgreSQL 18's
+# (psql, TEMP tables). The file runs under every planner and both execution
+# models (doombench_forms_test.rs).
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, b INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
+
+# ---- where a nested WITH may sit -------------------------------------------
+
+query I
+SELECT * FROM (WITH x AS (SELECT 1 AS a) SELECT a FROM x) d
+----
+1
+
+query I
+SELECT id FROM t WHERE id IN (WITH x AS (SELECT 1 AS a) SELECT a FROM x)
+----
+1
+
+query I
+WITH x AS (WITH y AS (SELECT 1 AS a) SELECT a FROM y) SELECT * FROM x
+----
+1
+
+query II
+SELECT id, (WITH y AS (SELECT b * 2 AS a FROM t WHERE id = 2) SELECT a FROM y) FROM t ORDER BY id
+----
+1 40
+2 40
+3 40
+
+# The upstream shape: a chain of nested WITH queries in a WITH query's body.
+query II
+WITH s AS (WITH base AS (SELECT id, b FROM t WHERE b > 10), spans AS (SELECT base.*, b + 1 AS c FROM base), clamped AS (SELECT id, LEAST(c, 25) AS c FROM spans) SELECT id, c FROM clamped) SELECT id, c FROM s ORDER BY id
+----
+2 21
+3 25
+
+query I
+SELECT * FROM (WITH y AS (SELECT id FROM t), z AS (SELECT id FROM y WHERE id > 1) SELECT z.id FROM z ORDER BY id) d
+----
+2
+3
+
+# ---- scoping ---------------------------------------------------------------
+
+# The inner x shadows the outer x inside the derived table only.
+query II
+WITH x AS (SELECT 1 AS a) SELECT * FROM (WITH x AS (SELECT 2 AS a) SELECT a FROM x) d, x
+----
+2 1
+
+# The body of the inner x reads the outer x (a name is not in scope in its
+# own body without RECURSIVE).
+query I
+WITH x AS (SELECT 1 AS a) SELECT * FROM (WITH x AS (SELECT a + 10 AS a FROM x) SELECT a FROM x) d
+----
+11
+
+query I
+WITH x AS (SELECT 7 AS a) SELECT * FROM (WITH y AS (SELECT a + 1 AS a FROM x) SELECT a FROM y) d
+----
+8
+
+# An inner name shadows a table.
+query I
+SELECT * FROM (WITH t AS (SELECT 5 AS a) SELECT a FROM t) d
+----
+5
+
+# An inner name is not visible outside its query.
+statement error table 'y' not found
+SELECT * FROM (WITH y AS (SELECT 1 AS a) SELECT a FROM y) d, y
+
+# Only the names of one list must differ.
+statement error WITH query name 'x' specified more than once
+WITH x AS (SELECT 1 AS a) SELECT * FROM (WITH x AS (SELECT 2 AS a), x AS (SELECT 3 AS a) SELECT a FROM x) d
+
+# ---- refusals ----------------------------------------------------------------
+
+# Postgres runs both (1, 2, 3); the upstream SQL needs neither.
+statement error WITH RECURSIVE inside a subquery, a derived table or a WITH query is not supported
+SELECT * FROM (WITH RECURSIVE y(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM y WHERE n < 3) SELECT n FROM y) d
+
+statement error WITH inside a query of a WITH RECURSIVE statement is not supported
+WITH RECURSIVE r(n) AS (SELECT 1) SELECT * FROM (WITH y AS (SELECT n FROM r) SELECT n FROM y) d

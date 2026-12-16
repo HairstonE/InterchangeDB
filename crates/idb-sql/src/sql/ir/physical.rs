@@ -207,6 +207,19 @@ pub enum PhysOp {
         call: TableFunctionCall,
         schema: Vec<crate::catalog::ColumnDef>,
     },
+
+    /// Each `input` row with its 1-based position appended (Int64), the
+    /// count restarting where the `partition` columns change (DB-53,
+    /// `row_number() OVER (...)`). The input arrives sorted.
+    RowNumber {
+        input: Box<PhysOp>,
+        partition: Vec<usize>,
+    },
+
+    /// The rows of every input, in input order (DB-53, UNION ALL). Every
+    /// input has the same column count and types (the planner put a
+    /// `Compute` over a branch that converts).
+    UnionAll { inputs: Vec<PhysOp> },
 }
 
 impl PhysOp {
@@ -249,6 +262,17 @@ impl PhysOp {
             PhysOp::Filter { input, .. } => {
                 format!("{pad}Filter\n{}", input.explain(indent + 1))
             }
+            PhysOp::UnionAll { inputs } => {
+                let mut out = format!("{pad}UnionAll\n");
+                for input in inputs {
+                    out.push_str(&input.explain(indent + 1));
+                }
+                out
+            }
+            PhysOp::RowNumber { input, partition } => format!(
+                "{pad}RowNumber(partition {partition:?})\n{}",
+                input.explain(indent + 1)
+            ),
             PhysOp::Projection { input, cols } => {
                 format!("{pad}Projection({cols:?})\n{}", input.explain(indent + 1))
             }

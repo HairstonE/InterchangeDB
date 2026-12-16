@@ -1,0 +1,69 @@
+# DOOMbench Postgres equivalence harness (DB-28)
+
+`equiv.py` runs the upstream DOOMbench SQL (unmodified, from `tests/doombench_upstream/sql/`) on
+IDB and on Postgres 18 and says, per statement and per table, whether IDB's answer equals
+Postgres's. It replaces "ran without an error" with "gave the same result".
+
+## Run
+
+```
+# Postgres against Postgres: proves the tool and the comparison rules
+~/.cache/idb-doombench/venv/bin/python scripts/doombench/equiv.py --self-check
+
+# IDB against Postgres
+~/.cache/idb-doombench/venv/bin/python scripts/doombench/equiv.py \
+    --idb-server /path/to/idb-pgserver --through tick --ticks 1 --frames 1 --json out.json
+```
+
+It starts the private Postgres cluster (`~/.cache/idb-doombench/pgdata`, port 54329) if it is
+not running, makes a fresh database `equiv_<pid>`, drops it at the end, and stops the cluster
+only if it started it. It starts `idb-pgserver` on a free port and stops it by process id.
+At start it checks that the repo SQL is byte-equal to `~/.cache/idb-doombench/upstream/sql/`.
+
+Options: `--through schema|sprites|renderer|seeds|frame|tick` (driver order, default `tick`),
+`--ticks N` (3), `--frames N` (players 1..N rendered, 4), `--tick-interval-s` (0.6),
+`--clock-tolerance-s` (5), `--view-rows-max` (5000), `--timeout-s` (60), `--json PATH`.
+
+Self-test (no database, no psycopg): `python3 -m unittest discover -s scripts/doombench -p 'test_*.py'`.
+
+## What it does
+
+Order and splitting follow upstream `benchmark.py`: `schema.sql`, `sprites/player.sql`,
+`sprites/slug.sql`, `renderer.sql` (`prepare`), then `seeds/complex_map.sql`,
+`seeds/static_players.sql`, the `inputs` insert (`_fresh_start`), the frame query for players
+1..N, then per tick `UPDATE inputs SET action = 'x'` and the statements of `tick.sql` (what
+`bench_ticks` does), then the frames again. Files are split with the driver's
+`_split_statements` and sent one statement per message. (The driver sends the schema,
+sprites and renderer files whole; we split them so each statement is scored.) Both sides use
+`psycopg.ClientCursor` with autocommit on, so parameters are filled in on the client and both
+sides see identical text. After an error inside `BEGIN`, the harness sends `ROLLBACK` and goes on.
+
+## Reading the output
+
+Statement table: id (`file#n`, `tickK:tick.sql#n`, `...:frame-pN`), first 60 characters, status
+on each side (`ok <tag> (rows)` or `ERR <sqlstate>: message`), equal yes/no.
+Equal means: both ok or both error; same command tag; same column names; same rows (ordered
+if the statement has a top-level `ORDER BY`, else as multisets). Floats match within 1e-9
+relative or absolute, numerics by value, text exact, NULL equals NULL. Differing column type
+OIDs are noted in the JSON but do not fail a statement.
+
+State table: after each file and each tick, every table and view that exists in Postgres
+(`information_schema`, schema `public`) is fetched from both sides, sorted in Python and compared.
+A line shows the row counts and, if different, the count of differing rows and the first 3.
+Views with more than `--view-rows-max` rows are skipped and listed as skipped.
+
+Last line: `equal: X of N statements; first divergence: <id>`. After that id, later
+state differences may follow from it. Exit code 0 only if every statement and state check is equal.
+
+## Wall-clock columns
+
+`inputs.timestamp`, `players.last_ammo_refill` and `players.last_shot_time` are compared as
+numbers/timestamps within `--clock-tolerance-s`. `players.ammo` is not compared: the refill
+statement in `tick.sql` adds `floor((now - last_ammo_refill)/2)` bullets, which depends on
+wall-clock seconds. The command tag of that refill statement is ignored for the same reason.
+The shot cooldown (0.5 s) is kept out of the comparison by sleeping `--tick-interval-s`
+(0.6) before each tick. All of this is printed in the report.
+
+## Not covered
+
+The replay scenario (`seeds/replay_players.sql` and its input cycle), concurrency, and the extended query protocol (client-side parameters only).

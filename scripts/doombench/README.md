@@ -21,7 +21,8 @@ only if it started it. It starts `idb-pgserver` on a free port and stops it by p
 At start it checks that the repo SQL is byte-equal to `~/.cache/idb-doombench/upstream/sql/`.
 
 Options: `--through schema|sprites|renderer|seeds|frame|tick` (driver order, default `tick`),
-`--ticks N` (3), `--frames N` (players 1..N rendered, 4), `--tick-interval-s` (0.6),
+`--scenario default|shots` (default),
+`--ticks N` (3; 12 for `shots`), `--frames N` (players 1..N rendered, 4), `--tick-interval-s` (0.6),
 `--clock-tolerance-s` (5), `--view-rows-max` (5000), `--timeout-s` (60), `--json PATH`.
 
 Self-test (no database, no psycopg): `python3 -m unittest discover -s scripts/doombench -p 'test_*.py'`.
@@ -63,6 +64,15 @@ statement in `tick.sql` adds `floor((now - last_ammo_refill)/2)` bullets, which 
 wall-clock seconds. The command tag of that refill statement is ignored for the same reason.
 The shot cooldown (0.5 s) is kept out of the comparison by sleeping `--tick-interval-s`
 (0.6) before each tick. All of this is printed in the report.
+
+## Scenario `shots` (DB-58)
+
+`--scenario shots` replaces the single `UPDATE inputs SET action = 'x'` before each tick with
+one `UPDATE inputs SET action = ... WHERE player_id = N` per player (the driver's form), from
+the fixed table `SHOTS_SCENARIO` in `equiv.py`: 12 ticks of moves (`w`, `s`), turns (`a`, `d`),
+idle (space) and shots (`x`). Ticks 3, 5, 7, 9 and 11 have two or more shooters in one tick, so
+`bullet_id_renaming` is used in a live run. Ticks are 0.6 s apart, so the 0.5 s cooldown never
+blocks a shot. The report prints the scenario name.
 
 ## Relaxed rules (DB-56)
 

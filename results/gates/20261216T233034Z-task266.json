@@ -1,0 +1,76 @@
+{
+  "task": 266,
+  "message": "DB-58: comparison tool has a fixed scenario with shots",
+  "parent": "6f58a394fb4f22ae838767652e61d8b395f00715",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/doombench/README.md",
+    "scripts/doombench/equiv.py",
+    "scripts/doombench/test_equiv.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 33.8,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 33.8,
+  "started_at": "2026-12-16T23:30:34Z",
+  "finished_at": "2026-12-16T23:31:08Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 67,
+    "deletions": 4
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-16T23:30:07+00:00",
+      "to": "2026-12-16T23:31:08+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 10,
+          "output": 2402,
+          "cache_write_5m": 0,
+          "cache_write_1h": 4767,
+          "cache_read": 882679,
+          "responses": 4,
+          "usd": 0.34896780000000005
+        },
+        "claude-opus-5-5": {
+          "input": 2,
+          "output": 202,
+          "cache_write_5m": 566,
+          "cache_write_1h": 0,
+          "cache_read": 288555,
+          "responses": 1,
+          "usd": 0.064589
+        }
+      },
+      "usd": 0.41355680000000006
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.41355680000000006,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      266
+    ],
+    "tested_tree": "6cdf66d5b7f6ef06c15c1cfab16be1a2cc4078a9",
+    "position": 1
+  }
+}

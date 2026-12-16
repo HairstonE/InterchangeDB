@@ -180,6 +180,34 @@ class BulletIdsAndTies(unittest.TestCase):
         self.assertIn("minimap_tie_order: used on 2 rows", out.getvalue())
 
 
+class Scenario(unittest.TestCase):
+    def test_shots_table_properties(self):
+        table = equiv.SHOTS_SCENARIO
+        self.assertEqual(len(table), 12)
+        for actions in table:
+            self.assertEqual(len(actions), 4)
+            self.assertTrue(set(actions) <= set("wasdx "), actions)
+        self.assertGreaterEqual(sum(a.count("x") >= 2 for a in table), 2)
+        for ch in "wsadx":
+            self.assertTrue(any(ch in a for a in table), ch)
+
+    def test_shots_statements_use_driver_form(self):
+        stmts = equiv.tick_input_statements("shots", 3)
+        self.assertEqual([i for i, _ in stmts], [f"tick3:inputs-p{p}" for p in (1, 2, 3, 4)])
+        self.assertEqual(stmts[0][1], "UPDATE inputs SET action = 'x' WHERE player_id = 1")
+        self.assertEqual(stmts[3][1], "UPDATE inputs SET action = ' ' WHERE player_id = 4")
+
+    def test_default_statements_unchanged(self):
+        self.assertEqual(equiv.tick_input_statements("default", 2), [("tick2:inputs", "UPDATE inputs SET action = 'x'")])
+
+    def test_ticks_default_and_report_name(self):
+        out = io.StringIO()
+        report = equiv.Report("IDB", "PG")
+        report.scenario = "shots"
+        equiv.print_report(report, out)
+        self.assertIn("scenario: shots", out.getvalue())
+
+
 class Splitter(unittest.TestCase):
     def test_matches_driver_on_every_upstream_sql_file(self):
         if not (UPSTREAM / "benchmark.py").exists():

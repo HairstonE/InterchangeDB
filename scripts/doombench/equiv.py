@@ -27,6 +27,13 @@ FILES_BY_STAGE = {
 INPUTS_SQL = ("INSERT INTO inputs(player_id, action) SELECT id, 'w' FROM players "
               "ON CONFLICT (player_id) DO NOTHING")
 TICK_PRE_SQL = "UPDATE inputs SET action = 'x'"
+# Scenario "shots": the actions of players 1..4 set before each tick (' ' = idle, as the driver's
+# replay input cycle uses). Moves w/s, turns a/d, shots x. Ticks 3, 5, 7, 9, 11 have two or more
+# shooters; ticks are --tick-interval-s (0.6 s) apart, so the 0.5 s shot cooldown never blocks.
+SHOTS_SCENARIO = (
+    "wsad", "adws", "xx  ", "w x ", "xxxx", "dasw",
+    " x x", "swad", "x x ", "aadd", "xx  ", "wsws",
+)
 RENDER_SQL = "SELECT full_row FROM screen WHERE player_id = %s ORDER BY y"
 VIEWERS = (1, 2, 3, 4)
 
@@ -387,6 +394,7 @@ class Report:
         self.label_a, self.label_b = label_a, label_b
         self.statements, self.states, self.notes = [], [], []
         self.first_divergence = None
+        self.scenario = "default"
         self.slow_views = set()
         self.bullet_map = {}  # IDB bullet id -> Postgres bullet id, across ticks
         self.relaxed = {"bullet_id_renaming": 0, "minimap_tie_order": 0}
@@ -506,8 +514,17 @@ def check_inputs_unmodified():
     return len(files)
 
 
+def tick_input_statements(scenario, k):
+    """(id, sql) pairs that set the inputs before tick k (1-based)."""
+    if scenario == "default":
+        return [(f"tick{k}:inputs", TICK_PRE_SQL)]
+    return [(f"tick{k}:inputs-p{pid}", f"UPDATE inputs SET action = '{action}' WHERE player_id = {pid}")
+            for pid, action in enumerate(SHOTS_SCENARIO[k - 1], 1)]
+
+
 def run_equivalence(side_a, side_b, args):
     report = Report(args.label_a, args.label_b)
+    report.scenario = args.scenario
     through = STAGES.index(args.through)
     for stage in STAGES[:4]:
         if STAGES.index(stage) > through:
@@ -529,7 +546,8 @@ def run_equivalence(side_a, side_b, args):
         tick_stmts = split_statements((SQL_DIR / "tick.sql").read_text(encoding="utf8"))
         for k in range(1, args.ticks + 1):
             time.sleep(args.tick_interval_s)  # keep the 0.5 s shot cooldown out of the comparison
-            step(report, f"tick{k}:inputs", TICK_PRE_SQL, side_a, side_b, args)
+            for sid, sql in tick_input_statements(args.scenario, k):
+                step(report, sid, sql, side_a, side_b, args)
             for n, stmt in enumerate(tick_stmts, 1):
                 step(report, f"tick{k}:tick.sql#{n}", stmt, side_a, side_b, args)
             compare_state(report, f"after tick {k}", side_a, side_b, args)
@@ -554,7 +572,8 @@ def print_report(report, out=sys.stdout):
     eq = sum(1 for s in report.statements if s["equal"])
     se = sum(1 for s in report.states if s["equal"] and not s["skipped"])
     st = sum(1 for s in report.states if not s["skipped"])
-    print(f"\nstate checks equal: {se} of {st}; skipped views: {sum(1 for s in report.states if s['skipped'])}", file=out)
+    print(f"\nscenario: {report.scenario}", file=out)
+    print(f"state checks equal: {se} of {st}; skipped views: {sum(1 for s in report.states if s['skipped'])}", file=out)
     print(f"relaxed rule bullet_id_renaming: used on {report.relaxed['bullet_id_renaming']} rows "
           f"(bullet ids compared as names: {', '.join(f'{t}.{c}' for t, c in BULLET_ID_COLUMNS.items())}; one mapping for the whole run)", file=out)
     print(f"relaxed rule minimap_tie_order: used on {report.relaxed['minimap_tie_order']} rows "
@@ -632,7 +651,9 @@ def main(argv=None):
     p.add_argument("--idb-server", help="path to the idb-pgserver binary")
     p.add_argument("--self-check", action="store_true", help="Postgres against Postgres (two fresh databases)")
     p.add_argument("--through", choices=STAGES, default="tick")
-    p.add_argument("--ticks", type=int, default=3)
+    p.add_argument("--scenario", choices=("default", "shots"), default="default",
+                   help="inputs before each tick: default = every player fires; shots = fixed table of moves, turns and shots")
+    p.add_argument("--ticks", type=int, default=None, help="ticks to run (default 3; the scenario length for shots)")
     p.add_argument("--frames", type=int, default=4, help="players rendered (1..4) at each frame checkpoint")
     p.add_argument("--tick-interval-s", type=float, default=0.6, help="sleep before each tick (shot cooldown is 0.5 s)")
     p.add_argument("--clock-tolerance-s", type=float, default=5.0)
@@ -640,6 +661,10 @@ def main(argv=None):
     p.add_argument("--timeout-s", type=float, default=60.0)
     p.add_argument("--json", help="write the full report here")
     args = p.parse_args(argv)
+    if args.ticks is None:
+        args.ticks = len(SHOTS_SCENARIO) if args.scenario == "shots" else 3
+    if args.scenario == "shots" and args.ticks > len(SHOTS_SCENARIO):
+        p.error(f"--ticks must be at most {len(SHOTS_SCENARIO)} for --scenario shots")
     if args.frames < 0 or args.frames > len(VIEWERS):
         p.error("--frames must be 0..4")
     if not args.self_check and not args.idb_server:

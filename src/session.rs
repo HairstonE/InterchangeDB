@@ -40,6 +40,7 @@ use crate::database::Database;
 use crate::execution::{ExecModel, Tuple};
 use crate::sql::binder::Binder;
 use crate::sql::frontend::parse;
+use crate::sql::ir::expr::Expression;
 use crate::sql::ir::logical::{DerivedTable, LogicalPlan};
 use crate::sql::planner::{PhysicalPlan, Planner};
 use crate::sql::workload_log::WorkloadLog;
@@ -293,6 +294,24 @@ impl<E: StorageEngine + 'static> Session<E> {
         // the executor build. SELECT-shaped only — EXPLAIN renders subqueries in
         // the planner (never executing them) and DML has none, so both pass
         // through with empty slices.
+        // INSERT ... SELECT (DB-45): run the source to completion on this
+        // handle, then insert its rows as VALUES rows.
+        let logical = match logical {
+            LogicalPlan::InsertSelect {
+                table,
+                source,
+                conflict_key,
+            } => match self.insert_select_rows(&table, *source, conflict_key, &engine_handle) {
+                Ok(rows) => LogicalPlan::Insert { table, rows },
+                Err(e) => {
+                    if implicit {
+                        let _ = self.database.txn_abort(txn_id);
+                    }
+                    return Err(e);
+                }
+            },
+            other => other,
+        };
         let (logical, in_sets, correlated) = if is_select_shape {
             match self.resolve_subqueries(logical, &engine_handle, false) {
                 Ok(triple) => triple,
@@ -413,6 +432,17 @@ impl<E: StorageEngine + 'static> Session<E> {
     where
         H: StorageEngine + 'static,
     {
+        // A table function (DB-45) has no subqueries of its own; its input
+        // SELECT (the FROM items to its left) may.
+        if let LogicalPlan::TableFunction { input, call } = logical {
+            let (input, in_sets, correlated) =
+                self.resolve_subqueries(*input, engine, returns_no_row)?;
+            let logical = LogicalPlan::TableFunction {
+                input: Box::new(input),
+                call,
+            };
+            return Ok((logical, in_sets, correlated));
+        }
         let returns_no_row =
             returns_no_row || matches!(logical, LogicalPlan::Select { limit: Some(0), .. });
         // 1. THIS Select's OWN scalars (baked to literals) + OWN IN/EXISTS sets.
@@ -527,6 +557,63 @@ impl<E: StorageEngine + 'static> Session<E> {
             in_sets.push(materialize_in_set(rows)?);
         }
         Ok((logical, in_sets))
+    }
+
+    /// The rows an INSERT ... SELECT writes: the source's rows, all read
+    /// before the first write, less those an `ON CONFLICT (key) DO NOTHING`
+    /// skips (a key already in the table, or in an earlier row; a key with a
+    /// NULL never conflicts, as in Postgres).
+    fn insert_select_rows<H>(
+        &self,
+        table: &str,
+        source: LogicalPlan,
+        conflict_key: Option<Vec<usize>>,
+        engine: &Arc<H>,
+    ) -> Result<Vec<Vec<Expression>>>
+    where
+        H: StorageEngine + 'static,
+    {
+        let schema = self.catalog.get_table(table)?;
+        let rows = self
+            .run_subquery(source, engine)?
+            .into_iter()
+            .map(|row| crate::sql::ir::cast::assign_row(&schema, row))
+            .collect::<Result<Vec<_>>>()?;
+        let Some(key) = conflict_key else {
+            return Ok(literal_rows(rows));
+        };
+        // NOTE (DB-45): the present keys come from a scan of the table in
+        // this statement's snapshot. A row another transaction inserts with
+        // the same key meanwhile is not skipped: the write then fails on the
+        // unique key, where Postgres would wait and skip it.
+        let present = self.run_subquery(
+            LogicalPlan::Select {
+                table: table.to_string(),
+                joins: Vec::new(),
+                derived: Vec::new(),
+                scalar_subqueries: Vec::new(),
+                in_subqueries: Vec::new(),
+                correlated_subqueries: Vec::new(),
+                projection: key.clone(),
+                aggregates: Vec::new(),
+                select_list: Vec::new(),
+                filter: None,
+                order_by: Vec::new(),
+                having: None,
+                limit: None,
+            },
+            engine,
+        )?;
+        let mut seen: HashSet<Vec<Value>> = present.into_iter().collect();
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in rows {
+            let row_key: Vec<Value> = key.iter().map(|&i| row[i].clone()).collect();
+            assert_eq!(row_key.len(), key.len());
+            if row_key.iter().any(|v| matches!(v, Value::Null)) || seen.insert(row_key) {
+                kept.push(row);
+            }
+        }
+        Ok(literal_rows(kept))
     }
 
     /// Plan and run one subquery's inner query through the same engine handle,
@@ -890,11 +977,19 @@ fn wall_clock_micros() -> i64 {
     i64::try_from(since_epoch.as_micros()).expect("microseconds since 1970 fit i64")
 }
 
+/// Rows of values as rows of literal expressions, the form INSERT takes.
+fn literal_rows(rows: Vec<Tuple>) -> Vec<Vec<Expression>> {
+    rows.into_iter()
+        .map(|row| row.into_iter().map(Expression::Literal).collect())
+        .collect()
+}
+
 fn is_write(plan: &LogicalPlan) -> bool {
     match plan {
-        LogicalPlan::Insert { .. } | LogicalPlan::Update { .. } | LogicalPlan::Delete { .. } => {
-            true
-        }
+        LogicalPlan::Insert { .. }
+        | LogicalPlan::InsertSelect { .. }
+        | LogicalPlan::Update { .. }
+        | LogicalPlan::Delete { .. } => true,
         // EXPLAIN is read-only at the storage level; it just builds the
         // executor tree for description. Even EXPLAIN INSERT doesn't insert.
         LogicalPlan::Explain(_) => false,

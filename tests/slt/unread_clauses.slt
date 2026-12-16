@@ -70,10 +70,7 @@ WITH x AS (SELECT 1) INSERT INTO a VALUES (7, 1)
 statement error FETCH on an INSERT source is not supported
 INSERT INTO a VALUES (7, 1) FETCH FIRST 1 ROW ONLY
 
-statement error INSERT \.\.\. SELECT .* is not supported
-INSERT INTO a SELECT id, v FROM b
-
-statement error INSERT \.\.\. SELECT .* is not supported
+statement error only SELECT supported
 INSERT INTO a VALUES (7, 1) UNION ALL VALUES (8, 2)
 
 statement error ROW in VALUES is not supported

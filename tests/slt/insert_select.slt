@@ -1,0 +1,148 @@
+# DB-45: INSERT ... SELECT, behind a WITH, and ON CONFLICT (columns) DO
+# NOTHING. Every result and error below was read from Postgres 18 with the
+# same statements (TEMP tables there).
+
+statement ok
+CREATE TABLE is_src (id INT PRIMARY KEY, name VARCHAR(10), score NUMERIC(6,2))
+
+statement ok
+INSERT INTO is_src VALUES (1, 'a', 1.25), (2, 'b', 2.5), (3, 'c', NULL)
+
+statement ok
+CREATE TABLE is_dst (id INT PRIMARY KEY, name VARCHAR(10), score INT, note VARCHAR(5) DEFAULT 'none')
+
+# A column list; the numeric converts to int by the assignment rule (2.5
+# rounds to 3); an omitted column takes its default.
+statement count 2
+INSERT INTO is_dst (id, name, score) SELECT id, name, score FROM is_src WHERE id < 3
+
+query ITIT
+SELECT * FROM is_dst ORDER BY id
+----
+1 a 1 none
+2 b 3 none
+
+statement count 3
+INSERT INTO is_dst SELECT id + 10, name, score, 'x' FROM is_src
+
+query ITIT
+SELECT * FROM is_dst ORDER BY id
+----
+1 a 1 none
+2 b 3 none
+11 a 1 x
+12 b 3 x
+13 c NULL x
+
+# The statement reads the table it writes: the SELECT sees only the rows from
+# before the statement (three rows past id 10), not the rows it adds.
+statement count 3
+INSERT INTO is_dst (id, name) SELECT id + 100, name FROM is_dst WHERE id > 10
+
+query II
+SELECT count(*), max(id) FROM is_dst
+----
+8 113
+
+# WITH in front of the INSERT (the sprite and map seeds' shape).
+statement count 1
+WITH w AS (SELECT id * 1000 AS k, name FROM is_src WHERE id = 1) INSERT INTO is_dst (id, name) SELECT k, name FROM w
+
+query ITT
+SELECT id, name, note FROM is_dst WHERE id = 1000
+----
+1000 a none
+
+# A duplicate key fails the statement and writes nothing.
+statement error duplicate key
+INSERT INTO is_dst (id) SELECT 1 FROM is_src LIMIT 1
+
+query I
+SELECT count(*) FROM is_dst
+----
+9
+
+statement error INSERT has more expressions than target columns
+INSERT INTO is_dst (id, name) SELECT id, name, score FROM is_src
+
+statement error INSERT has more target columns than expressions
+INSERT INTO is_dst (id, name, score) SELECT id, name FROM is_src
+
+# ON CONFLICT (key) DO NOTHING: the benchmark driver's statement. A key in
+# the table is skipped, and so is a key an earlier row of the statement wrote.
+statement ok
+CREATE TABLE is_in (player_id INT PRIMARY KEY, action CHAR)
+
+statement ok
+INSERT INTO is_in VALUES (2, 'x')
+
+statement count 2
+INSERT INTO is_in(player_id, action) SELECT id, 'w' FROM is_src ON CONFLICT (player_id) DO NOTHING
+
+query IT
+SELECT * FROM is_in ORDER BY 1
+----
+1 w
+2 x
+3 w
+
+statement count 1
+INSERT INTO is_in(player_id, action) SELECT id % 2, 'q' FROM is_src ON CONFLICT (player_id) DO NOTHING
+
+query IT
+SELECT * FROM is_in ORDER BY 1
+----
+0 q
+1 w
+2 x
+3 w
+
+statement error there is no unique or exclusion constraint matching the ON CONFLICT specification
+INSERT INTO is_in(player_id, action) SELECT id, 'z' FROM is_src ON CONFLICT (action) DO NOTHING
+
+# Not built (Postgres runs these): DO UPDATE, a conflict without columns, ON
+# CONFLICT after VALUES.
+statement error only ON CONFLICT \(columns\) DO NOTHING is supported
+INSERT INTO is_in(player_id, action) SELECT id, 'z' FROM is_src ON CONFLICT (player_id) DO UPDATE SET action = 'z'
+
+statement error only ON CONFLICT \(columns\) DO NOTHING is supported
+INSERT INTO is_in(player_id, action) SELECT id, 'z' FROM is_src ON CONFLICT DO NOTHING
+
+statement error ON CONFLICT on INSERT \.\.\. VALUES
+INSERT INTO is_in(player_id, action) VALUES (1, 'v') ON CONFLICT (player_id) DO NOTHING
+
+# tick.sql#4's shape: a NULL and a numeric literal in the list, a generated
+# key for the omitted id. (tick.sql#4 also has a scalar subquery in the list,
+# which no SELECT list supports yet; here it is its value, 3.)
+statement ok
+CREATE TABLE is_mobs (id SERIAL PRIMARY KEY, kind TEXT, owner INT, x DOUBLE PRECISION, name TEXT, sprite_id INT, icon CHAR, world_w DOUBLE PRECISION)
+
+statement ok
+CREATE TABLE is_spr (id INT PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO is_spr VALUES (3, 'slug')
+
+statement count 1
+INSERT INTO is_mobs(kind, owner, x, name, sprite_id, icon, world_w) SELECT 'bullet', s.id, s.id * 1.5, null, 3, '*', .5 FROM is_spr s
+
+query ITIRBITR
+SELECT id, kind, owner, x, name IS NULL, sprite_id, icon, world_w FROM is_mobs
+----
+1 bullet 3 4.5 true 3 * 0.5
+
+# The sprite seeds' statement on a 2x2 sprite: WITH, unnest WITH ORDINALITY,
+# generate_series, SUBSTRING with computed bounds, then INSERT ... SELECT.
+statement ok
+CREATE TABLE is_px (sprite_id INT, sx INT, sy INT, ch CHAR, PRIMARY KEY (sprite_id, sx, sy))
+
+statement count 4
+with art AS (SELECT 0 AS sprite_id, t.line, t.sy::int - 1 AS sy FROM unnest(ARRAY['.@', '#.']) WITH ORDINALITY AS t(line, sy)), expanded AS (SELECT a.sprite_id, x % 2 as sx, x / 2 as sy, SUBSTRING(a.line FROM (x % 2)+1 FOR 1) AS raw_ch FROM generate_series(0, 2 * 2) AS x(x), art a WHERE a.sy = x / 2) INSERT INTO is_px (sprite_id, sx, sy, ch) SELECT sprite_id, sx, sy, CASE WHEN raw_ch = '.' THEN NULL ELSE raw_ch END AS ch FROM expanded
+
+query IIIT
+SELECT * FROM is_px ORDER BY 2, 3
+----
+0 0 0 NULL
+0 0 1 #
+0 1 0 @
+0 1 1 NULL

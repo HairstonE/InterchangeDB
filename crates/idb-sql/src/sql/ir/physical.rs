@@ -31,7 +31,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::sql::ir::expr::{Expression, Predicate};
-use crate::sql::ir::logical::{AggregateSpec, JoinKind, OrderDir};
+use crate::sql::ir::logical::{AggregateSpec, JoinKind, OrderDir, TableFunctionCall};
 use crate::types::Value;
 
 /// One node of a physical plan. Children are owned `Box<PhysOp>`, so a plan
@@ -197,6 +197,16 @@ pub enum PhysOp {
         alias: String,
         schema: Vec<crate::catalog::ColumnDef>,
     },
+
+    /// A table function in FROM (DB-45): for each `input` row, that row with
+    /// each of the call's rows appended, produced one at a time (never
+    /// materialized). `schema` is the input columns then the call's.
+    TableFunctionScan {
+        alias: String,
+        input: Box<PhysOp>,
+        call: TableFunctionCall,
+        schema: Vec<crate::catalog::ColumnDef>,
+    },
 }
 
 impl PhysOp {
@@ -233,6 +243,9 @@ impl PhysOp {
                 step.explain(indent + 2)
             ),
             PhysOp::WorkTableScan { alias, .. } => format!("{pad}WorkTableScan({alias})\n"),
+            PhysOp::TableFunctionScan { alias, input, .. } => {
+                format!("{pad}TableFunctionScan({alias})\n{}", input.explain(indent + 1))
+            }
             PhysOp::Filter { input, .. } => {
                 format!("{pad}Filter\n{}", input.explain(indent + 1))
             }

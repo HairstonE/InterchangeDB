@@ -287,6 +287,11 @@ where
             let physop = plan_insert(table, rows, catalog)?;
             Ok(PhysicalPlan::Query(physop))
         }
+        // The session runs the source and plans the rows as an `Insert`; the
+        // planner sees this node only under EXPLAIN.
+        LogicalPlan::InsertSelect { .. } => Err(crate::common::Error::SqlParse(
+            "EXPLAIN of INSERT ... SELECT is not supported".into(),
+        )),
         LogicalPlan::Update {
             table,
             set_clauses,
@@ -301,11 +306,11 @@ where
         }
         // Planned through `plan_derived_leaves`, which knows the alias and
         // schema of the FROM-list use these belong to.
-        LogicalPlan::RecursiveUnion { .. } | LogicalPlan::WorkTable => {
-            Err(crate::common::Error::Internal(
-                "recursive plan nodes plan only as derived tables".into(),
-            ))
-        }
+        LogicalPlan::RecursiveUnion { .. }
+        | LogicalPlan::WorkTable
+        | LogicalPlan::TableFunction { .. } => Err(crate::common::Error::Internal(
+            "recursive and table-function plan nodes plan only as derived tables".into(),
+        )),
     }
 }
 
@@ -1182,6 +1187,19 @@ where
                     d.alias.clone(),
                     PhysOp::WorkTableScan {
                         alias: d.alias.clone(),
+                        schema: d.schema.clone(),
+                    },
+                );
+                continue;
+            }
+            // Not materialized either: the function's rows stream.
+            LogicalPlan::TableFunction { input, call } => {
+                leaves.insert(
+                    d.alias.clone(),
+                    PhysOp::TableFunctionScan {
+                        alias: d.alias.clone(),
+                        input: Box::new(plan_query_op(input, catalog, selection)?),
+                        call: call.clone(),
                         schema: d.schema.clone(),
                     },
                 );

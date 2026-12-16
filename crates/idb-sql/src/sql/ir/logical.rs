@@ -198,6 +198,19 @@ pub enum LogicalPlan {
         rows: Vec<Vec<Expression>>,
     },
 
+    /// `INSERT INTO table [(columns)] SELECT ...` (DB-45). `source` is a
+    /// SELECT whose rows are full-width rows of `table` (the target columns
+    /// by the assignment rule, defaults and generated keys for the rest). The
+    /// session runs it to completion before the first write, then inserts its
+    /// rows as VALUES rows. `conflict_key` is `ON CONFLICT (columns) DO
+    /// NOTHING`: the sorted columns of a unique key; a row whose key is
+    /// already in the table, or in an earlier row of the statement, is skipped.
+    InsertSelect {
+        table: String,
+        source: Box<LogicalPlan>,
+        conflict_key: Option<Vec<usize>>,
+    },
+
     /// `UPDATE table SET col = expr, … [WHERE filter]`.
     Update {
         table: String,
@@ -244,6 +257,89 @@ pub enum LogicalPlan {
     /// The previous round's rows of the enclosing `RecursiveUnion`. Appears
     /// only as the `plan` of a `DerivedTable` inside the `step`.
     WorkTable,
+
+    // --- Table functions (DB-45) -------------------------------------------
+    /// A table function in FROM. `input` is every FROM item to the left of
+    /// the function, as `SELECT *` (a SELECT with no FROM when there is none);
+    /// for each input row the function's rows are appended to it. The call's
+    /// arguments index the input row, which is how a function reads the items
+    /// to its left (Postgres: a function in FROM is always LATERAL). Appears
+    /// only as the `plan` of a `DerivedTable`.
+    TableFunction {
+        input: Box<LogicalPlan>,
+        call: TableFunctionCall,
+    },
+}
+
+/// The table functions FROM supports (DB-45). Each argument is an expression
+/// over the input row of its `LogicalPlan::TableFunction`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TableFunctionCall {
+    /// `generate_series(start, stop[, step])` over integers: one column of
+    /// type `ty` (Int32, or Int64 when an argument is Int64).
+    Series {
+        start: Expression,
+        stop: Expression,
+        step: Expression,
+        ty: ColumnType,
+    },
+    /// `unnest(ARRAY[v, ...]) WITH ORDINALITY`: two columns, each element (of
+    /// type `ty`) and its 1-based position as Int64. Only an ARRAY literal is
+    /// supported (there is no array type), so the elements are the arguments.
+    Unnest {
+        elements: Vec<Expression>,
+        ty: ColumnType,
+    },
+    /// `(VALUES (...), ...)` in FROM: one row per list, column `j` of type
+    /// `types[j]`. Every row has `types.len()` expressions.
+    Values {
+        rows: Vec<Vec<Expression>>,
+        types: Vec<ColumnType>,
+    },
+}
+
+impl TableFunctionCall {
+    /// The expressions the call evaluates per input row.
+    pub fn arguments(&self) -> Vec<&Expression> {
+        match self {
+            TableFunctionCall::Series {
+                start, stop, step, ..
+            } => vec![start, stop, step],
+            TableFunctionCall::Unnest { elements, .. } => elements.iter().collect(),
+            TableFunctionCall::Values { rows, .. } => rows.iter().flatten().collect(),
+        }
+    }
+
+    /// The call with every argument rewritten by `f`.
+    pub fn map_arguments(
+        self,
+        mut f: impl FnMut(Expression) -> Result<Expression>,
+    ) -> Result<TableFunctionCall> {
+        Ok(match self {
+            TableFunctionCall::Series {
+                start,
+                stop,
+                step,
+                ty,
+            } => TableFunctionCall::Series {
+                start: f(start)?,
+                stop: f(stop)?,
+                step: f(step)?,
+                ty,
+            },
+            TableFunctionCall::Unnest { elements, ty } => TableFunctionCall::Unnest {
+                elements: elements.into_iter().map(f).collect::<Result<_>>()?,
+                ty,
+            },
+            TableFunctionCall::Values { rows, types } => TableFunctionCall::Values {
+                rows: rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(&mut f).collect::<Result<Vec<_>>>())
+                    .collect::<Result<_>>()?,
+                types,
+            },
+        })
+    }
 }
 
 /// Whether a join preserves unmatched rows of its left input (H3b). `Inner`
@@ -602,6 +698,15 @@ impl LogicalPlan {
                     .collect::<crate::common::Result<Vec<_>>>()?;
                 Ok(LogicalPlan::Insert { table, rows })
             }
+            LogicalPlan::InsertSelect {
+                table,
+                source,
+                conflict_key,
+            } => Ok(LogicalPlan::InsertSelect {
+                table,
+                source: Box::new(source.substitute_params(params)?),
+                conflict_key,
+            }),
             LogicalPlan::Update {
                 table,
                 set_clauses,
@@ -634,6 +739,11 @@ impl LogicalPlan {
             LogicalPlan::RecursiveUnion { start, step } => Ok(LogicalPlan::RecursiveUnion {
                 start: Box::new(start.substitute_params(params)?),
                 step: Box::new(step.substitute_params(params)?),
+            }),
+            // Parameters may sit in the arguments and in the input.
+            LogicalPlan::TableFunction { input, call } => Ok(LogicalPlan::TableFunction {
+                input: Box::new(input.substitute_params(params)?),
+                call: call.map_arguments(|e| e.substitute_params(params))?,
             }),
             // EXPLAIN plans the inner statement, so its parameters must be
             // bound (or refused) like any other statement's.

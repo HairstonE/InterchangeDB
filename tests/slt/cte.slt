@@ -168,7 +168,9 @@ SELECT id FROM t WHERE id IN (WITH x AS (SELECT 1 AS a) SELECT a FROM x)
 statement error WITH inside a subquery or derived table
 WITH x AS (WITH y AS (SELECT 1 AS a) SELECT a FROM y) SELECT * FROM x
 
-statement error WITH in front of INSERT
+# DB-45: WITH in front of INSERT ... SELECT runs; u already holds id 1, so
+# Postgres 18 fails this one on the key and u is unchanged.
+statement error duplicate key
 WITH x AS (SELECT 1 AS a) INSERT INTO u SELECT a, a FROM x
 
 statement error WITH in front of INSERT

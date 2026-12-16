@@ -417,6 +417,12 @@ async fn command_tags_by_statement_kind() {
         ("/* c */ update t set n = 9 where id = 3", "UPDATE 1"),
         ("-- c\n  delete from t where id = 3", "DELETE 1"),
         ("/* c */ select id from t", "SELECT 2"),
+        ("insert into t select id + 10, n from t", "INSERT 0 2"),
+        // `WITH ... INSERT` parses as a query around the INSERT (DB-45).
+        (
+            "with w as (select 20 as id) insert into t select id, 0 from w",
+            "INSERT 0 1",
+        ),
         (
             "/* c */ CREATE TABLE u (id INT PRIMARY KEY, n INT)",
             "CREATE TABLE",

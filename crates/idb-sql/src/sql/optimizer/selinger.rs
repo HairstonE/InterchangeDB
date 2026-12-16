@@ -134,6 +134,8 @@ fn collect_select_tables(logical: &LogicalPlan) -> Vec<String> {
             names.extend(collect_select_tables(step));
             names
         }
+        // The tables left of a table function are read through its input.
+        LogicalPlan::TableFunction { input, .. } => collect_select_tables(input),
         _ => Vec::new(),
     }
 }

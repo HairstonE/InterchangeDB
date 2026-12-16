@@ -177,6 +177,16 @@ pub(crate) fn type_untyped(value: Value, other: ColumnType, context: Context) ->
     }
 }
 
+/// A row an INSERT ... SELECT writes (DB-45), converted to the columns of
+/// `schema` by the assignment rule, value by value.
+pub fn assign_row(schema: &crate::catalog::Schema, row: Vec<Value>) -> Result<Vec<Value>> {
+    assert_eq!(row.len(), schema.columns.len(), "a full-width row");
+    row.into_iter()
+        .zip(&schema.columns)
+        .map(|(value, column)| type_untyped(value, column.ty, Context::Assign))
+        .collect()
+}
+
 /// Text assigned to a `VARCHAR(n)` / `CHAR(n)` column: kept whole when it fits
 /// (lengths in characters, as `check_value_bounds`), else cut only if everything
 /// past the limit is spaces, else an error (Postgres: value too long for type

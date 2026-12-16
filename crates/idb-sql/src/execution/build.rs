@@ -304,6 +304,20 @@ where
             Ok(Box::new(Limit::new(child, *max_rows)))
         }
         PhysOp::OneRow => Ok(Box::new(OneRow::new())),
+        PhysOp::TableFunctionScan {
+            alias,
+            input,
+            call,
+            schema,
+        } => {
+            let child = build_executor(input, engine, catalog)?;
+            Ok(Box::new(crate::execution::TableFunctionScan::new(
+                alias.clone(),
+                child,
+                call.clone(),
+                schema.clone(),
+            )))
+        }
         PhysOp::WorkTableScan { alias, schema } => Ok(Box::new(WorkTableScan::new(
             alias,
             schema.clone(),

@@ -17,4 +17,5 @@ pub mod projection;
 pub mod recursive_union;
 pub mod seq_scan;
 pub mod sort;
+pub mod table_function;
 pub mod update;

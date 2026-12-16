@@ -61,6 +61,8 @@ type BoundSelectItems = (
 );
 
 mod cte;
+mod insert_select;
+mod table_function;
 mod view;
 
 /// Bind one SQL statement against the catalog.
@@ -146,6 +148,11 @@ impl<'a, E: StorageEngine> SubqueryCtx<'a, E> {
             in_subqueries: Vec::new(),
             correlated_subqueries: Vec::new(),
         }
+    }
+
+    /// Subqueries collected so far, of every kind.
+    fn slot_count(&self) -> usize {
+        self.scalar_subqueries.len() + self.in_subqueries.len() + self.correlated_subqueries.len()
     }
 }
 
@@ -996,28 +1003,63 @@ impl<E: StorageEngine> Binder<E> {
             correlated_columns,
             outer_refs: RefCell::new(Vec::new()),
         };
-        let mut joined_tables: Vec<(String, Option<String>, Option<AstExpr>, JoinKind)> =
-            Vec::new();
+        // The FROM items as the plan names them: the first relation, then one
+        // join clause per later item. A table function (DB-45) folds the items
+        // before it into one relation, so this can be shorter than the scope.
+        let mut items = table_function::FromItems {
+            head: None,
+            joins: Vec::new(),
+        };
+        // ON predicates of table-function joins, added to WHERE (inner joins).
+        let mut function_filters: Vec<AstExpr> = Vec::new();
         // Subquery accumulator for this SELECT's WHERE / HAVING / ON positions.
         let mut ctx = SubqueryCtx::new(self, depth);
         // FROM-subqueries collected as we resolve the FROM factors (H4a).
         let mut derived: Vec<DerivedTable> = Vec::new();
 
-        for (twj_idx, twj) in select.from.into_iter().enumerate() {
-            // The "head" relation of this TableWithJoins — a catalog table or a
-            // derived table (FROM-subquery).
-            let (head_name, head_alias, head_schema) =
-                self.resolve_from_factor(twj.relation, depth, &mut derived)?;
-            if twj_idx == 0 {
-                scope.push(head_name.clone(), head_alias.clone(), head_schema)?;
+        for twj in select.from {
+            if table_function::is_table_function(&twj.relation) {
+                let on = self.bind_table_function(
+                    twj.relation,
+                    None,
+                    &mut scope,
+                    &mut items,
+                    &mut derived,
+                    &mut ctx,
+                )?;
+                assert!(on.is_none(), "a comma-joined function has no ON");
             } else {
-                // Implicit cross join with the running scope.
+                // The "head" relation of this TableWithJoins — a catalog table
+                // or a derived table (FROM-subquery).
+                let (head_name, head_alias, head_schema) =
+                    self.resolve_from_factor(twj.relation, depth, &mut derived)?;
                 scope.push(head_name.clone(), head_alias.clone(), head_schema)?;
-                joined_tables.push((head_name, head_alias, None, JoinKind::Inner));
+                if items.head.is_none() {
+                    items.head = Some(head_name);
+                } else {
+                    // Implicit cross join with the running scope.
+                    items
+                        .joins
+                        .push((head_name, head_alias, None, JoinKind::Inner));
+                }
             }
 
             // Explicit joins attached to this entry.
             for j in twj.joins {
+                if table_function::is_table_function(&j.relation) {
+                    let on = function_join_on(j.join_operator)?;
+                    if let Some(filter) = self.bind_table_function(
+                        j.relation,
+                        on,
+                        &mut scope,
+                        &mut items,
+                        &mut derived,
+                        &mut ctx,
+                    )? {
+                        function_filters.push(filter);
+                    }
+                    continue;
+                }
                 let derived_before = derived.len();
                 let (right_name, right_alias, right_schema) =
                     self.resolve_from_factor(j.relation, depth, &mut derived)?;
@@ -1078,7 +1120,7 @@ impl<E: StorageEngine> Binder<E> {
                             .into(),
                     ));
                 }
-                joined_tables.push((right_name, right_alias, on_expr, kind));
+                items.joins.push((right_name, right_alias, on_expr, kind));
             }
         }
 
@@ -1108,11 +1150,7 @@ impl<E: StorageEngine> Binder<E> {
         // The first scoped table becomes the LogicalPlan's `table`. A SELECT
         // with no FROM has no table: the empty name is the contract the
         // planners read as "one row, no columns".
-        let table_name = scope
-            .tables
-            .first()
-            .map(|t| t.table_name.clone())
-            .unwrap_or_default();
+        let table_name = items.head.take().unwrap_or_default();
 
         // Bind each join's ON predicate against the scope built up to
         // that join's position. Easiest: bind against the *final* scope
@@ -1120,8 +1158,8 @@ impl<E: StorageEngine> Binder<E> {
         // tables that haven't been joined yet would be a forward
         // reference (unusual, the binder rejects via column-not-found).
         let mut joins: Vec<crate::sql::ir::logical::JoinClause> =
-            Vec::with_capacity(joined_tables.len());
-        for (right_table, right_alias, on_expr, kind) in joined_tables {
+            Vec::with_capacity(items.joins.len());
+        for (right_table, right_alias, on_expr, kind) in items.joins {
             let on = match on_expr {
                 Some(e) => Some(bind_predicate(&scope, e, &mut ctx)?),
                 None => None,
@@ -1198,8 +1236,18 @@ impl<E: StorageEngine> Binder<E> {
             }
         }
 
-        // WHERE clause.
-        let filter = match select.selection {
+        // WHERE clause, with the ON predicates of table-function joins.
+        let selection = function_filters
+            .into_iter()
+            .fold(select.selection, |acc, on| match acc {
+                None => Some(on),
+                Some(w) => Some(AstExpr::BinaryOp {
+                    left: Box::new(w),
+                    op: BinaryOperator::And,
+                    right: Box::new(on),
+                }),
+            });
+        let filter = match selection {
             Some(e) => Some(bind_predicate(&scope, e, &mut ctx)?),
             None => None,
         };
@@ -1293,15 +1341,19 @@ impl<E: StorageEngine> Binder<E> {
         // relation (never padded); each later `scope.tables[i]` pairs with
         // `joins[i - 1]` in textual order (every push past the first appended
         // exactly one join clause above).
-        debug_assert_eq!(
-            joins.len(),
-            scope.tables.len().saturating_sub(1),
-            "each scoped relation past the first must pair with one join clause"
+        // A table function folds the relations before it into the first one
+        // (none of them NULL-padded), so the last `joins.len()` relations pair
+        // with the join clauses.
+        assert!(
+            joins.len() < scope.tables.len() || scope.tables.is_empty(),
+            "each join clause pairs with a scoped relation past the first"
         );
+        let first_joined = scope.tables.len() - joins.len();
         let mut input_columns: Vec<ColumnDef> =
             Vec::with_capacity(scope.tables.iter().map(|t| t.schema.columns.len()).sum());
         for (i, scoped) in scope.tables.iter().enumerate() {
-            let right_nullable = i > 0 && joins[i - 1].kind == JoinKind::LeftOuter;
+            let right_nullable =
+                i >= first_joined && joins[i - first_joined].kind == JoinKind::LeftOuter;
             for col in &scoped.schema.columns {
                 input_columns.push(ColumnDef {
                     nullable: col.nullable || right_nullable,
@@ -1597,10 +1649,6 @@ impl<E: StorageEngine> Binder<E> {
         let source = ins
             .source
             .ok_or_else(|| Error::SqlParse("binder: INSERT without source not supported".into()))?;
-        refuse_unread_insert_source(&source)?;
-        let SetExpr::Values(Values { rows: values, .. }) = *source.body else {
-            unreachable!("refuse_unread_insert_source accepts only a VALUES body");
-        };
 
         // Column list. INSERT INTO t VALUES … → schema order;
         // INSERT INTO t (a, b) VALUES … → those columns in that order.
@@ -1634,6 +1682,18 @@ impl<E: StorageEngine> Binder<E> {
                 )));
             }
         }
+
+        // Any source but a VALUES list is a query (DB-45).
+        if !matches!(*source.body, SetExpr::Values(_)) {
+            return self.bind_insert_select(table_name, &schema, col_indices, *source, ins.on);
+        }
+        if ins.on.is_some() {
+            return Err(refused("ON CONFLICT on INSERT ... VALUES"));
+        }
+        refuse_unread_insert_source(&source)?;
+        let SetExpr::Values(Values { rows: values, .. }) = *source.body else {
+            unreachable!("checked a VALUES body above");
+        };
 
         let mut rows: Vec<Vec<Expression>> = Vec::with_capacity(values.len());
         for row in values {
@@ -1916,9 +1976,10 @@ fn refuse_unread_clauses(q: &Query) -> Result<()> {
                 index_hints,
             } = factor
             {
+                // A function call (`args`) is bound as a table function.
+                let _ = args;
                 flag(
-                    args.is_some()
-                        || !with_hints.is_empty()
+                    !with_hints.is_empty()
                         || version.is_some()
                         || *with_ordinality
                         || !partitions.is_empty()
@@ -1935,6 +1996,22 @@ fn refuse_unread_clauses(q: &Query) -> Result<()> {
         Some(clause) => Err(Error::SqlParse(format!(
             "binder: {clause} is not supported"
         ))),
+    }
+}
+
+/// The ON of a join to a table function: an inner or cross join only.
+fn function_join_on(operator: ast::JoinOperator) -> Result<Option<AstExpr>> {
+    match operator {
+        ast::JoinOperator::Inner(ast::JoinConstraint::On(e))
+        | ast::JoinOperator::Join(ast::JoinConstraint::On(e)) => Ok(Some(e)),
+        ast::JoinOperator::Inner(ast::JoinConstraint::None)
+        | ast::JoinOperator::Join(ast::JoinConstraint::None)
+        | ast::JoinOperator::CrossJoin => Ok(None),
+        _ => Err(Error::SqlParse(
+            "binder: a join to a table function other than an inner or cross join is not \
+             supported"
+                .into(),
+        )),
     }
 }
 
@@ -2431,7 +2508,7 @@ fn refuse_unread_insert_clauses(ins: &ast::Insert) -> Result<()> {
         partitioned,
         after_columns,
         has_table_keyword: _,
-        on,
+        on: _,
         returning,
         replace_into,
         priority,
@@ -2448,7 +2525,6 @@ fn refuse_unread_insert_clauses(ins: &ast::Insert) -> Result<()> {
             partitioned.is_some() || !after_columns.is_empty(),
             "INSERT ... PARTITION",
         ),
-        (on.is_some(), "ON CONFLICT / ON DUPLICATE KEY"),
         (returning.is_some(), "INSERT ... RETURNING"),
         (*replace_into, "REPLACE INTO"),
         (priority.is_some(), "an INSERT priority"),
@@ -3910,11 +3986,12 @@ fn scalar_call_parts(e: &AstExpr) -> Result<Option<(String, Vec<AstExpr>)>> {
             substring_for,
             ..
         } => {
+            // The literal `FROM n FOR m` form with n >= 1 keeps
+            // `Expression::Substring`; any other start (0 or below counts
+            // positions before 1 against the length, as in Postgres) goes to
+            // `substr`, which has the Postgres rules.
             let literal_form = matches!((substring_from, substring_for), (Some(from), Some(len))
-                if literal_usize(from, "").is_ok() && literal_usize(len, "").is_ok());
-            // NOTE: the literal `FROM n FOR m` form keeps its older rules (n
-            // must be >= 1: Postgres would count positions before 1 against
-            // the length), so the pinned slt error still holds.
+                if literal_usize(from, "").is_ok_and(|n| n >= 1) && literal_usize(len, "").is_ok());
             if literal_form {
                 return Ok(None);
             }
@@ -4153,13 +4230,8 @@ fn bind_expression<E: StorageEngine>(
                     ))
                 }
             };
-            // FROM is 1-based per SQL; a 0 (or the absurd, but `literal_usize`
-            // already excludes negatives) has no valid position.
-            if start == 0 {
-                return Err(Error::SqlParse(
-                    "binder: SUBSTRING FROM is 1-based (start must be >= 1)".into(),
-                ));
-            }
+            // `scalar_call_parts` sends a start below 1 to `substr`.
+            assert!(start >= 1, "SUBSTRING FROM 0 binds as substr");
             let length = match substring_for {
                 Some(for_len) => literal_usize(&for_len, "SUBSTRING FOR")?,
                 None => {
@@ -4658,9 +4730,20 @@ fn unify_case_branches(
     if let Some(e) = else_expr.as_deref_mut() {
         results.push(e);
     }
-    read_quoted_numbers(&types, &mut results)?;
-    let Some(common) = common_type(&types, results.iter().map(|r| &**r)) else {
-        return Ok(());
+    unify_results(&types, results)?;
+    Ok(())
+}
+
+/// The CASE type rule (`unify_case_branches`) over any list of results, also
+/// a VALUES column (DB-45): converts the results and returns their common
+/// type, `None` when they do not meet (they are then left alone).
+fn unify_results(
+    types: &[ColumnType],
+    mut results: Vec<&mut Expression>,
+) -> Result<Option<ColumnType>> {
+    read_quoted_numbers(types, &mut results)?;
+    let Some(common) = common_type(types, results.iter().map(|r| &**r)) else {
+        return Ok(None);
     };
     for result in results {
         let taken = std::mem::replace(result, Expression::Literal(Value::Null));
@@ -4671,7 +4754,7 @@ fn unify_case_branches(
         } else {
             taken
         };
-        *result = match taken.column_type(&types) {
+        *result = match taken.column_type(types) {
             Some(ty)
                 if is_number(&ty)
                     && is_number(&common)
@@ -4683,7 +4766,7 @@ fn unify_case_branches(
             _ => taken,
         };
     }
-    Ok(())
+    Ok(Some(common))
 }
 
 /// In a CASE or a function that unifies its arguments, a quoted literal beside
@@ -5300,6 +5383,8 @@ fn plan_contains_any_subquery(plan: &LogicalPlan) -> bool {
             || derived.iter().any(|d| plan_contains_any_subquery(&d.plan))
     } else if let LogicalPlan::RecursiveUnion { start, step } = plan {
         plan_contains_any_subquery(start) || plan_contains_any_subquery(step)
+    } else if let LogicalPlan::TableFunction { input, .. } = plan {
+        plan_contains_any_subquery(input)
     } else {
         false
     }

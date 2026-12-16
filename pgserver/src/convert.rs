@@ -4,7 +4,7 @@
 use interchangedb::types::{civil, float8_text, ColumnType, Value};
 use interchangedb::Error;
 use pgwire::api::Type;
-use sqlparser::ast::{ObjectType, Statement};
+use sqlparser::ast::{ObjectType, SetExpr, Statement};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
@@ -182,6 +182,8 @@ pub fn command_name(statement: &Statement) -> &'static str {
     match statement {
         Statement::CreateTable(_) => "CREATE TABLE",
         Statement::CreateIndex(_) => "CREATE INDEX",
+        // `WITH ... INSERT` is a query around an INSERT.
+        Statement::Query(query) if matches!(*query.body, SetExpr::Insert(_)) => "INSERT",
         Statement::Query(_) => "SELECT",
         Statement::Insert(_) => "INSERT",
         Statement::Update { .. } => "UPDATE",

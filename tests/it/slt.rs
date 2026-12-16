@@ -270,6 +270,16 @@ fn slt_views() {
 }
 
 #[test]
+fn slt_table_functions() {
+    run_slt("table_functions.slt");
+}
+
+#[test]
+fn slt_insert_select() {
+    run_slt("insert_select.slt");
+}
+
+#[test]
 fn slt_subquery() {
     run_slt("subquery.slt");
 }

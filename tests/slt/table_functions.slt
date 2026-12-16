@@ -1,0 +1,383 @@
+# DB-45: table functions in FROM. Every result and error below was read from
+# Postgres 18 with the same statements (TEMP tables there).
+
+# --- generate_series, arguments without columns ------------------------------
+
+# Without an alias the relation and its column are both `generate_series`;
+# `AS g` names both `g`; `AS t(c)` names the relation `t` and the column `c`.
+query I
+SELECT g FROM generate_series(1, 4) AS g ORDER BY g
+----
+1
+2
+3
+4
+
+query I
+SELECT generate_series FROM generate_series(3, 1, -1) ORDER BY 1
+----
+1
+2
+3
+
+query I
+SELECT x.x FROM generate_series(0, 6, 3) AS x(x) ORDER BY 1
+----
+0
+3
+6
+
+query I
+SELECT t.c FROM generate_series(2, 3) AS t(c) ORDER BY 1
+----
+2
+3
+
+# Empty when start is past stop for the step's direction, and for a NULL.
+query I
+SELECT count(*) FROM generate_series(5, 1)
+----
+0
+
+query I
+SELECT count(*) FROM generate_series(1, NULL)
+----
+0
+
+query I
+SELECT count(*) FROM generate_series(NULL, 3, 1)
+----
+0
+
+# Near the integer limits the series stops; it never wraps.
+query I
+SELECT g FROM generate_series(2147483645, 2147483647, 2) AS g ORDER BY 1
+----
+2147483645
+2147483647
+
+query I
+SELECT g FROM generate_series(-2147483646, -2147483648, -1) AS g ORDER BY 1
+----
+-2147483648
+-2147483647
+-2147483646
+
+query I
+SELECT g FROM generate_series(9223372036854775806, 9223372036854775807) AS g ORDER BY 1
+----
+9223372036854775806
+9223372036854775807
+
+statement error step size cannot equal zero
+SELECT g FROM generate_series(1, 3, 0) AS g
+
+# A million rows stream through an aggregate.
+query II
+SELECT count(*), sum(g) FROM generate_series(1, 1000000) AS g
+----
+1000000 500000500000
+
+query I
+SELECT g * 10 FROM generate_series(1, 2 + 1) AS g ORDER BY 1
+----
+10
+20
+30
+
+query I rowsort
+SELECT g FROM generate_series(1, 10) AS g LIMIT 3
+----
+1
+2
+3
+
+# Beside tables: first in FROM, after a table, and joined with an ON.
+statement ok
+CREATE TABLE gs_t (id INT PRIMARY KEY, name VARCHAR(5))
+
+statement ok
+INSERT INTO gs_t VALUES (1, 'a'), (2, 'b')
+
+query IT
+SELECT g, t.name FROM generate_series(1, 2) AS g, gs_t t WHERE t.id = g ORDER BY g
+----
+1 a
+2 b
+
+query TI
+SELECT t.name, g FROM gs_t t CROSS JOIN generate_series(1, 2) AS g ORDER BY 1, 2
+----
+a 1
+a 2
+b 1
+b 2
+
+query TI
+SELECT t.name, g FROM gs_t t JOIN generate_series(1, 3) AS g ON g > t.id ORDER BY 1, 2
+----
+a 2
+a 3
+b 3
+
+statement error table "g" has 1 columns available but 2 columns specified
+SELECT g FROM generate_series(1, 2) AS g(a, b)
+
+# Not built: a numeric series (Postgres returns numeric), other functions.
+statement error generate_series over .* is not supported
+SELECT g FROM generate_series(1.5, 2) AS g
+
+statement error table function unnest_rows is not supported
+SELECT x FROM unnest_rows(1) AS x
+
+# Not Postgres: this engine caps one call at 100000000 rows (TABLE_FUNCTION_ROWS_MAX)
+# and fails before the first row past it. A call at the cap streams: LIMIT
+# stops it after three rows.
+statement error a call of more than 100000000 rows is not supported
+SELECT count(*) FROM generate_series(1, 100000001)
+
+query I rowsort
+SELECT g FROM generate_series(1, 100000000) AS g LIMIT 3
+----
+1
+2
+3
+
+# --- generate_series reading the FROM items to its left ----------------------
+# Postgres treats a function in FROM as LATERAL, with or without the word. One
+# row per upstream shape (DOOMbench renderer.sql and seeds), on small tables.
+statement ok
+CREATE TABLE lt_settings (id INT PRIMARY KEY, view_w INT, view_h INT)
+
+statement ok
+INSERT INTO lt_settings VALUES (1, 2, 1)
+
+statement ok
+CREATE TABLE lt_rect (id INT PRIMARY KEY, x0 INT, x1 INT, y0 INT, y1 INT)
+
+statement ok
+INSERT INTO lt_rect VALUES (1, 0, 1, 5, 6), (2, 3, 3, 0, 0), (3, 2, 1, 0, 0)
+
+# rays: a comma join after a table.
+query I
+SELECT pc.col FROM lt_settings s, generate_series(0, s.view_w) as pc(col) ORDER BY 1
+----
+0
+1
+2
+
+query I
+WITH cols AS (SELECT pc.col FROM lt_settings s, generate_series(0, s.view_w) as pc(col)) SELECT count(*) FROM cols
+----
+3
+
+# render_3d_frame: CROSS JOIN, two functions over one table.
+query II
+SELECT pc.col, pr.row FROM lt_settings s CROSS JOIN generate_series(0, s.view_w) as pc(col) CROSS JOIN generate_series(0, s.view_h) as pr(row) ORDER BY 1, 2
+----
+0 0
+0 1
+1 0
+1 1
+2 0
+2 1
+
+# minimap: over an aggregate WITH query, bare aliases name the columns.
+query II
+WITH dimensions AS (SELECT max(x1) AS max_x, max(y1) AS max_y FROM lt_rect) SELECT x, y FROM dimensions d CROSS JOIN generate_series(0, d.max_x) as x CROSS JOIN generate_series(0, d.max_y) as y WHERE x + y > 7 ORDER BY 1, 2
+----
+2 6
+3 5
+3 6
+
+# game_view: JOIN LATERAL ... ON TRUE, twice; a start past the stop gives no row.
+query III
+SELECT c.id, px AS px, py AS py FROM lt_rect c JOIN LATERAL generate_series(c.x0, c.x1) AS px ON TRUE JOIN LATERAL generate_series(c.y0, c.y1) AS py ON TRUE ORDER BY 1, 2, 3
+----
+1 0 5
+1 0 6
+1 1 5
+1 1 6
+2 3 0
+
+# screen: a column list on the alias, a negative start.
+query II
+SELECT b.id, gs.y FROM lt_rect b JOIN LATERAL generate_series(-1, b.x1) AS gs(y) ON TRUE WHERE b.id = 2 ORDER BY 2
+----
+2 -1
+2 0
+2 1
+2 2
+2 3
+
+# sprites: the function first, a WITH query after it.
+query II
+WITH art AS (SELECT id AS sy, x0 AS w FROM lt_rect) SELECT a.sy, x % 3 AS sx FROM generate_series(0, 2 * 3) AS x(x), art a WHERE a.sy = x / 3 ORDER BY 1, 2
+----
+1 0
+1 1
+1 2
+2 0
+
+# complex_map grid: comma joins after a WITH query of constants.
+query II
+WITH params AS (SELECT 3::int AS w, 2::int AS h) SELECT x, y FROM params p, generate_series(0, p.w - 1) AS x, generate_series(0, p.h - 1) AS y ORDER BY 1, 2
+----
+0 0
+0 1
+1 0
+1 1
+2 0
+2 1
+
+# complex_map floors.
+query II
+SELECT x, y FROM lt_rect a JOIN LATERAL generate_series(a.x0, a.x1) AS x ON TRUE JOIN LATERAL generate_series(a.y0, a.y1) AS y ON TRUE ORDER BY 1, 2
+----
+0 5
+0 6
+1 5
+1 6
+3 0
+
+# An ON that is not TRUE filters; a table after the function joins as usual.
+query II
+SELECT c.id, g FROM lt_rect c JOIN LATERAL generate_series(c.x0, c.x1) AS g ON g > 0 ORDER BY 1, 2
+----
+1 1
+2 3
+
+query II
+SELECT c.id, g FROM lt_rect c, generate_series(c.x0, c.x1) AS g, lt_settings s WHERE g < s.view_w ORDER BY 1, 2
+----
+1 0
+1 1
+
+# Not built (Postgres pads with NULL), and LATERAL on a subquery stays refused.
+statement error a join to a table function other than an inner or cross join is not supported
+SELECT c.id, g FROM lt_rect c LEFT JOIN LATERAL generate_series(c.x0, c.x1) AS g ON TRUE
+
+statement error LATERAL derived tables not supported
+SELECT c.id, d.v FROM lt_rect c, LATERAL (SELECT c.x0 AS v) AS d
+
+# --- unnest(ARRAY[...]) WITH ORDINALITY ----------------------------------------
+# The sprite seeds' form: an ARRAY literal of strings; the ordinality is int8
+# from 1.
+query TI
+SELECT t.line, t.sy FROM unnest(ARRAY['ab', 'cd', 'e']) WITH ORDINALITY AS t(line, sy) ORDER BY 2
+----
+ab 1
+cd 2
+e 3
+
+query II
+SELECT t.sy::int - 1 AS sy, length(t.line) FROM unnest(ARRAY['.@', '#..']) WITH ORDINALITY AS t(line, sy) ORDER BY 1
+----
+0 2
+1 3
+
+query I
+SELECT count(*) FROM unnest(ARRAY['a', NULL, 'b']) WITH ORDINALITY AS t(line, sy) WHERE line IS NULL
+----
+1
+
+# Names: one column given names the element; a bare alias names it too.
+query TI
+SELECT * FROM unnest(ARRAY['a', 'b']) WITH ORDINALITY AS t(line) ORDER BY 2
+----
+a 1
+b 2
+
+query TI
+SELECT t, ordinality FROM unnest(ARRAY['a', 'b']) WITH ORDINALITY AS t ORDER BY 2
+----
+a 1
+b 2
+
+statement error table "t" has 2 columns available but 3 columns specified
+SELECT * FROM unnest(ARRAY['a', 'b']) WITH ORDINALITY AS t(line, sy, z)
+
+# The sprite shape: unnest in a WITH query, joined to a series, SUBSTRING with
+# computed bounds.
+query IIT
+WITH art AS (SELECT 0 AS sprite_id, t.line, t.sy::int - 1 AS sy FROM unnest(ARRAY['.@', '#.']) WITH ORDINALITY AS t(line, sy)) SELECT a.sprite_id, x, SUBSTRING(a.line FROM (x % 2)+1 FOR 1) AS raw_ch FROM generate_series(0, 2 * 2) AS x(x), art a WHERE a.sy = x / 2 ORDER BY 2
+----
+0 0 .
+0 1 @
+0 2 #
+0 3 .
+
+# Not built: unnest without ORDINALITY, of a non-literal, of numbers.
+statement error unnest without WITH ORDINALITY is not supported
+SELECT * FROM unnest(ARRAY['a', 'b']) AS t(line)
+
+statement error unnest of anything but an ARRAY\[\.\.\.\] literal is not supported
+SELECT * FROM unnest('{a,b}') WITH ORDINALITY AS t(line, sy)
+
+statement error unnest over an ARRAY of .* is not supported
+SELECT * FROM unnest(ARRAY[1, 2]) WITH ORDINALITY AS t(n, sy)
+
+# --- (VALUES ...) AS t(...) in FROM ---------------------------------------------
+# complex_map.sql's areas list. Each column takes one type by the CASE rule.
+query II
+SELECT x1, y1 FROM (VALUES (2, 2, 14, 10), (20, 2, 34, 9)) AS t(x1, y1, x2, y2) ORDER BY 1
+----
+2 2
+20 2
+
+# NOTE: a numeric column here has one scale (the 1 reads as 1.0), where
+# Postgres keeps each value's own scale (it prints 1); the CASE rule has the
+# same difference. `+ 0.5` gives one text in both.
+query RT
+SELECT a + 0.5, b FROM (VALUES (1, 'x'), (2.5, 'yy'), (NULL, NULL)) AS t(a, b) ORDER BY 1
+----
+1.5 x
+3.0 yy
+NULL NULL
+
+query I
+SELECT a FROM (VALUES (1), (3000000000)) AS t(a) ORDER BY 1
+----
+1
+3000000000
+
+query IT
+SELECT column1, column2 FROM (VALUES (1, 'a')) AS t
+----
+1 a
+
+query IT
+SELECT x, column2 FROM (VALUES (1, 'a')) AS t(x)
+----
+1 a
+
+statement error VALUES lists must all be the same length
+SELECT * FROM (VALUES (1, 'a'), (2)) AS t(x)
+
+statement error invalid input syntax for type integer
+SELECT * FROM (VALUES (1), ('a')) AS t(x)
+
+query I
+SELECT * FROM (VALUES ('1'), (2)) AS t(x) ORDER BY 1
+----
+1
+2
+
+statement error table "t" has 2 columns available but 3 columns specified
+SELECT * FROM (VALUES (1, 'a')) AS t(x, y, z)
+
+query II
+WITH areas AS (SELECT * FROM (VALUES (2, 2, 14, 10), (12, 1, 10, 3)) AS t(x1,y1,x2,y2)) SELECT LEAST(x1,x2), GREATEST(y1,y2) FROM areas ORDER BY 1
+----
+2 10
+10 3
+
+query IT
+SELECT g, t.v FROM generate_series(1, 2) AS g, (VALUES (1, 'a'), (2, 'b')) AS t(k, v) WHERE t.k = g ORDER BY 1
+----
+1 a
+2 b
+
+# Not built: clauses on the list itself.
+statement error ORDER BY, LIMIT or OFFSET on a VALUES list in FROM is not supported
+SELECT * FROM (VALUES (1), (2) ORDER BY 1) AS t(x)

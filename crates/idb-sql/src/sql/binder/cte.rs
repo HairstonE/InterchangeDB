@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
-use sqlparser::ast::{GroupByExpr, Ident, Query, SetExpr, SetOperator, SetQuantifier, TableAlias};
+use sqlparser::ast::{
+    GroupByExpr, Ident, Query, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
+};
 
 use super::{
     alias_column_names, plan_contains_any_subquery, Binder, BoundSelect, MAX_DERIVED_DEPTH,
@@ -66,6 +68,19 @@ impl<E: StorageEngine> Binder<E> {
     /// on every exit so one statement's names never reach the next.
     pub(super) fn bind_with_query(&self, mut query: Query) -> Result<LogicalPlan> {
         let with = query.with.take().expect("caller checked `with` is present");
+        // `WITH ... INSERT INTO t SELECT ...` (DB-45): the WITH belongs to the
+        // INSERT's source query, which binds it with its own names.
+        if let SetExpr::Insert(Statement::Insert(insert)) = &mut *query.body {
+            if let Some(source) = insert.source.as_mut().filter(|s| s.with.is_none()) {
+                if !matches!(*source.body, SetExpr::Values(_)) {
+                    source.with = Some(with);
+                    let SetExpr::Insert(Statement::Insert(insert)) = *query.body else {
+                        unreachable!("matched an INSERT above");
+                    };
+                    return self.bind_insert(insert);
+                }
+            }
+        }
         if matches!(*query.body, SetExpr::Insert(_) | SetExpr::Update(_)) {
             return Err(Error::SqlParse(
                 "binder: WITH in front of INSERT / UPDATE / DELETE is not supported".into(),

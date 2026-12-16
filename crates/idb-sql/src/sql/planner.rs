@@ -34,6 +34,7 @@ use crate::sql::optimizer::selectivity::join_selectivity;
 use crate::sql::optimizer::selinger::SelingerPlanner;
 use crate::sql::optimizer::stats::QueryStats;
 use crate::storage::StorageEngine;
+use crate::types::ColumnType;
 
 /// How a `SELECT`'s joins pick their algorithm. The difference between
 /// the rule-based and Selinger planners is *only* this choice — both
@@ -452,6 +453,9 @@ where
     // algorithm — INLJ when the inner is indexed on the key, HashJoin for an
     // equi-key with no usable index (Phase D), else NestedLoopJoin.
     let mut outer_offset = left_schema.columns.len();
+    // The column types of the running join tuple: a hash key part needs the
+    // static type of both its sides (`key_pair`).
+    let mut tuple_types: Vec<ColumnType> = left_schema.columns.iter().map(|c| c.ty).collect();
     // Running output-cardinality estimate — used only in cost mode. Seeded from
     // the left table's base row count. NOTE (P14.13a): ignores narrowing from
     // the left's filter; an over-estimate only biases toward Hash (the safe
@@ -471,19 +475,22 @@ where
         let right_cols = right_schema.columns.len();
         let right_table = join.right_table.clone();
         let join_kind = join.kind;
+        tuple_types.extend(right_schema.columns.iter().map(|c| c.ty));
+        assert_eq!(tuple_types.len(), right_range.end);
+        assert_eq!(outer_offset, right_range.start);
 
-        // Phase C.1: promote a residual equi-predicate connecting the outer to
-        // this right table into the join's ON — only when the join has no
+        // Phase C.1: promote the residual equi-predicates connecting the outer
+        // to this right table into the join's ON — only when the join has no
         // explicit ON (a comma/cross join). A LEFT OUTER join always carries an
-        // ON (binder invariant), so this never fires for one.
+        // ON (binder invariant), so this never fires for one. DB-55: every
+        // such conjunct, not only the first, so they form one composite key.
         let mut on = join.on;
         if on.is_none() {
-            if let Some(pos) = residual.iter().position(|c| {
-                extract_equi_join_keys(c, outer_offset).is_some()
-                    && predicate_touches_range(c, right_range)
-            }) {
-                on = Some(residual.remove(pos));
-            }
+            let (keys, rest): (Vec<Predicate>, Vec<Predicate>) = residual
+                .drain(..)
+                .partition(|c| key_pair(c, outer_offset, &tuple_types).is_some());
+            residual = rest;
+            on = and_all(keys);
         }
 
         // Phase C.2: pull this right table's single-table predicates out of the
@@ -519,23 +526,20 @@ where
 
         let next: PhysOp = match join_kind {
             // LEFT OUTER (H3b): only two algorithms are candidates —
-            // hash-outer (with a residual ON) when a single equi conjunct is
+            // hash-outer (with a residual ON) when equi conjuncts are
             // extractable, else NLJ-outer running the full ON per pair. INLJ
             // and MergeJoin are STRUCTURALLY excluded (never candidates), not
             // guarded at runtime: neither can null-pad. `right_preds` is empty
             // here (R2 gated the pushdown off), so the inner leaf is unfiltered.
             JoinKind::LeftOuter => {
                 let on_pred = on.expect("binder guarantees a LEFT OUTER join carries an ON");
-                let split = split_outer_hash_on(&on_pred, outer_offset);
+                let split = extract_equi_join_keys(&on_pred, outer_offset, &tuple_types);
                 let use_hash = match selection {
                     JoinSelection::Heuristic => split.is_some(),
                     JoinSelection::CostBased { cost_model, stats } => {
                         let inner_card = stats.row_count(right_schema.table_id);
                         let edge_sel = match &split {
-                            Some(((_, inner_col), _)) => join_selectivity(
-                                0,
-                                stats.ndv(right_schema.table_id, *inner_col as u32),
-                            ),
+                            Some(keys) => join_selectivity(0, keys.inner_ndv(stats, &right_schema)),
                             None => 1.0,
                         };
                         // Choose with the pre-join outer cardinality; hash-outer
@@ -569,16 +573,8 @@ where
                     &derived_leaves,
                 );
                 if use_hash {
-                    let ((outer_col, inner_col), residual_on) =
-                        split.expect("hash-outer chosen only when an equi key exists");
-                    PhysOp::HashJoin {
-                        outer: Box::new(current),
-                        inner: Box::new(inner_leaf),
-                        outer_key_col: outer_col,
-                        inner_key_col: inner_col,
-                        kind: JoinKind::LeftOuter,
-                        residual: residual_on,
-                    }
+                    let keys = split.expect("hash-outer chosen only when an equi key exists");
+                    keys.into_hash_join(current, inner_leaf, JoinKind::LeftOuter)
                 } else {
                     PhysOp::NestedLoopJoin {
                         outer: Box::new(current),
@@ -590,134 +586,90 @@ where
             }
             // Phase 11 heuristic + Phase D: INLJ when the inner is indexed on
             // the key, HashJoin for an equi-key without a usable index, else NLJ.
-            JoinKind::Inner => match selection {
-                JoinSelection::Heuristic => {
-                    let inlj = on
-                        .as_ref()
-                        .and_then(|p| try_match_inlj(p, outer_offset, &right_indexes));
-                    if let Some((outer_col, handle)) = inlj {
-                        // INLJ probes the index; its right predicates can't ride the
-                        // probe, so they return to the residual (a Filter on top).
+            JoinKind::Inner => {
+                let keys = on
+                    .as_ref()
+                    .and_then(|p| extract_equi_join_keys(p, outer_offset, &tuple_types));
+                let inlj = on
+                    .as_ref()
+                    .and_then(|p| try_match_inlj(p, outer_offset, &right_indexes));
+                let algorithm = match selection {
+                    JoinSelection::Heuristic => {
+                        if inlj.is_some() {
+                            JoinAlgorithm::IndexNestedLoop
+                        } else if keys.is_some() {
+                            JoinAlgorithm::Hash
+                        } else {
+                            JoinAlgorithm::NestedLoop
+                        }
+                    }
+                    // P14.13a cost-based: cheapest of NLJ / Hash / INLJ, textual
+                    // order preserved. Reads the promoted `on`.
+                    JoinSelection::CostBased { cost_model, stats } => {
+                        let inner_card = stats.row_count(right_schema.table_id);
+                        // NOTE (P14.13a): the outer join key can't be mapped back
+                        // to a (table, col) for its NDV until P14.12, so
+                        // selectivity uses the inner key's NDV only — adequate
+                        // for Hash-vs-NLJ (cardinality-driven).
+                        let edge_sel = match &keys {
+                            Some(keys) => join_selectivity(0, keys.inner_ndv(stats, &right_schema)),
+                            None => 1.0,
+                        };
+                        let algorithm = choose_join_algorithm(
+                            *cost_model,
+                            outer_card,
+                            inner_card,
+                            edge_sel,
+                            keys.is_some(),
+                            inlj.is_some(),
+                        );
+                        outer_card = (outer_card * inner_card * edge_sel).max(1.0);
+                        algorithm
+                    }
+                };
+                match algorithm {
+                    JoinAlgorithm::IndexNestedLoop => {
+                        let (outer_col, handle, rest) =
+                            inlj.expect("INLJ chosen only when available");
+                        // INLJ probes the index; its right predicates and the
+                        // other ON conjuncts can't ride the probe, so they
+                        // return to the residual (a Filter on top).
                         residual.extend(right_preds);
+                        residual.extend(rest);
                         PhysOp::IndexNestedLoopJoin {
                             outer: Box::new(current),
                             inner_table: right_table,
                             inner_index: handle.def.name.clone(),
                             outer_key_cols: vec![outer_col],
                         }
-                    } else if let Some((outer_col, inner_col)) = on
-                        .as_ref()
-                        .and_then(|p| extract_equi_join_keys(p, outer_offset))
-                    {
-                        PhysOp::HashJoin {
-                            outer: Box::new(current),
-                            inner: Box::new(build_right_leaf(
-                                right_preds,
-                                &right_schema,
-                                &right_table,
-                                &right_indexes,
-                                right_range.start,
-                                &derived_leaves,
-                            )),
-                            outer_key_col: outer_col,
-                            inner_key_col: inner_col,
-                            kind: JoinKind::Inner,
-                            residual: None,
-                        }
-                    } else {
-                        PhysOp::NestedLoopJoin {
-                            outer: Box::new(current),
-                            inner: Box::new(build_right_leaf(
-                                right_preds,
-                                &right_schema,
-                                &right_table,
-                                &right_indexes,
-                                right_range.start,
-                                &derived_leaves,
-                            )),
-                            on,
-                            kind: JoinKind::Inner,
-                        }
                     }
-                }
-                // P14.13a cost-based: cheapest of NLJ / Hash / INLJ, textual order
-                // preserved. Now reads the promoted `on` and pushes right predicates.
-                JoinSelection::CostBased { cost_model, stats } => {
-                    let keys = on
-                        .as_ref()
-                        .and_then(|p| extract_equi_join_keys(p, outer_offset));
-                    let inlj = on
-                        .as_ref()
-                        .and_then(|p| try_match_inlj(p, outer_offset, &right_indexes));
-                    let inner_card = stats.row_count(right_schema.table_id);
-                    // NOTE (P14.13a): the outer join key can't be mapped back to a
-                    // (table, col) for its NDV until P14.12, so selectivity uses the
-                    // inner key's NDV only — adequate for Hash-vs-NLJ (cardinality-
-                    // driven).
-                    let inner_ndv = keys
-                        .map(|(_, ic)| stats.ndv(right_schema.table_id, ic as u32))
-                        .unwrap_or(0);
-                    let edge_sel = if keys.is_some() {
-                        join_selectivity(0, inner_ndv)
-                    } else {
-                        1.0
-                    };
-                    let algorithm = choose_join_algorithm(
-                        *cost_model,
-                        outer_card,
-                        inner_card,
-                        edge_sel,
-                        keys.is_some(),
-                        inlj.is_some(),
-                    );
-                    outer_card = (outer_card * inner_card * edge_sel).max(1.0);
-                    match algorithm {
-                        JoinAlgorithm::IndexNestedLoop => {
-                            let (outer_col, handle) =
-                                inlj.expect("INLJ chosen only when available");
-                            residual.extend(right_preds);
-                            PhysOp::IndexNestedLoopJoin {
-                                outer: Box::new(current),
-                                inner_table: right_table,
-                                inner_index: handle.def.name.clone(),
-                                outer_key_cols: vec![outer_col],
-                            }
-                        }
-                        JoinAlgorithm::Hash => {
-                            let (outer_col, inner_col) =
-                                keys.expect("Hash chosen only when equi-keys exist");
-                            PhysOp::HashJoin {
-                                outer: Box::new(current),
-                                inner: Box::new(build_right_leaf(
-                                    right_preds,
-                                    &right_schema,
-                                    &right_table,
-                                    &right_indexes,
-                                    right_range.start,
-                                    &derived_leaves,
-                                )),
-                                outer_key_col: outer_col,
-                                inner_key_col: inner_col,
-                                kind: JoinKind::Inner,
-                                residual: None,
-                            }
-                        }
-                        JoinAlgorithm::NestedLoop => PhysOp::NestedLoopJoin {
-                            outer: Box::new(current),
-                            inner: Box::new(build_right_leaf(
-                                right_preds,
-                                &right_schema,
-                                &right_table,
-                                &right_indexes,
-                                right_range.start,
-                                &derived_leaves,
-                            )),
-                            on,
-                            kind: JoinKind::Inner,
-                        },
+                    JoinAlgorithm::Hash => {
+                        let inner_leaf = build_right_leaf(
+                            right_preds,
+                            &right_schema,
+                            &right_table,
+                            &right_indexes,
+                            right_range.start,
+                            &derived_leaves,
+                        );
+                        keys.expect("Hash chosen only when equi-keys exist")
+                            .into_hash_join(current, inner_leaf, JoinKind::Inner)
                     }
+                    JoinAlgorithm::NestedLoop => PhysOp::NestedLoopJoin {
+                        outer: Box::new(current),
+                        inner: Box::new(build_right_leaf(
+                            right_preds,
+                            &right_schema,
+                            &right_table,
+                            &right_indexes,
+                            right_range.start,
+                            &derived_leaves,
+                        )),
+                        on,
+                        kind: JoinKind::Inner,
+                    },
                 }
-            },
+            }
         };
         outer_offset += right_cols;
         current = next;
@@ -828,54 +780,175 @@ pub(crate) fn apply_select_spine(
     current
 }
 
-/// Extract `(outer_col_global, inner_col_local)` from an equi-join ON
-/// predicate `outer.col = inner.col`. Mirrors `try_match_inlj` but needs
-/// no index — it drives `HashJoin`. `None` for non-equi or composite
-/// predicates (those stay on `NestedLoopJoin`).
-fn extract_equi_join_keys(pred: &Predicate, outer_offset: usize) -> Option<(usize, usize)> {
-    let (l, r) = match pred {
-        Predicate::Compare {
-            op: crate::sql::ir::expr::CompareOp::Eq,
-            left: crate::sql::ir::expr::Expression::Column(l),
-            right: crate::sql::ir::expr::Expression::Column(r),
-        } => (*l, *r),
-        _ => return None,
-    };
-    let (outer_col, inner_col_global) = if l < outer_offset && r >= outer_offset {
-        (l, r)
-    } else if r < outer_offset && l >= outer_offset {
-        (r, l)
-    } else {
-        return None;
-    };
-    Some((outer_col, inner_col_global - outer_offset))
+/// The hash key of an equi-join (DB-55): one part per ON conjunct of the
+/// form `<expr over the outer only> = <expr over the inner only>`, in either
+/// order. `outer` is in outer-tuple coordinates, `inner` in the inner's local
+/// columns; `residual` is every other conjunct (ANDed), in the global
+/// `outer ++ inner` coordinates the operator evaluates it over per candidate
+/// pair. Keys and residual together are the WHOLE ON (R1): nothing is dropped
+/// or hoisted.
+struct JoinKeys {
+    outer: Vec<Expression>,
+    inner: Vec<Expression>,
+    residual: Option<Predicate>,
 }
 
-/// Split a LEFT OUTER join's ON into a single hashable equi conjunct and
-/// the residual (the remaining conjuncts, ANDed) for a hash-outer lowering.
-/// Returns `((outer_col, inner_col_local), residual)` when some conjunct is
-/// a `Column = Column` equi across the outer/inner boundary; `None` when
-/// none is — the caller then lowers NLJ-outer, running the full ON per
-/// pair. The residual keeps global concatenated-tuple coordinates: the
-/// operator evaluates it over `outer ++ inner`, exactly like the NLJ
-/// predicate. R1: the equi conjunct + residual together are the WHOLE ON,
-/// so nothing is dropped or hoisted — the compound ON stays at the join.
-fn split_outer_hash_on(
-    on: &Predicate,
+impl JoinKeys {
+    /// The NDV the cost model reads for the edge: the first key part's when
+    /// it is a plain inner column, else unknown (0, the selectivity
+    /// fallback).
+    fn inner_ndv(&self, stats: &QueryStats, inner_schema: &Schema) -> i64 {
+        match self.inner[0] {
+            Expression::Column(col) => stats.ndv(inner_schema.table_id, col as u32),
+            _ => 0,
+        }
+    }
+
+    fn into_hash_join(self, outer: PhysOp, inner: PhysOp, kind: JoinKind) -> PhysOp {
+        PhysOp::HashJoin {
+            outer: Box::new(outer),
+            inner: Box::new(inner),
+            outer_keys: self.outer,
+            inner_keys: self.inner,
+            kind,
+            residual: self.residual,
+        }
+    }
+}
+
+/// Split a join ON into its hash key parts and the residual. `types` are
+/// the column types of the `outer ++ inner` tuple (so its length is where
+/// the inner ends). `None` when no conjunct is a key part — the join stays a
+/// nested loop running the full ON per pair. A single `Column = Column`
+/// gives the one-column key the hash join always had.
+fn extract_equi_join_keys(
+    pred: &Predicate,
     outer_offset: usize,
-) -> Option<((usize, usize), Option<Predicate>)> {
-    let conjuncts = flatten_conjuncts(on.clone());
-    let pos = conjuncts
-        .iter()
-        .position(|c| extract_equi_join_keys(c, outer_offset).is_some())?;
-    let keys =
-        extract_equi_join_keys(&conjuncts[pos], outer_offset).expect("position just matched");
-    let residual: Vec<Predicate> = conjuncts
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, c)| (i != pos).then_some(c))
-        .collect();
-    Some((keys, and_all(residual)))
+    types: &[ColumnType],
+) -> Option<JoinKeys> {
+    let mut keys = JoinKeys {
+        outer: Vec::new(),
+        inner: Vec::new(),
+        residual: None,
+    };
+    let mut rest = Vec::new();
+    for conjunct in flatten_conjuncts(pred.clone()) {
+        match key_pair(&conjunct, outer_offset, types) {
+            Some((outer, inner)) => {
+                keys.outer.push(outer);
+                keys.inner.push(inner);
+            }
+            None => rest.push(conjunct),
+        }
+    }
+    if keys.outer.is_empty() {
+        return None;
+    }
+    assert_eq!(keys.outer.len(), keys.inner.len());
+    keys.residual = and_all(rest);
+    Some(keys)
+}
+
+/// One hash key part: `(outer expression, inner expression rebased to the
+/// inner's local columns)` when `pred` is `a = b` with one side over outer
+/// columns only and the other over inner columns only (`types.len()` is the
+/// end of the inner). Each side must reference a column, be evaluable on its
+/// own row (`hashable_key_expr`), and have a static type whose pair with the
+/// other side's hashes exactly as `=` compares (`hash_comparable`).
+fn key_pair(
+    pred: &Predicate,
+    outer_offset: usize,
+    types: &[ColumnType],
+) -> Option<(Expression, Expression)> {
+    let Predicate::Compare {
+        op: crate::sql::ir::expr::CompareOp::Eq,
+        left,
+        right,
+    } = pred
+    else {
+        return None;
+    };
+    // `Some(true)`: over the outer only; `Some(false)`: over the inner only.
+    let side = |e: &Expression| -> Option<bool> {
+        if !hashable_key_expr(e) {
+            return None;
+        }
+        let mut cols = Vec::new();
+        columns_in_expr(e, &mut cols);
+        if cols.is_empty() {
+            None
+        } else if cols.iter().all(|&c| c < outer_offset) {
+            Some(true)
+        } else if cols.iter().all(|&c| c >= outer_offset && c < types.len()) {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let (outer, inner) = match (side(left)?, side(right)?) {
+        (true, false) => (left, right),
+        (false, true) => (right, left),
+        _ => return None,
+    };
+    if !hash_comparable(&outer.column_type(types)?, &inner.column_type(types)?) {
+        return None;
+    }
+    Some((
+        outer.clone(),
+        shift_expr(inner.clone(), -(outer_offset as isize)),
+    ))
+}
+
+/// Whether a key side can be computed once per row by a plain compiled
+/// closure. A subquery form or a nested predicate needs the statement's
+/// subquery state, which the key closures do not carry; `nextval` must run
+/// once per pair, as the nested loop runs it. Parameters are literals by plan
+/// time, so an unsubstituted one is refused too.
+fn hashable_key_expr(e: &Expression) -> bool {
+    match e {
+        Expression::Column(_) | Expression::Literal(_) => true,
+        Expression::BinaryOp { left, right, .. } => {
+            hashable_key_expr(left) && hashable_key_expr(right)
+        }
+        Expression::ExtractYear(input)
+        | Expression::Substring { input, .. }
+        | Expression::Cast { input, .. } => hashable_key_expr(input),
+        Expression::Function { id, args } => {
+            *id != crate::sql::ir::function::FunctionId::NextValue
+                && args.iter().all(hashable_key_expr)
+        }
+        Expression::Parameter(_)
+        | Expression::TypedParameter { .. }
+        | Expression::SubqueryResult(_)
+        | Expression::OuterRef { .. }
+        | Expression::CorrelatedScalar { .. }
+        | Expression::Case { .. }
+        | Expression::Predicate(_) => false,
+    }
+}
+
+/// Whether `Value::join_key_normalized` agrees with `Value::compare_sql` for
+/// every pair of values of these two static types, so the hash table finds
+/// exactly the pairs `=` calls equal. Integers and numerics normalize to one
+/// form (`1` = `1.0` = `1.00`); CHAR and VARCHAR are one string domain
+/// (stored unpadded); float8 keys only meet float8 keys (the binder casts the
+/// other side of a mixed float compare, and float8's own `Eq` makes
+/// -0 = 0 and NaN = NaN, as its comparator does). Every other pair of
+/// different types (a date against a timestamp) stays a nested loop.
+fn hash_comparable(a: &ColumnType, b: &ColumnType) -> bool {
+    let exact_number = |t: &ColumnType| {
+        matches!(
+            t,
+            ColumnType::Int32
+                | ColumnType::Int64
+                | ColumnType::Decimal { .. }
+                | ColumnType::Numeric
+        )
+    };
+    let text = |t: &ColumnType| matches!(t, ColumnType::Varchar(_) | ColumnType::Char(_));
+    (exact_number(a) && exact_number(b))
+        || (text(a) && text(b))
+        || std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
 /// Pick the cheapest join algorithm under `cost_model` for one
@@ -917,12 +990,34 @@ fn choose_join_algorithm(
 }
 
 /// Try to lower a join ON predicate into IndexNestedLoopJoin. Recognized
-/// shape: `Column(outer) = Column(inner_col)` where `inner_col` is local
-/// to the right table (i.e. inner_col_tuple - outer_offset == 0 for a
-/// single-column index on the right's first indexed column).
+/// shape: a conjunct `Column(outer) = Column(inner_col)` where the right
+/// table has a single-column index on exactly `inner_col` (local). The first
+/// such conjunct drives the probe; the other conjuncts come back so the
+/// caller keeps them as a residual Filter.
 ///
-/// Returns `(outer_col_idx_in_outer_tuple, IndexHandle)` on match.
+/// Returns `(outer_col_idx_in_outer_tuple, IndexHandle, other conjuncts)`.
 fn try_match_inlj(
+    pred: &Predicate,
+    outer_offset: usize,
+    right_indexes: &[crate::table::IndexHandle],
+) -> Option<(usize, crate::table::IndexHandle, Vec<Predicate>)> {
+    let mut conjuncts = flatten_conjuncts(pred.clone());
+    let (position, outer_col, handle) =
+        conjuncts
+            .iter()
+            .enumerate()
+            .find_map(|(position, conjunct)| {
+                let (outer_col, handle) =
+                    match_inlj_conjunct(conjunct, outer_offset, right_indexes)?;
+                Some((position, outer_col, handle))
+            })?;
+    conjuncts.remove(position);
+    Some((outer_col, handle, conjuncts))
+}
+
+/// One conjunct of `try_match_inlj`: `Column = Column` across the boundary
+/// with a single-column index on the inner column.
+fn match_inlj_conjunct(
     pred: &Predicate,
     outer_offset: usize,
     right_indexes: &[crate::table::IndexHandle],
@@ -1518,13 +1613,6 @@ fn build_left_leaf(
         };
     }
     leaf
-}
-
-/// Whether any column the predicate references falls in `range`.
-fn predicate_touches_range(pred: &Predicate, range: &TableRange) -> bool {
-    let mut cols = Vec::new();
-    referenced_columns(pred, &mut cols);
-    cols.iter().any(|&c| c >= range.start && c < range.end)
 }
 
 /// Shift every column index in an expression by `delta` — negative to

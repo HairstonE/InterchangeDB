@@ -70,6 +70,7 @@ mod goldenscript_bpm;
 mod goldenscript_btree;
 mod goldenscript_lsm;
 mod hash_aggregate_test;
+mod hash_join_keys_test;
 mod hash_join_test;
 mod hermitage_si_test;
 mod index_engine_reopen_test;

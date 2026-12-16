@@ -405,8 +405,12 @@ impl<E: crate::storage::StorageEngine + 'static, L: crate::layout::DataLayout> J
 // HashJoin (P14.5)
 // ===========================================================================
 
+/// One hash key part, compiled: evaluates the key expression on one side's
+/// row.
+pub type KeyFn = Box<dyn Fn(&Tuple) -> Value + Send>;
+
 /// Equi-join via hash table. The `inner` side is fully materialized into
-/// a `HashMap<Value, Vec<Tuple>>` keyed by the inner join column; the
+/// a `HashMap<Vec<Value>, Vec<Tuple>>` keyed by the inner key parts; the
 /// `outer` side is then iterated and each outer row probes the table
 /// once.
 ///
@@ -417,20 +421,38 @@ impl<E: crate::storage::StorageEngine + 'static, L: crate::layout::DataLayout> J
 ///
 /// ## Limitations
 ///
-/// - **Equi-join key required.** The hash key is one `outer.col =
-///   inner.col` conjunct. Extra ON conjuncts ride the `residual` (H3b);
+/// - **Equi-join key required.** The hash key is one or more `outer expr =
+///   inner expr` conjuncts (DB-55; the planner proves each pair of key types
+///   hashes as `=` compares). Extra ON conjuncts ride the `residual` (H3b);
 ///   a fully non-equi ON falls back to `NestedLoopJoin`.
-/// - **Inner and LEFT OUTER** (H3b via `new_left_outer`); no RIGHT/FULL.
-/// - **NULL-skipping.** NULLs in either join column never match
-///   (standard SQL equi-join semantics). The `HashMap` uses `Value`'s
-///   own `Hash` (derived in P13.3) so other types hash deterministically.
-/// - **In-memory only.** Spill-to-disk for oversized inner sides is
-///   Phase 20. Phase 14's harness fits.
+/// - **Inner and LEFT OUTER** (`kind`); no RIGHT/FULL.
+/// - **NULL-skipping.** A NULL in any key part never matches (standard SQL
+///   equi-join semantics). The `HashMap` uses `Value`'s own `Hash` (derived
+///   in P13.3) on the `join_key_normalized` form of each part.
+/// - **In-memory only, no bound on the build side** (as before DB-55).
+///   Spill-to-disk for oversized inner sides is Phase 20.
+///
+/// NOTE (DB-55, when a key expression runs): the nested loop evaluates the
+/// ON only on the pairs it reaches, so a failing key expression (a CAST out
+/// of range) on a row that matches nothing may never run there. This
+/// operator evaluates every key part of every row once — the build side when
+/// the first outer row arrives (an empty outer evaluates no build key), each
+/// outer row's key only when the build side is not empty — and stops at the
+/// first NULL part. Postgres 18 does the same: its hash join on these tables
+/// raises `integer out of range` for an outer row whose CAST fails and that
+/// matches nothing (its default merge join too, even with an empty inner),
+/// and returns 0 rows without error when the inner is empty; only its nested
+/// loop gives rows without the error. So an error appears here only where a
+/// Postgres hash join gives it too.
 pub struct HashJoin {
     schema: Arc<Schema>,
     outer: Box<dyn Executor>,
-    inner_table: std::collections::HashMap<Value, Vec<crate::execution::Tuple>>,
-    outer_key_col: usize,
+    /// The build side until the first outer row arrives; `None` once the
+    /// hash table is built.
+    inner: Option<Box<dyn Executor>>,
+    inner_table: std::collections::HashMap<Vec<Value>, Vec<crate::execution::Tuple>>,
+    outer_keys: Vec<KeyFn>,
+    inner_keys: Vec<KeyFn>,
     kind: JoinKind,
     /// Residual ON predicate (H3b): the compound-ON conjuncts beyond the
     /// hashed equi key (Q13's `o_comment NOT LIKE …`), evaluated per
@@ -449,55 +471,40 @@ pub struct HashJoin {
 }
 
 impl HashJoin {
-    /// Inner equi-join. Drains `inner` immediately to build the hash table.
-    /// `outer_key_col` / `inner_key_col` are the column positions of the
-    /// join keys within each side's tuple.
+    /// Inner equi-join on one column of each side: `outer_key_col` /
+    /// `inner_key_col` are the column positions within each side's tuple.
     pub fn new(
         outer: Box<dyn Executor>,
         inner: Box<dyn Executor>,
         outer_key_col: usize,
         inner_key_col: usize,
     ) -> Result<Self> {
-        Self::build(
+        let column = |col: usize| -> KeyFn { Box::new(move |row: &Tuple| row[col].clone()) };
+        Ok(Self::with_keys(
             outer,
             inner,
-            outer_key_col,
-            inner_key_col,
+            vec![column(outer_key_col)],
+            vec![column(inner_key_col)],
             JoinKind::Inner,
             None,
-        )
+        ))
     }
 
-    /// LEFT OUTER equi-join (H3b) with an optional `residual` ON. The hash
-    /// key is the equi conjunct; `residual` is the rest of a compound ON
-    /// (Q13's `NOT LIKE`), checked per candidate pair. An outer row whose
-    /// candidates all fail the residual — or which has no candidate at all,
-    /// including a NULL key — emits padded with NULLs.
-    pub fn new_left_outer(
+    /// Equi-join on key parts `outer_keys[i] = inner_keys[i]`, of `kind`,
+    /// with an optional `residual` ON checked per candidate pair. Under
+    /// LEFT OUTER, an outer row whose candidates all fail the residual — or
+    /// which has no candidate at all, including a NULL key part — emits
+    /// padded with NULLs. The build side is drained on the first `next()`.
+    pub fn with_keys(
         outer: Box<dyn Executor>,
         inner: Box<dyn Executor>,
-        outer_key_col: usize,
-        inner_key_col: usize,
-        residual: Option<JoinPredicate>,
-    ) -> Result<Self> {
-        Self::build(
-            outer,
-            inner,
-            outer_key_col,
-            inner_key_col,
-            JoinKind::LeftOuter,
-            residual,
-        )
-    }
-
-    fn build(
-        outer: Box<dyn Executor>,
-        mut inner: Box<dyn Executor>,
-        outer_key_col: usize,
-        inner_key_col: usize,
+        outer_keys: Vec<KeyFn>,
+        inner_keys: Vec<KeyFn>,
         kind: JoinKind,
         residual: Option<JoinPredicate>,
-    ) -> Result<Self> {
+    ) -> Self {
+        assert!(!outer_keys.is_empty(), "a hash join needs a key");
+        assert_eq!(outer_keys.len(), inner_keys.len());
         let right_width = inner.schema().columns.len();
         let right_nullable = matches!(kind, JoinKind::LeftOuter);
         let schema = Arc::new(concat_schemas(
@@ -505,25 +512,13 @@ impl HashJoin {
             inner.schema(),
             right_nullable,
         ));
-        let mut inner_table: std::collections::HashMap<Value, Vec<crate::execution::Tuple>> =
-            std::collections::HashMap::new();
-        while let Some(row) = inner.next()? {
-            if matches!(row[inner_key_col], Value::Null) {
-                // SQL equi-join: NULL never matches.
-                continue;
-            }
-            // Canonical key form: hash-table equality must agree with
-            // `Value::compare_sql` (Int32(5) joins Int64(5), 5 joins 5.00)
-            // or the same query returns different rows under HashJoin than
-            // under NestedLoopJoin — strategy inequivalence (E11).
-            let key = row[inner_key_col].join_key_normalized();
-            inner_table.entry(key).or_default().push(row);
-        }
-        Ok(Self {
+        Self {
             schema,
             outer,
-            inner_table,
-            outer_key_col,
+            inner: Some(inner),
+            inner_table: std::collections::HashMap::new(),
+            outer_keys,
+            inner_keys,
             kind,
             residual,
             right_width,
@@ -531,8 +526,39 @@ impl HashJoin {
             matches_for_current: Vec::new(),
             match_cursor: 0,
             emitted_current: false,
-        })
+        }
     }
+
+    /// Drain the build side into the hash table, skipping rows with a NULL
+    /// key part (SQL equi-join: NULL never matches).
+    fn build_table(&mut self, mut inner: Box<dyn Executor>) -> Result<()> {
+        assert!(self.inner_table.is_empty());
+        while let Some(row) = inner.next()? {
+            if let Some(key) = join_key(&self.inner_keys, &row) {
+                self.inner_table.entry(key).or_default().push(row);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The hash key of `row`: each part evaluated in order and put in the
+/// canonical form whose equality agrees with `Value::compare_sql` (Int32(5)
+/// joins Int64(5), 5 joins 5.00) — or the same query returns different rows
+/// under HashJoin than under NestedLoopJoin (strategy inequivalence, E11).
+/// `None` at the first NULL part: the row matches nothing, and the later
+/// parts are not evaluated (as in Postgres).
+fn join_key(keys: &[KeyFn], row: &Tuple) -> Option<Vec<Value>> {
+    let mut key = Vec::with_capacity(keys.len());
+    for part in keys {
+        let value = part(row);
+        if matches!(value, Value::Null) {
+            return None;
+        }
+        key.push(value.join_key_normalized());
+    }
+    assert_eq!(key.len(), keys.len());
+    Some(key)
 }
 
 impl Executor for HashJoin {
@@ -540,7 +566,7 @@ impl Executor for HashJoin {
         loop {
             // Emit the next surviving pair for the current outer row. A
             // candidate survives iff the residual ON (if any) holds — the
-            // hash key already matched the equi conjunct.
+            // hash key already matched the equi conjuncts.
             if self.current_outer.is_some() {
                 while self.match_cursor < self.matches_for_current.len() {
                     let idx = self.match_cursor;
@@ -574,15 +600,20 @@ impl Executor for HashJoin {
                 Some(r) => r,
                 None => return Ok(None),
             };
-            let key = &row[self.outer_key_col];
-            self.matches_for_current = if matches!(key, Value::Null) {
-                // NULL key never matches; a LEFT OUTER row still pads (the
-                // empty candidate set flows through the pad path above).
+            if let Some(inner) = self.inner.take() {
+                self.build_table(inner)?;
+            }
+            // An empty build side matches nothing, so the outer key is not
+            // evaluated (see the NOTE on the struct); a NULL key part matches
+            // nothing either. A LEFT OUTER row still pads (the empty
+            // candidate set flows through the pad path above).
+            self.matches_for_current = if self.inner_table.is_empty() {
                 Vec::new()
             } else {
                 // Probe with the same canonical form the build side used.
-                let key = key.join_key_normalized();
-                self.inner_table.get(&key).cloned().unwrap_or_default()
+                join_key(&self.outer_keys, &row)
+                    .and_then(|key| self.inner_table.get(&key).cloned())
+                    .unwrap_or_default()
             };
             self.match_cursor = 0;
             self.emitted_current = false;
@@ -601,10 +632,10 @@ impl Executor for HashJoin {
             JoinKind::LeftOuter => "left_outer, ",
         };
         let mut out = format!(
-            "{}HashJoin({}outer_key={}, build_size={})\n",
+            "{}HashJoin({}key_parts={}, build_size={})\n",
             pad,
             marker,
-            self.outer_key_col,
+            self.outer_keys.len(),
             self.inner_table.len()
         );
         out.push_str(&self.outer.explain(indent + 1));

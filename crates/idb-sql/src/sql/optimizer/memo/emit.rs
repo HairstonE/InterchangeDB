@@ -384,8 +384,12 @@ impl EmitContext<'_> {
         let join = PhysOp::HashJoin {
             outer: Box::new(outer_op),
             inner: Box::new(inner_op),
-            outer_key_col: self.node_coord(outer_col_global, node_start),
-            inner_key_col: self.node_coord(inner_col_global, node_start + outer_width),
+            outer_keys: vec![Expression::Column(
+                self.node_coord(outer_col_global, node_start),
+            )],
+            inner_keys: vec![Expression::Column(
+                self.node_coord(inner_col_global, node_start + outer_width),
+            )],
             // Memo cores are Inner-only (normalize D8-bails on outer joins).
             kind: JoinKind::Inner,
             residual: None,

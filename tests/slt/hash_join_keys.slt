@@ -1,0 +1,264 @@
+# Hash joins on several keys and on expression keys (DB-55).
+# Golden path 3, and path 2: `hash_join_keys_test.rs` runs this file under
+# every planner and both execution models, and pins the plans.
+#
+# An ON (or a WHERE) whose conjuncts include `<expr over one side> = <expr
+# over the other>` joins by a hash table keyed on all such conjuncts; the
+# other conjuncts are checked per candidate pair. Every expected value below
+# was produced by PostgreSQL 18.6 on TEMP tables with the same rows
+# (`psql -At`, rechecked statement by statement with the corpus' psycopg
+# checker); a psql NULL (an empty cell) is written NULL here.
+#
+# Data:
+#   l: (1,1,1) (2,1,2) (3,2,1) (4,NULL,1) (5,1,NULL) (6,1,1) (7,3,3)  (id, a, b)
+#   r: (10,1,1) (11,1,1) (12,1,2) (13,NULL,1) (14,2,NULL) (15,4,4)
+
+statement ok
+CREATE TABLE l (id INT PRIMARY KEY, a INT, b INT)
+
+statement ok
+CREATE TABLE r (id INT PRIMARY KEY, a INT, b INT)
+
+statement ok
+INSERT INTO l VALUES (1,1,1), (2,1,2), (3,2,1), (4,NULL,1), (5,1,NULL), (6,1,1), (7,3,3)
+
+statement ok
+INSERT INTO r VALUES (10,1,1), (11,1,1), (12,1,2), (13,NULL,1), (14,2,NULL), (15,4,4)
+
+# Two keys. Duplicates on both sides multiply (l 1 and 6 share a key, r 10 and
+# 11 share it: four rows); a NULL in either key part, on either side, matches
+# nothing (l 4, l 5, r 13, r 14).
+query II
+SELECT l.id, r.id FROM l JOIN r ON l.a = r.a AND l.b = r.b ORDER BY 1, 2
+----
+1 10
+1 11
+2 12
+6 10
+6 11
+
+query I
+SELECT count(*) FROM l JOIN r ON l.a = r.a AND l.b = r.b
+----
+5
+
+# The same keys written in the other order and with the sides swapped.
+query II
+SELECT l.id, r.id FROM l JOIN r ON r.b = l.b AND l.a = r.a ORDER BY 1, 2
+----
+1 10
+1 11
+2 12
+6 10
+6 11
+
+# A key beside a residual condition that is not an equality.
+query II
+SELECT l.id, r.id FROM l JOIN r ON l.a = r.a AND l.b < r.b ORDER BY 1, 2
+----
+1 12
+6 12
+
+# Two keys beside a residual over both sides.
+query II
+SELECT l.id, r.id FROM l JOIN r ON l.a = r.a AND l.b = r.b AND l.id + r.id > 16 ORDER BY 1, 2
+----
+6 11
+
+# The keys come from the WHERE of a comma join; `r.id <> 11` stays a filter.
+query II
+SELECT l.id, r.id FROM l, r WHERE l.b = r.b AND l.a = r.a AND r.id <> 11 ORDER BY 1, 2
+----
+1 10
+2 12
+6 10
+
+# Expression keys: arithmetic on both sides.
+query II
+SELECT l.id, r.id FROM l JOIN r ON l.a + 1 = r.b AND l.b * 2 = r.a + 1 ORDER BY 1, 2
+----
+1 12
+6 12
+
+# LEFT JOIN on two keys: every unmatched left row, NULL keys included, pads.
+query II
+SELECT l.id, r.id FROM l LEFT JOIN r ON l.a = r.a AND l.b = r.b ORDER BY 1, 2
+----
+1 10
+1 11
+2 12
+3 NULL
+4 NULL
+5 NULL
+6 10
+6 11
+7 NULL
+
+# LEFT JOIN on two keys with a residual on the right side: the residual gates
+# the match (r 10 fails it), it does not filter the left rows.
+query II
+SELECT l.id, r.id FROM l LEFT JOIN r ON l.a = r.a AND l.b = r.b AND r.id > 10 ORDER BY 1, 2
+----
+1 11
+2 12
+3 NULL
+4 NULL
+5 NULL
+6 11
+7 NULL
+
+# No equality: stays a nested loop.
+query II
+SELECT l.id, r.id FROM l JOIN r ON l.a < r.a AND l.b <= r.b ORDER BY 1, 2
+----
+1 15
+2 15
+3 15
+6 15
+7 15
+
+# The raytrace join of DOOMbench's `visible_tiles`: CAST keys over float8
+# (CAST rounds half to even: 2.5 -> 2, 3.5 -> 4; -0.4 -> 0).
+#   rt: (1,1.2,1.7) (2,2.5,1.4) (3,-0.4,0.3) (4,NULL,1.0) (5,3.49,3.5) (6,9,9)
+#   m:  (1,2,'#') (2,1,'.') (0,0,'#') (3,4,'#') (1,1,'x') (3,4,'y')
+
+statement ok
+CREATE TABLE rt (id INT PRIMARY KEY, fx DOUBLE PRECISION, fy DOUBLE PRECISION)
+
+statement ok
+CREATE TABLE m (x INT, y INT, tile VARCHAR(1))
+
+statement ok
+INSERT INTO rt VALUES (1,1.2,1.7), (2,2.5,1.4), (3,-0.4,0.3), (4,NULL,1.0), (5,3.49,3.5), (6,9.0,9.0)
+
+statement ok
+INSERT INTO m VALUES (1,2,'#'), (2,1,'.'), (0,0,'#'), (3,4,'#'), (1,1,'x'), (3,4,'y')
+
+query IT
+SELECT rt.id, m.tile FROM rt JOIN m ON m.x = CAST(rt.fx AS INT) AND m.y = CAST(rt.fy AS INT) ORDER BY 1, 2
+----
+1 #
+2 .
+3 #
+5 #
+5 y
+
+query IT
+SELECT rt.id, m.tile FROM rt LEFT JOIN m ON m.x = CAST(rt.fx AS INT) AND m.y = CAST(rt.fy AS INT) ORDER BY 1, 2
+----
+1 #
+2 .
+3 #
+4 NULL
+5 #
+5 y
+6 NULL
+
+# Mixed number types per key part: int = bigint, numeric = int, and
+# float8 = numeric (a float8 comparison: the numeric side becomes float8).
+# 1 equals 1.00 equals 1.000; 2.50 never equals the integer 2; 0.0 equals
+# 0.000; a bigint past the int range matches nothing.
+#   x: (1,1,1.00,1.5) (2,2,2.50,0.0) (3,3,3,0.0) (4,4,4.00,2.0)   (id, p, q, r)
+#   y: (10,1,1,1.500) (11,2,2,0.000) (12,3,3,0.000) (13,5000000000,1,1.5) (14,4,4,2)
+
+statement ok
+CREATE TABLE x (id INT PRIMARY KEY, p INT, q NUMERIC(10,2), r DOUBLE PRECISION)
+
+statement ok
+CREATE TABLE y (id INT PRIMARY KEY, p BIGINT, q INT, r NUMERIC(10,3))
+
+statement ok
+INSERT INTO x VALUES (1,1,1.00,1.5), (2,2,2.50,0.0), (3,3,3,0.0), (4,4,4.00,2.0)
+
+statement ok
+INSERT INTO y VALUES (10,1,1,1.500), (11,2,2,0.000), (12,3,3,0.000), (13,5000000000,1,1.5), (14,4,4,2)
+
+query II
+SELECT x.id, y.id FROM x JOIN y ON x.p = y.p AND x.q = y.q AND x.r = y.r ORDER BY 1, 2
+----
+1 10
+3 12
+4 14
+
+# float8 keys: -0 equals 0 and NaN equals NaN (Postgres' float8 `=`).
+
+statement ok
+CREATE TABLE fa (id INT PRIMARY KEY, f DOUBLE PRECISION)
+
+statement ok
+CREATE TABLE fb (id INT PRIMARY KEY, f DOUBLE PRECISION)
+
+statement ok
+INSERT INTO fa VALUES (1, CAST('NaN' AS DOUBLE PRECISION)), (2, CAST('-0' AS DOUBLE PRECISION)), (3, CAST('1e300' AS DOUBLE PRECISION)), (4, 1.0)
+
+statement ok
+INSERT INTO fb VALUES (1, CAST('NaN' AS DOUBLE PRECISION)), (2, 0.0), (3, CAST('1e300' AS DOUBLE PRECISION)), (4, CAST('NaN' AS DOUBLE PRECISION))
+
+query II
+SELECT fa.id, fb.id FROM fa JOIN fb ON fa.id = fb.id AND fa.f = fb.f ORDER BY 1, 2
+----
+1 1
+2 2
+3 3
+
+# Text keys: CHAR(n) against VARCHAR and against CHAR(m).
+# NOTE: a CHAR value inserted WITH trailing spaces ('ab   ') does not equal
+# 'ab' in this engine under any join (the nested loop included), while
+# Postgres ignores CHAR padding; that is a CHAR storage gap outside the hash
+# join, so the rows here carry no padding.
+
+statement ok
+CREATE TABLE ca (id INT PRIMARY KEY, c CHAR(5))
+
+statement ok
+CREATE TABLE vb (id INT PRIMARY KEY, v VARCHAR(10), c3 CHAR(3))
+
+statement ok
+INSERT INTO ca VALUES (1,'ab'), (2,'ab'), (3,'cd')
+
+statement ok
+INSERT INTO vb VALUES (1,'ab','ab'), (2,'ab','ab'), (3,'cd','x')
+
+query II
+SELECT ca.id, vb.id FROM ca JOIN vb ON ca.id = vb.id AND ca.c = vb.v ORDER BY 1, 2
+----
+1 1
+2 2
+3 3
+
+query II
+SELECT ca.id, vb.id FROM ca JOIN vb ON ca.c = vb.c3 ORDER BY 1, 2
+----
+1 1
+1 2
+2 1
+2 2
+
+# A key expression that fails (CAST out of range) on a row that matches
+# nothing: the hash join computes each row's key once, so the error is raised,
+# as in Postgres (its hash join and its default merge join both raise it).
+# With an empty side the other side's keys are never computed: no error, as
+# in a Postgres hash join (its merge join would still raise it for an empty
+# inner).
+
+statement ok
+CREATE TABLE rtbad (id INT PRIMARY KEY, fx DOUBLE PRECISION, fy DOUBLE PRECISION)
+
+statement ok
+CREATE TABLE m0 (x INT, y INT, tile VARCHAR(1))
+
+statement ok
+INSERT INTO rtbad VALUES (1,1.0,2.0), (2,1e12,1.0)
+
+statement error integer out of range
+SELECT rtbad.id, m.tile FROM rtbad JOIN m ON m.x = CAST(rtbad.fx AS INT) AND m.y = CAST(rtbad.fy AS INT) ORDER BY 1
+
+query I
+SELECT count(*) FROM rtbad JOIN m0 ON m0.x = CAST(rtbad.fx AS INT) AND m0.y = CAST(rtbad.fy AS INT)
+----
+0
+
+query I
+SELECT count(*) FROM m0 JOIN rtbad ON m0.x = CAST(rtbad.fx AS INT) AND m0.y = CAST(rtbad.fy AS INT)
+----
+0

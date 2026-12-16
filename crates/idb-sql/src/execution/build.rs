@@ -17,13 +17,13 @@ use crate::common::{Error, Result};
 use crate::execution::operators::recursive_union::{StepSource, WorkSlot};
 use crate::execution::{
     AggregateFn, Compute, Delete, DerivedScan, Executor, Filter, HashAggregate, HashJoin,
-    IndexNestedLoopJoin, IndexScan, Insert, JoinPredicate, Limit, MergeJoin, NestedLoopJoin,
+    IndexNestedLoopJoin, IndexScan, Insert, JoinPredicate, KeyFn, Limit, MergeJoin, NestedLoopJoin,
     OneRow, PkLookup, Projection, RecursiveUnion, SeqScan, SetExpr, Sort, SortDir, Tuple, Update,
     WorkTableScan,
 };
 use crate::layout::RowLayout;
 use crate::sql::ir::expr::{
-    contains_correlated, new_correlated_fault, CorrelatedEvaluator, InSubquerySet,
+    contains_correlated, new_correlated_fault, CorrelatedEvaluator, Expression, InSubquerySet,
 };
 use crate::sql::ir::logical::{AggregateSpec, JoinKind, OrderDir};
 use crate::sql::ir::physical::PhysOp;
@@ -220,44 +220,35 @@ where
         PhysOp::HashJoin {
             outer,
             inner,
-            outer_key_col,
-            inner_key_col,
+            outer_keys,
+            inner_keys,
             kind,
             residual,
         } => {
             let outer_ex = build_executor(outer, engine, catalog)?;
             let inner_ex = build_executor(inner, engine, catalog)?;
-            match kind {
-                JoinKind::Inner => Ok(Box::new(HashJoin::new(
-                    outer_ex,
-                    inner_ex,
-                    *outer_key_col,
-                    *inner_key_col,
-                )?)),
-                JoinKind::LeftOuter => {
-                    // Compile the residual ON (compound-ON conjuncts beyond
-                    // the hashed equi key) over the concatenated pair, same
-                    // coordinates as the NLJ predicate above.
-                    let residual_fn: Option<JoinPredicate> = match residual {
-                        Some(p) => {
-                            let f = p.clone().compile();
-                            Some(Box::new(move |outer: &Tuple, inner: &Tuple| {
-                                let mut combined = outer.clone();
-                                combined.extend_from_slice(inner);
-                                f(&combined)
-                            }))
-                        }
-                        None => None,
-                    };
-                    Ok(Box::new(HashJoin::new_left_outer(
-                        outer_ex,
-                        inner_ex,
-                        *outer_key_col,
-                        *inner_key_col,
-                        residual_fn,
-                    )?))
-                }
-            }
+            let compile_keys = |keys: &[Expression]| -> Vec<KeyFn> {
+                keys.iter().map(|k| k.clone().compile()).collect()
+            };
+            // Compile the residual ON (compound-ON conjuncts beyond the
+            // hashed key) over the concatenated pair, same coordinates as the
+            // NLJ predicate above.
+            let residual_fn: Option<JoinPredicate> = residual.as_ref().map(|p| {
+                let f = p.clone().compile();
+                Box::new(move |outer: &Tuple, inner: &Tuple| {
+                    let mut combined = outer.clone();
+                    combined.extend_from_slice(inner);
+                    f(&combined)
+                }) as JoinPredicate
+            });
+            Ok(Box::new(HashJoin::with_keys(
+                outer_ex,
+                inner_ex,
+                compile_keys(outer_keys),
+                compile_keys(inner_keys),
+                *kind,
+                residual_fn,
+            )))
         }
         PhysOp::MergeJoin {
             left,

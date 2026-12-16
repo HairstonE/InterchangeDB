@@ -204,8 +204,8 @@ fn all_strategies_and_models_return_identical_rows_on_mixed_int_keys() {
             PhysOp::HashJoin {
                 outer: seq("a"),
                 inner: seq("b"),
-                outer_key_col: 1,
-                inner_key_col: 1,
+                outer_keys: vec![Expression::Column(1)],
+                inner_keys: vec![Expression::Column(1)],
                 kind: JoinKind::Inner,
                 residual: None,
             },
@@ -290,8 +290,8 @@ fn outer_nlj_and_hash_agree_on_compound_on() {
     let hash_outer = PhysOp::HashJoin {
         outer: seq("a"),
         inner: seq("b"),
-        outer_key_col: 1,
-        inner_key_col: 1,
+        outer_keys: vec![Expression::Column(1)],
+        inner_keys: vec![Expression::Column(1)],
         kind: JoinKind::LeftOuter,
         residual: Some(residual()),
     };

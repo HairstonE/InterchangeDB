@@ -39,7 +39,7 @@ pub use operators::hash_aggregate::{AggregateFn, HashAggregate};
 pub use operators::index_scan::IndexScan;
 pub use operators::insert::Insert;
 pub use operators::join::{
-    HashJoin, IndexNestedLoopJoin, JoinPredicate, JoinStrategy, MergeJoin, NestedLoopJoin,
+    HashJoin, IndexNestedLoopJoin, JoinPredicate, JoinStrategy, KeyFn, MergeJoin, NestedLoopJoin,
 };
 pub use operators::limit::Limit;
 pub use operators::one_row::OneRow;

@@ -112,8 +112,11 @@ pub enum PhysOp {
         outer_key_cols: Vec<usize>,
     },
 
-    /// Hash equi-join: build a hash table on `inner` keyed by `inner_key_col`,
-    /// probe with `outer_key_col`. NULL keys never match (SQL equi-join).
+    /// Hash equi-join: build a hash table on `inner` keyed by `inner_keys`
+    /// (expressions over the inner's local columns), probe with `outer_keys`
+    /// (over the outer tuple); part `i` of one matches part `i` of the other
+    /// (DB-55: several parts, and expressions, not only one column). A key
+    /// with a NULL part never matches (SQL equi-join).
     /// `kind` selects inner vs `LEFT OUTER` (H3b). `residual` is the rest of
     /// a compound ON after the hashed equi conjunct is removed (Q13's
     /// `o_comment NOT LIKE …`) — evaluated per candidate pair over the
@@ -123,8 +126,8 @@ pub enum PhysOp {
     HashJoin {
         outer: Box<PhysOp>,
         inner: Box<PhysOp>,
-        outer_key_col: usize,
-        inner_key_col: usize,
+        outer_keys: Vec<Expression>,
+        inner_keys: Vec<Expression>,
         kind: JoinKind,
         residual: Option<Predicate>,
     },
@@ -310,19 +313,39 @@ impl PhysOp {
             PhysOp::HashJoin {
                 outer,
                 inner,
-                outer_key_col,
-                inner_key_col,
+                outer_keys,
+                inner_keys,
                 kind,
                 ..
             } => {
                 // Inner rendering byte-unchanged (golden stability); outer
-                // prepends a `left_outer` marker before the keys.
+                // prepends a `left_outer` marker before the keys. A one-column
+                // key keeps its original form; a composite or expression key
+                // lists its parts (DB-55).
                 let marker = match kind {
                     JoinKind::Inner => "",
                     JoinKind::LeftOuter => "left_outer, ",
                 };
+                let keys = match (outer_keys.as_slice(), inner_keys.as_slice()) {
+                    ([Expression::Column(outer_key)], [Expression::Column(inner_key)]) => {
+                        format!("outer_key={outer_key}, inner_key={inner_key}")
+                    }
+                    _ => {
+                        let list = |keys: &[Expression]| {
+                            keys.iter()
+                                .map(|k| k.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        format!(
+                            "outer_keys=[{}], inner_keys=[{}]",
+                            list(outer_keys),
+                            list(inner_keys)
+                        )
+                    }
+                };
                 format!(
-                    "{pad}HashJoin({marker}outer_key={outer_key_col}, inner_key={inner_key_col})\n{}{}",
+                    "{pad}HashJoin({marker}{keys})\n{}{}",
                     outer.explain(indent + 1),
                     inner.explain(indent + 1)
                 )

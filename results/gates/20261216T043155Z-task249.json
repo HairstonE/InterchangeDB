@@ -1,0 +1,196 @@
+{
+  "task": 249,
+  "message": "DB-44: sqlparser 0.50 to 0.55 so that all upstream DOOMbench statements parse",
+  "parent": "bf3ad1068df47baad2c57df550e2ec4f271dc7ee",
+  "tier": "code",
+  "changed_paths": [
+    "Cargo.toml",
+    "crates/idb-sql/Cargo.toml",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/binder/cte.rs",
+    "crates/idb-sql/src/sql/frontend.rs",
+    "pgserver/Cargo.toml",
+    "pgserver/src/convert.rs",
+    "tests/it/doombench_upstream_parse_test.rs",
+    "tests/slt/drop_truncate.slt",
+    "tests/slt/unread_clauses.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 121.0,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 88.5,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 2369.1,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1509.9,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 182.9,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 4273.9,
+  "started_at": "2026-12-16T04:31:55Z",
+  "finished_at": "2026-12-16T05:43:09Z",
+  "diff_stat": {
+    "files": 10,
+    "insertions": 427,
+    "deletions": 108
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-16T04:31:15+00:00",
+      "to": "2026-12-16T05:43:09+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 30,
+          "output": 9652,
+          "cache_write_5m": 0,
+          "cache_write_1h": 102946,
+          "cache_read": 3591213,
+          "responses": 11,
+          "usd": 2.7516986
+        },
+        "claude-opus-5-5": {
+          "input": 250,
+          "output": 87814,
+          "cache_write_5m": 974395,
+          "cache_write_1h": 0,
+          "cache_read": 26157863,
+          "responses": 120,
+          "usd": 11.860827600000002
+        }
+      },
+      "usd": 14.612526200000001
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 28,
+          "output": 12683,
+          "cache_write_5m": 50363,
+          "cache_write_1h": 0,
+          "cache_read": 533336,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.6122542
+        }
+      },
+      "usd": 0.6122542,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 15.224780400000002,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "major",
+        "file": "tests/slt/unread_clauses.slt",
+        "line": 270,
+        "summary": "Two refusals the diff adds to refuse_unread_clauses, \"ORDER BY ALL\" and \"FROM without SELECT\" (SelectFlavor::FromFirstNoSelect), get no row in unread_clauses.slt, although the Done-when line asks for a row for each new refusal.",
+        "failure_scenario": "A client sends `SELECT v FROM a ORDER BY ALL` or `FROM a` through SQL. With sqlparser 0.55 on GenericDialect, both appear to parse; I recall this from the 0.55 dialect flags and could not check it in this snapshot. If they parse, the only thing stopping a silent wrong answer is the new flag in refuse_unread_clauses. For ORDER BY ALL, order_keys() returns no keys, so if the flag is ever lost the ORDER BY is dropped and rows come back unsorted. No test pins either refusal, so a later edit could remove one without any test failing. Add `statement error ORDER BY ALL is not supported` and `statement error FROM without SELECT is not supported` rows, or record in the task that the forms do not parse under GenericDialect."
+      },
+      {
+        "severity": "note",
+        "file": "pgserver/src/convert.rs",
+        "line": 162,
+        "summary": "transaction_command maps any StartTransaction with no modes and no modifier to Begin, even when the 0.55 fields statements / exception_statements / has_end_keyword (a BEGIN ... END block) are set; only the binder refuses those blocks.",
+        "failure_scenario": "Only reachable if a dialect fills these fields, which happens for BigQuery/MsSql-style blocks. With the GenericDialect used here, BEGIN always parses with an empty statement list, so this cannot happen today. If the dialect or the sqlparser version changes, the server would answer `BEGIN; ...; END` blocks as a plain BEGIN and drop the body statements without an error."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/frontend.rs",
+        "line": 23,
+        "summary": "Raising RECURSION_LIMIT to 58 lets parenthesis nests up to 55 deep reach the binder, which recurses over them. The stack was measured only for the parser, not for the binder on a 2 MiB tokio worker thread.",
+        "failure_scenario": "A client sends an expression with 50 to 55 levels of nested parentheses over pgwire. The parser accepts it, then bind_expression and the compiler recurse per level on a worker thread with a smaller stack than the test main thread. This is unverified and is likely still within the stack limit: 47 levels already worked before the change."
+      }
+    ],
+    "droid_file": "results/droid/20261216T043156Z-task249-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.7633432000000001,
+    "input_tokens": 28,
+    "output_tokens": 12683
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      249
+    ],
+    "tested_tree": "6254845b884007b672e2afbd9c0c12bd76e68d3f",
+    "position": 1
+  }
+}

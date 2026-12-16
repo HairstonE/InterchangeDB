@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use sqlparser::ast::{GroupByExpr, Ident, Query, SetExpr, SetOperator, SetQuantifier, TableAlias};
 
-use super::{plan_contains_any_subquery, Binder, BoundSelect, MAX_DERIVED_DEPTH};
+use super::{
+    alias_column_names, plan_contains_any_subquery, Binder, BoundSelect, MAX_DERIVED_DEPTH,
+};
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
 use crate::sql::ir::expr::Expression;
@@ -105,7 +107,7 @@ impl<E: StorageEngine> Binder<E> {
             }
             state.defs.push(CteDef {
                 name,
-                columns: cte.alias.columns,
+                columns: alias_column_names(&cte.alias.columns)?,
                 recursive: with.recursive
                     && matches!(*cte.query.body, SetExpr::SetOperation { .. }),
                 query: *cte.query,
@@ -188,7 +190,11 @@ impl<E: StorageEngine> Binder<E> {
                         a.name.value
                     )));
                 }
-                rename_columns(&mut columns, &a.columns, &a.name.value)?;
+                rename_columns(
+                    &mut columns,
+                    &alias_column_names(&a.columns)?,
+                    &a.name.value,
+                )?;
                 a.name.value.clone()
             }
             None => owner,

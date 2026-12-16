@@ -162,7 +162,11 @@ pub fn transaction_command(statement: &Statement) -> Option<TransactionCommand> 
         Statement::StartTransaction {
             modes, modifier, ..
         } if modes.is_empty() && modifier.is_none() => Some(TransactionCommand::Begin),
-        Statement::Commit { chain: false }
+        Statement::Commit {
+            chain: false,
+            end: _,
+            modifier: None,
+        }
         | Statement::Rollback {
             chain: false,
             savepoint: None,
@@ -232,7 +236,7 @@ fn split_statements(sql: &str) -> Result<Vec<&str>, String> {
             continue;
         }
         // Columns count characters, not bytes.
-        let end = byte_offset(sql, &line_starts, &token.location)
+        let end = byte_offset(sql, &line_starts, &token.span.start)
             .ok_or("could not locate the end of a statement")?;
         if has_content {
             // A semicolon is one byte.
@@ -260,7 +264,9 @@ fn parse_one_statement(slice: &str) -> Result<Statement, String> {
     let tokens = Tokenizer::new(&dialect, slice)
         .tokenize()
         .map_err(|error| error.to_string())?;
-    let mut parser = Parser::new(&dialect).with_tokens(tokens);
+    let mut parser = Parser::new(&dialect)
+        .with_recursion_limit(interchangedb::sql::frontend::RECURSION_LIMIT)
+        .with_tokens(tokens);
     let statement = parser
         .parse_statement()
         .map_err(|error| error.to_string())?;

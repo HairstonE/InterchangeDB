@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-16T04:31:56Z",
+  "finished_at": "2026-12-16T04:33:56Z",
+  "model": "claude-opus-5-5",
+  "task": 249,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 119351,
+    "stop_reason": "end_turn",
+    "session_id": "93bb4407-b81f-4e74-8e45-915bfc3c49bf",
+    "total_cost_usd": 0.7633432000000001,
+    "usage": {
+      "input_tokens": 28,
+      "cache_creation_input_tokens": 50363,
+      "cache_read_input_tokens": 533336,
+      "output_tokens": 12683,
+      "output_tokens_details": {
+        "thinking_tokens": 9670
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 50363,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 1256,
+          "cache_read_input_tokens": 52375,
+          "cache_creation_input_tokens": 1298,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 1298
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 28,
+        "outputTokens": 12683,
+        "cacheReadInputTokens": 533336,
+        "cacheCreationInputTokens": 50363,
+        "webSearchRequests": 0,
+        "costUSD": 0.7633432000000001,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 9670,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 50363,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 16,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"major\", \"file\": \"tests/slt/unread_clauses.slt\", \"line\": 270, \"summary\": \"Two refusals the diff adds to refuse_unread_clauses, \\\"ORDER BY ALL\\\" and \\\"FROM without SELECT\\\" (SelectFlavor::FromFirstNoSelect), get no row in unread_clauses.slt, although the Done-when line asks for a row for each new refusal.\", \"failure_scenario\": \"A client sends `SELECT v FROM a ORDER BY ALL` or `FROM a` through SQL. With sqlparser 0.55 on GenericDialect, both appear to parse; I recall this from the 0.55 dialect flags and could not check it in this snapshot. If they parse, the only thing stopping a silent wrong answer is the new flag in refuse_unread_clauses. For ORDER BY ALL, order_keys() returns no keys, so if the flag is ever lost the ORDER BY is dropped and rows come back unsorted. No test pins either refusal, so a later edit could remove one without any test failing. Add `statement error ORDER BY ALL is not supported` and `statement error FROM without SELECT is not supported` rows, or record in the task that the forms do not parse under GenericDialect.\"}, {\"severity\": \"note\", \"file\": \"pgserver/src/convert.rs\", \"line\": 162, \"summary\": \"transaction_command maps any StartTransaction with no modes and no modifier to Begin, even when the 0.55 fields statements / exception_statements / has_end_keyword (a BEGIN ... END block) are set; only the binder refuses those blocks.\", \"failure_scenario\": \"Only reachable if a dialect fills these fields, which happens for BigQuery/MsSql-style blocks. With the GenericDialect used here, BEGIN always parses with an empty statement list, so this cannot happen today. If the dialect or the sqlparser version changes, the server would answer `BEGIN; ...; END` blocks as a plain BEGIN and drop the body statements without an error.\"}, {\"severity\": \"note\", \"file\": \"crates/idb-sql/src/sql/frontend.rs\", \"line\": 23, \"summary\": \"Raising RECURSION_LIMIT to 58 lets parenthesis nests up to 55 deep reach the binder, which recurses over them. The stack was measured only for the parser, not for the binder on a 2 MiB tokio worker thread.\", \"failure_scenario\": \"A client sends an expression with 50 to 55 levels of nested parentheses over pgwire. The parser accepts it, then bind_expression and the compiler recurse per level on a worker thread with a smaller stack than the test main thread. This is unverified and is likely still within the stack limit: 47 levels already worked before the change.\"}]}",
+    "ttft_ms": 20845,
+    "type": "result",
+    "duration_ms": 119842,
+    "uuid": "dd367cc6-2d11-4c48-a611-81cdf99054be",
+    "ttft_stream_ms": 921,
+    "time_to_request_ms": 132,
+    "first_content_frame_ms": 921,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

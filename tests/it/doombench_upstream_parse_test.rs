@@ -46,16 +46,9 @@ const GOLDEN: [GoldenRow; 8] = [
     ("seeds/complex_map.sql", 2, &[]),
     ("seeds/static_players.sql", 2, &[]),
     ("seeds/replay_players.sql", 2, &[]),
-    (
-        "tick.sql",
-        19,
-        &[
-            (2, "SQL parse error: sql parser error: Expected: end of statement, found: , at Line: 7, Column: 14"),
-            (3, "SQL parse error: sql parser error: Expected: end of statement, found: , at Line: 6, Column: 14"),
-            (5, "SQL parse error: sql parser error: Expected: end of statement, found: , at Line: 7, Column: 14"),
-            (17, "SQL parse error: sql parser error: Expected: end of statement, found: , at Line: 16, Column: 7"),
-        ],
-    ),
+    // DB-44: sqlparser 0.55 reads `UPDATE ... FROM a, b`; 0.50 refused
+    // tick.sql #2, #3, #5 and #17.
+    ("tick.sql", 19, &[]),
     ("renderer.sql", 6, &[]),
 ];
 

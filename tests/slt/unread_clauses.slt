@@ -160,7 +160,8 @@ INSERT INTO a VALUES (4, 1) RETURNING id
 statement error sql parser error
 INSERT INTO a AS x VALUES (4, 1)
 
-statement error sql parser error
+# DB-44: sqlparser 0.55 parses INSERT OR (0.50 did not); the binder refuses it.
+statement error INSERT OR \.\.\. is not supported
 INSERT OR REPLACE INTO a VALUES (1, 1)
 
 statement error INSERT IGNORE is not supported
@@ -265,6 +266,43 @@ EXPLAIN VERBOSE SELECT v FROM a
 
 statement error EXPLAIN FORMAT is not supported
 EXPLAIN FORMAT JSON SELECT v FROM a
+
+# DB-44: forms sqlparser 0.55 parses (0.50 did not) that the binder does not read.
+statement error UPDATE OR \.\.\. is not supported
+UPDATE OR REPLACE a SET v = 1
+
+statement error CREATE INDEX \.\.\. WITH \(storage parameters\) is not supported
+CREATE INDEX a_w ON a (v) WITH (fillfactor = 70)
+
+statement error EXPLAIN options in parentheses is not supported
+EXPLAIN (ANALYZE) SELECT v FROM a
+
+statement error EXPLAIN QUERY PLAN is not supported
+EXPLAIN QUERY PLAN SELECT v FROM a
+
+statement error EXPLAIN ESTIMATE is not supported
+EXPLAIN ESTIMATE SELECT v FROM a
+
+statement error a column type in a table alias is not supported
+SELECT * FROM (SELECT 1) AS x(i INT)
+
+statement error LIKE ANY is not supported
+SELECT v FROM a WHERE 'x' LIKE ANY ('x')
+
+statement error TABLESAMPLE is not supported
+SELECT v FROM a TABLESAMPLE BERNOULLI (10)
+
+statement error TABLESAMPLE on a DML target is not supported
+UPDATE a TABLESAMPLE BERNOULLI (10) SET v = 1
+
+statement error IDENTITY / AUTOINCREMENT is not supported
+CREATE TABLE ci (id INT PRIMARY KEY IDENTITY(1,1))
+
+statement error ON CONFLICT on a column is not supported
+CREATE TABLE ci (id INT PRIMARY KEY ON CONFLICT IGNORE)
+
+statement error a typed literal needs a quoted string
+SELECT DATE 5
 
 # After every refusal above, the data is untouched.
 query II rowsort

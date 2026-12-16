@@ -244,19 +244,45 @@ SELECT COUNT(*) FROM tr
 statement error TRUNCATE \.\.\. PARTITION is not supported
 TRUNCATE tr PARTITION (1)
 
-# Several tables, RESTART IDENTITY, CASCADE and ONLY are parse errors in the
-# parser, so they fail loudly before the binder.
-statement error
+# DB-44: sqlparser 0.55 parses several tables, RESTART IDENTITY, CASCADE and
+# ONLY (0.50 refused them as syntax errors); the binder refuses each by name.
+statement error TRUNCATE of several tables is not supported
 TRUNCATE tr, keep
 
-statement error
+statement error TRUNCATE \.\.\. RESTART IDENTITY is not supported
 TRUNCATE tr RESTART IDENTITY
 
-statement error
+statement error TRUNCATE \.\.\. CASCADE is not supported
 TRUNCATE tr CASCADE
 
-statement error
+statement error TRUNCATE ONLY is not supported
 TRUNCATE ONLY tr
+
+# CONTINUE IDENTITY and RESTRICT are the Postgres defaults and what TRUNCATE
+# does here, so they are accepted: a SERIAL counter goes on after a TRUNCATE
+# (Postgres 18, TEMP table: 4 4).
+statement ok
+CREATE TABLE tq (id SERIAL PRIMARY KEY, k INT)
+
+statement ok
+INSERT INTO tq (k) VALUES (1), (2)
+
+statement ok
+TRUNCATE tq CONTINUE IDENTITY
+
+statement ok
+INSERT INTO tq (k) VALUES (3)
+
+statement ok
+TRUNCATE tq RESTRICT
+
+statement ok
+INSERT INTO tq (k) VALUES (4)
+
+query II
+SELECT id, k FROM tq
+----
+4 4
 
 # --- DROP inside an explicit transaction: not undone by ROLLBACK (like CREATE TABLE) ---
 statement ok

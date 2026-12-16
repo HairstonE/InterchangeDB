@@ -361,10 +361,34 @@ impl<E: StorageEngine> Binder<E> {
                 temporary,
             } => bind_drop(object_type, if_exists, names, cascade, purge, temporary),
             Statement::Truncate {
-                table_name,
+                table_names,
                 partitions,
                 table: _, // The optional TABLE keyword.
-            } => self.bind_truncate(&table_name, partitions.is_some()),
+                only,
+                identity,
+                cascade,
+                on_cluster,
+            } => {
+                refuse_present(&[
+                    (table_names.len() > 1, "TRUNCATE of several tables"),
+                    (only, "TRUNCATE ONLY"),
+                    // CONTINUE IDENTITY and RESTRICT are the Postgres
+                    // defaults and what TRUNCATE does here: no-ops.
+                    (
+                        matches!(identity, Some(ast::TruncateIdentityOption::Restart)),
+                        "TRUNCATE ... RESTART IDENTITY",
+                    ),
+                    (
+                        matches!(cascade, Some(ast::CascadeOption::Cascade)),
+                        "TRUNCATE ... CASCADE",
+                    ),
+                    (on_cluster.is_some(), "ON CLUSTER"),
+                ])?;
+                let [target] = table_names.as_slice() else {
+                    unreachable!("the parser reads at least one table name");
+                };
+                self.bind_truncate(&target.name, partitions.is_some())
+            }
             Statement::Query(q) => self.bind_query(*q),
             Statement::Insert(ins) => self.bind_insert(ins),
             Statement::Update {
@@ -373,10 +397,12 @@ impl<E: StorageEngine> Binder<E> {
                 from,
                 selection,
                 returning,
+                or,
             } => {
                 refuse_present(&[
                     (from.is_some(), "UPDATE ... FROM"),
                     (returning.is_some(), "UPDATE ... RETURNING"),
+                    (or.is_some(), "UPDATE OR ..."),
                 ])?;
                 self.bind_update(table, assignments, selection)
             }
@@ -385,7 +411,12 @@ impl<E: StorageEngine> Binder<E> {
                 modes,
                 // BEGIN vs START TRANSACTION: the same statement.
                 begin: _,
+                // The optional TRANSACTION / WORK keyword.
+                transaction: _,
                 modifier,
+                statements,
+                exception_statements,
+                has_end_keyword,
             } => {
                 refuse_present(&[
                     (
@@ -396,11 +427,23 @@ impl<E: StorageEngine> Binder<E> {
                         modifier.is_some(),
                         "a transaction modifier (DEFERRED/IMMEDIATE/EXCLUSIVE)",
                     ),
+                    (
+                        !statements.is_empty() || exception_statements.is_some() || has_end_keyword,
+                        "a BEGIN ... END block",
+                    ),
                 ])?;
                 Ok(LogicalPlan::BeginTxn)
             }
-            Statement::Commit { chain } => {
-                refuse_present(&[(chain, "COMMIT AND CHAIN")])?;
+            Statement::Commit {
+                chain,
+                // `END` is Postgres' spelling of COMMIT.
+                end: _,
+                modifier,
+            } => {
+                refuse_present(&[
+                    (chain, "COMMIT AND CHAIN"),
+                    (modifier.is_some(), "END TRY / END CATCH"),
+                ])?;
                 Ok(LogicalPlan::CommitTxn)
             }
             Statement::Rollback { chain, savepoint } => {
@@ -415,13 +458,19 @@ impl<E: StorageEngine> Binder<E> {
                 describe_alias: _,
                 analyze,
                 verbose,
+                query_plan,
+                estimate,
                 statement,
                 format,
+                options,
             } => {
                 refuse_present(&[
                     (analyze, "EXPLAIN ANALYZE"),
                     (verbose, "EXPLAIN VERBOSE"),
                     (format.is_some(), "EXPLAIN FORMAT"),
+                    (query_plan, "EXPLAIN QUERY PLAN"),
+                    (estimate, "EXPLAIN ESTIMATE"),
+                    (options.is_some(), "EXPLAIN options in parentheses"),
                 ])?;
                 let inner = self.bind(*statement)?;
                 Ok(LogicalPlan::Explain(Box::new(inner)))
@@ -437,6 +486,7 @@ impl<E: StorageEngine> Binder<E> {
                 cache_metadata: _,
                 noscan: _,
                 compute_statistics: _,
+                has_table_keyword: _,
             } => {
                 let name = object_name_to_string(&table_name);
                 // Validate the table exists at bind time so the SQL surface
@@ -473,6 +523,7 @@ impl<E: StorageEngine> Binder<E> {
             if_not_exists,
             include,
             nulls_distinct,
+            with,
             predicate,
         } = ci;
         let name = match &name {
@@ -493,6 +544,10 @@ impl<E: StorageEngine> Binder<E> {
                 "unsupported CREATE INDEX option (NULLS DISTINCT / partial WHERE)".into(),
             ));
         }
+        refuse_present(&[(
+            !with.is_empty(),
+            "CREATE INDEX ... WITH (storage parameters)",
+        )])?;
         let backend = match &using {
             None => IndexBackend::BTree,
             Some(id) => match id.value.to_ascii_lowercase().as_str() {
@@ -510,7 +565,10 @@ impl<E: StorageEngine> Binder<E> {
         let schema = self.catalog.get_table(&table)?;
         let mut columns = Vec::with_capacity(index_columns.len());
         for obe in &index_columns {
-            if obe.asc == Some(false) || obe.nulls_first.is_some() || obe.with_fill.is_some() {
+            if obe.options.asc == Some(false)
+                || obe.options.nulls_first.is_some()
+                || obe.with_fill.is_some()
+            {
                 return Err(Error::SqlParse(
                     "index columns support neither DESC nor NULLS ordering".into(),
                 ));
@@ -848,12 +906,13 @@ impl<E: StorageEngine> Binder<E> {
             return Err(Error::SqlParse("binder: OFFSET not supported".into()));
         }
         refuse_unread_clauses(&q)?;
-        for obe in q.order_by.iter().flat_map(|ob| &ob.exprs) {
+        for obe in q.order_by.iter().flat_map(order_keys) {
             // The engine sorts NULLs last under ASC and first under DESC
             // (Postgres's defaults), so only that spelling is accepted.
             if obe
+                .options
                 .nulls_first
-                .is_some_and(|nf| nf != (obe.asc == Some(false)))
+                .is_some_and(|nf| nf != (obe.options.asc == Some(false)))
             {
                 return Err(Error::SqlParse(
                     "binder: ORDER BY NULLS FIRST/LAST other than the default for the direction \
@@ -877,11 +936,12 @@ impl<E: StorageEngine> Binder<E> {
     ) -> Result<BoundSelect> {
         let original = reshape.then(|| (q.clone(), correlated_columns.clone()));
         let limit = match q.limit {
-            Some(AstExpr::Value(AstValue::Number(n, _))) => {
-                Some(n.parse::<usize>().map_err(|e| {
-                    Error::SqlParse(format!("LIMIT must be a non-negative integer: {}", e))
-                })?)
-            }
+            Some(AstExpr::Value(ast::ValueWithSpan {
+                value: AstValue::Number(n, _),
+                ..
+            })) => Some(n.parse::<usize>().map_err(|e| {
+                Error::SqlParse(format!("LIMIT must be a non-negative integer: {}", e))
+            })?),
             Some(other) => {
                 return Err(Error::SqlParse(format!(
                     "binder: only literal integer LIMIT supported, got {:?}",
@@ -951,21 +1011,27 @@ impl<E: StorageEngine> Binder<E> {
                 // a row unmatched and is meaningless; reject it loudly. RIGHT
                 // and FULL OUTER are named rejections (unsupported, not silent
                 // mis-plans).
+                // sqlparser 0.55 keeps the spelling: `JOIN` is `Join` and
+                // `INNER JOIN` is `Inner`; `LEFT JOIN` is `Left` and `LEFT
+                // OUTER JOIN` is `LeftOuter`. Each pair is one join.
                 let (kind, on_expr) = match j.join_operator {
-                    ast::JoinOperator::Inner(ast::JoinConstraint::On(e)) => {
+                    ast::JoinOperator::Inner(ast::JoinConstraint::On(e))
+                    | ast::JoinOperator::Join(ast::JoinConstraint::On(e)) => {
                         (JoinKind::Inner, Some(e))
                     }
-                    ast::JoinOperator::Inner(ast::JoinConstraint::None) => (JoinKind::Inner, None),
+                    ast::JoinOperator::Inner(ast::JoinConstraint::None)
+                    | ast::JoinOperator::Join(ast::JoinConstraint::None) => (JoinKind::Inner, None),
                     ast::JoinOperator::CrossJoin => (JoinKind::Inner, None),
-                    ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(e)) => {
+                    ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(e))
+                    | ast::JoinOperator::Left(ast::JoinConstraint::On(e)) => {
                         (JoinKind::LeftOuter, Some(e))
                     }
-                    ast::JoinOperator::LeftOuter(_) => {
+                    ast::JoinOperator::LeftOuter(_) | ast::JoinOperator::Left(_) => {
                         return Err(Error::SqlParse(
                             "binder: LEFT OUTER JOIN requires an ON clause".into(),
                         ))
                     }
-                    ast::JoinOperator::RightOuter(_) => {
+                    ast::JoinOperator::RightOuter(_) | ast::JoinOperator::Right(_) => {
                         return Err(Error::SqlParse(
                             "binder: RIGHT OUTER JOIN not supported".into(),
                         ))
@@ -1141,8 +1207,9 @@ impl<E: StorageEngine> Binder<E> {
         // output row (group key position, or SELECT-list aggregate).
         let order_by = match q.order_by {
             Some(ob) => {
-                let mut keys: Vec<(usize, OrderDir)> = Vec::with_capacity(ob.exprs.len());
-                for obe in ob.exprs {
+                let keys_given = order_keys(&ob);
+                let mut keys: Vec<(usize, OrderDir)> = Vec::with_capacity(keys_given.len());
+                for obe in keys_given {
                     let col = if !is_aggregated {
                         resolve_column_expr(&scope, &obe.expr)?
                     } else {
@@ -1154,7 +1221,7 @@ impl<E: StorageEngine> Binder<E> {
                             self,
                         )?
                     };
-                    let dir = match obe.asc {
+                    let dir = match obe.options.asc {
                         Some(false) => OrderDir::Desc,
                         _ => OrderDir::Asc, // None defaults to ASC per SQL spec
                     };
@@ -1446,7 +1513,9 @@ impl<E: StorageEngine> Binder<E> {
                             columns.len()
                         )));
                     }
-                    for (column, ident) in columns.iter_mut().zip(&alias.columns) {
+                    for (column, ident) in
+                        columns.iter_mut().zip(alias_column_names(&alias.columns)?)
+                    {
                         column.name = ident.value.clone();
                     }
                 }
@@ -1482,7 +1551,12 @@ impl<E: StorageEngine> Binder<E> {
 
     fn bind_insert(&self, ins: ast::Insert) -> Result<LogicalPlan> {
         refuse_unread_insert_clauses(&ins)?;
-        let table_name = object_name_to_string(&ins.table_name);
+        let ast::TableObject::TableName(table_name) = &ins.table else {
+            return Err(Error::SqlParse(
+                "binder: INSERT INTO a table function is not supported".into(),
+            ));
+        };
+        let table_name = object_name_to_string(table_name);
         let schema = self.catalog.get_table(&table_name)?;
 
         let source = ins
@@ -1580,7 +1654,7 @@ impl<E: StorageEngine> Binder<E> {
 
         let mut set_clauses: Vec<(usize, Expression)> = Vec::with_capacity(assignments.len());
         for a in assignments {
-            // sqlparser 0.50: `target: AssignmentTarget`. We only support
+            // sqlparser 0.55: `target: AssignmentTarget`. We only support
             // single-column targets in Phase 11.
             let col_name = match a.target {
                 ast::AssignmentTarget::ColumnName(ObjectName(parts)) => {
@@ -1589,7 +1663,7 @@ impl<E: StorageEngine> Binder<E> {
                             "binder: qualified SET targets unsupported".into(),
                         ));
                     }
-                    parts.into_iter().next().unwrap().value
+                    name_part(&parts[0]).value.clone()
                 }
                 other => {
                     return Err(Error::SqlParse(format!(
@@ -1713,6 +1787,23 @@ impl<E: StorageEngine> Binder<E> {
 // Free helpers
 // ===========================================================================
 
+/// The keys of an ORDER BY. `ORDER BY ALL` has none here: `refuse_unread_clauses`
+/// refuses it before a query is bound, and an EXISTS body may drop it unread.
+fn order_keys(order_by: &ast::OrderBy) -> &[ast::OrderByExpr] {
+    match &order_by.kind {
+        ast::OrderByKind::Expressions(keys) => keys,
+        ast::OrderByKind::All(_) => &[],
+    }
+}
+
+/// The keys of an ORDER BY that `refuse_unread_clauses` already accepted.
+fn order_keys_mut(order_by: &mut ast::OrderBy) -> &mut Vec<ast::OrderByExpr> {
+    match &mut order_by.kind {
+        ast::OrderByKind::Expressions(keys) => keys,
+        ast::OrderByKind::All(_) => unreachable!("ORDER BY ALL is refused before rewriting"),
+    }
+}
+
 /// Refuse every clause the parser accepts and the binder does not read. The
 /// parser is generic (many dialects), so a clause that is parsed and then
 /// dropped would return rows as if it had been honored: a silent wrong answer.
@@ -1731,12 +1822,21 @@ fn refuse_unread_clauses(q: &Query) -> Result<()> {
     if let Some(order_by) = &q.order_by {
         flag(order_by.interpolate.is_some(), "INTERPOLATE");
         flag(
-            order_by.exprs.iter().any(|e| e.with_fill.is_some()),
+            matches!(order_by.kind, ast::OrderByKind::All(_)),
+            "ORDER BY ALL",
+        );
+        flag(
+            order_keys(order_by).iter().any(|e| e.with_fill.is_some()),
             "WITH FILL",
         );
     }
     if let SetExpr::Select(s) = &*q.body {
         flag(s.top.is_some(), "TOP (use LIMIT)");
+        // `FROM t SELECT ...` is the same query as `SELECT ... FROM t`.
+        flag(
+            s.flavor == ast::SelectFlavor::FromFirstNoSelect,
+            "FROM without SELECT",
+        );
         flag(s.into.is_some(), "SELECT INTO");
         flag(!s.lateral_views.is_empty(), "LATERAL VIEW");
         flag(s.prewhere.is_some(), "PREWHERE");
@@ -1764,13 +1864,18 @@ fn refuse_unread_clauses(q: &Query) -> Result<()> {
             std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
         });
         for factor in factors {
+            // Exhaustive: a field sqlparser adds later must be handled here.
             if let TableFactor::Table {
+                name: _,  // Read by the FROM binding.
+                alias: _, // Read by the FROM binding.
                 args,
                 with_hints,
                 version,
                 with_ordinality,
                 partitions,
-                ..
+                json_path,
+                sample,
+                index_hints,
             } = factor
             {
                 flag(
@@ -1778,9 +1883,12 @@ fn refuse_unread_clauses(q: &Query) -> Result<()> {
                         || !with_hints.is_empty()
                         || version.is_some()
                         || *with_ordinality
-                        || !partitions.is_empty(),
+                        || !partitions.is_empty()
+                        || json_path.is_some()
+                        || !index_hints.is_empty(),
                     "a table function, hint, version, ordinality or partition clause",
                 );
+                flag(sample.is_some(), "TABLESAMPLE");
             }
         }
     }
@@ -1892,6 +2000,9 @@ fn dml_target_name(relation: &TableFactor, verb: &str) -> Result<String> {
         version,
         with_ordinality,
         partitions,
+        json_path,
+        sample,
+        index_hints,
     } = relation
     else {
         return Err(Error::SqlParse(format!(
@@ -1906,9 +2017,12 @@ fn dml_target_name(relation: &TableFactor, verb: &str) -> Result<String> {
                 || !with_hints.is_empty()
                 || version.is_some()
                 || *with_ordinality
-                || !partitions.is_empty(),
+                || !partitions.is_empty()
+                || json_path.is_some()
+                || !index_hints.is_empty(),
             "a table function, hint, version, ordinality or partition clause on a DML target",
         ),
+        (sample.is_some(), "TABLESAMPLE on a DML target"),
     ])?;
     Ok(object_name_to_string(name))
 }
@@ -1928,6 +2042,7 @@ fn refuse_unread_create_table_clauses(ct: &ast::CreateTable) -> Result<()> {
         if_not_exists: _, // Read by `bind_create_table`.
         transient,
         volatile,
+        iceberg,
         name: _,
         columns: _,
         constraints,
@@ -1963,6 +2078,12 @@ fn refuse_unread_create_table_clauses(ct: &ast::CreateTable) -> Result<()> {
         with_aggregation_policy,
         with_row_access_policy,
         with_tags,
+        clustered_by,
+        external_volume,
+        base_location,
+        catalog,
+        catalog_sync,
+        storage_serialization_policy,
     } = ct;
     refuse_present(&[
         (*or_replace, "CREATE OR REPLACE TABLE"),
@@ -1970,13 +2091,15 @@ fn refuse_unread_create_table_clauses(ct: &ast::CreateTable) -> Result<()> {
         (*external, "CREATE EXTERNAL TABLE"),
         (*transient, "CREATE TRANSIENT TABLE"),
         (*volatile, "CREATE VOLATILE TABLE"),
+        (*iceberg, "CREATE ICEBERG TABLE"),
         (
             *hive_distribution != ast::HiveDistributionStyle::NONE
                 || hive_formats
                     .as_ref()
                     .is_some_and(|h| *h != ast::HiveFormat::default())
                 || file_format.is_some()
-                || location.is_some(),
+                || location.is_some()
+                || clustered_by.is_some(),
             "a Hive table clause (PARTITIONED BY, STORED AS, LOCATION)",
         ),
         (
@@ -2013,7 +2136,12 @@ fn refuse_unread_create_table_clauses(ct: &ast::CreateTable) -> Result<()> {
                 || default_ddl_collation.is_some()
                 || with_aggregation_policy.is_some()
                 || with_row_access_policy.is_some()
-                || with_tags.is_some(),
+                || with_tags.is_some()
+                || external_volume.is_some()
+                || base_location.is_some()
+                || catalog.is_some()
+                || catalog_sync.is_some()
+                || storage_serialization_policy.is_some(),
             "a Snowflake table option",
         ),
         (
@@ -2055,10 +2183,8 @@ fn refuse_unread_column_options(c: &AstColumnDef) -> Result<()> {
     let AstColumnDef {
         name: _,
         data_type: _,
-        collation,
         options,
     } = c;
-    refuse_present(&[(collation.is_some(), "COLLATE on a column")])?;
     for ast::ColumnOptionDef { name: _, option } in options {
         let unread = match option {
             ColumnOption::Null | ColumnOption::NotNull => None,
@@ -2121,6 +2247,11 @@ fn refuse_unread_column_options(c: &AstColumnDef) -> Result<()> {
                 }
             }
             ColumnOption::Options(_) => Some("a column OPTIONS list"),
+            ColumnOption::Collation(_) => Some("COLLATE on a column"),
+            ColumnOption::Identity(_) => Some("IDENTITY / AUTOINCREMENT"),
+            ColumnOption::OnConflict(_) => Some("ON CONFLICT on a column"),
+            ColumnOption::Policy(_) => Some("a column POLICY"),
+            ColumnOption::Tags(_) => Some("column TAGS"),
         };
         if let Some(clause) = unread {
             return Err(refused(clause));
@@ -2172,7 +2303,7 @@ fn serial_width(ty: &AstDataType) -> Option<u8> {
     if !modifiers.is_empty() {
         return None;
     }
-    match name.value.to_ascii_lowercase().as_str() {
+    match name_part(name).value.to_ascii_lowercase().as_str() {
         "serial" | "serial4" => Some(4),
         "bigserial" | "serial8" => Some(8),
         _ => None,
@@ -2184,12 +2315,21 @@ fn serial_width(ty: &AstDataType) -> Option<u8> {
 fn is_default_literal(expr: &AstExpr) -> bool {
     is_now_call(expr)
         || match expr {
-            AstExpr::Value(AstValue::Placeholder(_)) => false,
+            AstExpr::Value(ast::ValueWithSpan {
+                value: AstValue::Placeholder(_),
+                ..
+            }) => false,
             AstExpr::Value(_) => true,
             AstExpr::UnaryOp {
                 op: UnaryOperator::Minus,
                 expr,
-            } => matches!(**expr, AstExpr::Value(AstValue::Number(..))),
+            } => matches!(
+                **expr,
+                AstExpr::Value(ast::ValueWithSpan {
+                    value: AstValue::Number(..),
+                    ..
+                })
+            ),
             _ => false,
         }
 }
@@ -2234,26 +2374,29 @@ fn is_now_call(expr: &AstExpr) -> bool {
 
 /// `INSERT` fields the binder does not read. Exhaustive destructure, as for
 /// CREATE TABLE. `into` and `table` are only optional keywords (`INSERT INTO
-/// TABLE t`) and change nothing; `table_name`, `columns` and `source` are read
+/// TABLE t`) and change nothing; `table`, `columns` and `source` are read
 /// by `bind_insert`.
 fn refuse_unread_insert_clauses(ins: &ast::Insert) -> Result<()> {
     let ast::Insert {
         or,
         ignore,
         into: _,
-        table_name: _,
+        table: _,
         table_alias,
         columns: _,
         overwrite,
         source: _,
+        assignments,
         partitioned,
         after_columns,
-        table: _,
+        has_table_keyword: _,
         on,
         returning,
         replace_into,
         priority,
         insert_alias,
+        settings,
+        format_clause,
     } = ins;
     refuse_present(&[
         (or.is_some(), "INSERT OR ..."),
@@ -2269,6 +2412,9 @@ fn refuse_unread_insert_clauses(ins: &ast::Insert) -> Result<()> {
         (*replace_into, "REPLACE INTO"),
         (priority.is_some(), "an INSERT priority"),
         (insert_alias.is_some(), "an INSERT row alias"),
+        (!assignments.is_empty(), "INSERT ... SET"),
+        (settings.is_some(), "INSERT ... SETTINGS"),
+        (format_clause.is_some(), "INSERT ... FORMAT"),
     ])
 }
 
@@ -2328,9 +2474,44 @@ fn refuse_empty_name(name: &str) -> Result<()> {
 
 fn object_name_to_string(n: &ObjectName) -> String {
     n.0.iter()
-        .map(|i| i.value.as_str())
+        .map(|part| name_part(part).value.as_str())
         .collect::<Vec<_>>()
         .join(".")
+}
+
+/// The names of a table alias' column list, `AS t(a, b)`. A column type in
+/// the list (`AS t(a INT)`, for table functions) is not read, so it is refused.
+fn alias_column_names(columns: &[ast::TableAliasColumnDef]) -> Result<Vec<ast::Ident>> {
+    columns
+        .iter()
+        .map(
+            |ast::TableAliasColumnDef { name, data_type }| match data_type {
+                None => Ok(name.clone()),
+                Some(_) => Err(refused("a column type in a table alias")),
+            },
+        )
+        .collect()
+}
+
+/// The text of `DATE '...'`. sqlparser 0.55 reads any literal after a type
+/// name (`DATE 5`); 0.50 took only a quoted string and failed on the rest, so
+/// the rest is refused here.
+fn typed_string_text(value: &AstValue) -> Result<&str> {
+    match value {
+        AstValue::SingleQuotedString(s)
+        | AstValue::EscapedStringLiteral(s)
+        | AstValue::UnicodeStringLiteral(s) => Ok(s),
+        other => Err(Error::SqlParse(format!(
+            "binder: a typed literal needs a quoted string, got {other}"
+        ))),
+    }
+}
+
+/// The identifier of one part of a dotted name (the only kind of part).
+fn name_part(part: &ast::ObjectNamePart) -> &ast::Ident {
+    match part {
+        ast::ObjectNamePart::Identifier(ident) => ident,
+    }
 }
 
 /// Resolve `name` against THIS scope's tables only. `Ok(Some(idx))` on a unique
@@ -2808,18 +2989,24 @@ fn bind_output_expr<E: StorageEngine>(
             op: UnaryOperator::Minus,
             expr,
         } => match &**expr {
-            AstExpr::Value(AstValue::Number(n, _)) => Ok(Expression::Literal(
-                ast_value_to_value_unconstrained(AstValue::Number(format!("-{}", n), false))?,
-            )),
+            AstExpr::Value(ast::ValueWithSpan {
+                value: AstValue::Number(n, _),
+                ..
+            }) => Ok(Expression::Literal(ast_value_to_value_unconstrained(
+                AstValue::Number(format!("-{}", n), false),
+            )?)),
             other => {
                 let inner = bind_output_expr(scope, other, projection, aggregates, binder)?;
                 negate(&output_row_types(scope, projection, aggregates), inner)
             }
         },
         // A parameter is not a literal: bind it as `bind_expression` does.
-        AstExpr::Value(AstValue::Placeholder(_)) => bind_expression(scope, e.clone(), binder),
+        AstExpr::Value(ast::ValueWithSpan {
+            value: AstValue::Placeholder(_),
+            ..
+        }) => bind_expression(scope, e.clone(), binder),
         AstExpr::Value(v) => Ok(Expression::Literal(ast_value_to_value_unconstrained(
-            v.clone(),
+            v.value.clone(),
         )?)),
         AstExpr::Cast {
             kind,
@@ -2913,13 +3100,13 @@ fn prune_exists_query(q: &mut Query, params_known: bool) -> bool {
         }
     }
     if let Some(order_by) = &q.order_by {
-        dropped.extend(order_by.exprs.iter().map(|o| &o.expr));
+        dropped.extend(order_keys(order_by).iter().map(|o| &o.expr));
     }
     // `SELECT *` without ORDER BY computes nothing; the plan stays as it is.
     if dropped.is_empty() || !dropped.iter().all(|e| inert_in_exists(e, params_known)) {
         return false;
     }
-    select.projection = vec![ast::SelectItem::UnnamedExpr(AstExpr::Value(
+    select.projection = vec![ast::SelectItem::UnnamedExpr(AstExpr::value(
         AstValue::Number("1".into(), false),
     ))];
     q.order_by = None;
@@ -3102,8 +3289,13 @@ fn bind_having_operand<E: StorageEngine>(
     ctx: &mut SubqueryCtx<E>,
 ) -> Result<Expression> {
     match e {
-        AstExpr::Value(AstValue::Placeholder(_)) => bind_expression(scope, e, ctx.binder),
-        AstExpr::Value(v) => Ok(Expression::Literal(ast_value_to_value_unconstrained(v)?)),
+        AstExpr::Value(ast::ValueWithSpan {
+            value: AstValue::Placeholder(_),
+            ..
+        }) => bind_expression(scope, e, ctx.binder),
+        AstExpr::Value(v) => Ok(Expression::Literal(ast_value_to_value_unconstrained(
+            v.value,
+        )?)),
         AstExpr::Nested(inner) => bind_having_operand(scope, *inner, projection, aggregates, ctx),
         AstExpr::Subquery(q) => {
             let bound = ctx.binder.bind_scalar_subquery(*q, scope, ctx.depth)?;
@@ -3303,12 +3495,12 @@ fn bind_string_agg<E: StorageEngine>(
             )));
         };
         for key in keys {
-            if key.nulls_first.is_some() {
+            if key.options.nulls_first.is_some() {
                 return Err(Error::SqlParse(
                     "binder: NULLS FIRST/LAST inside string_agg is not supported".into(),
                 ));
             }
-            let dir = if key.asc == Some(false) {
+            let dir = if key.options.asc == Some(false) {
                 OrderDir::Desc
             } else {
                 OrderDir::Asc
@@ -3348,7 +3540,11 @@ fn insert_value_expr<E: StorageEngine>(
     e: AstExpr,
     target_ty: &ColumnType,
 ) -> Result<Expression> {
-    if let AstExpr::Value(AstValue::Placeholder(s)) = &e {
+    if let AstExpr::Value(ast::ValueWithSpan {
+        value: AstValue::Placeholder(s),
+        ..
+    }) = &e
+    {
         if let Some(rest) = s.strip_prefix('$') {
             let n: usize = rest
                 .parse()
@@ -3374,7 +3570,13 @@ fn insert_value_expr<E: StorageEngine>(
         AstExpr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
-        } => matches!(**expr, AstExpr::Value(AstValue::Number(..))),
+        } => matches!(
+            **expr,
+            AstExpr::Value(ast::ValueWithSpan {
+                value: AstValue::Number(..),
+                ..
+            })
+        ),
         _ => false,
     };
     if is_literal {
@@ -3401,6 +3603,7 @@ fn literal_from_expr(e: AstExpr, target_ty: &ColumnType) -> Result<Value> {
         value,
     } = &e
     {
+        let value = typed_string_text(value)?;
         if !matches!(target_ty, ColumnType::Date) {
             return Err(Error::SqlParse(format!(
                 "binder: DATE literal '{value}' cannot bind to column type {target_ty:?}"
@@ -3409,13 +3612,16 @@ fn literal_from_expr(e: AstExpr, target_ty: &ColumnType) -> Result<Value> {
         return Ok(Value::Date(parse_date_literal(value)?));
     }
     let inner = match e {
-        AstExpr::Value(v) => v,
+        AstExpr::Value(v) => v.value,
         // Unary minus on a number literal — handle `-5`.
         AstExpr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
         } => match *expr {
-            AstExpr::Value(AstValue::Number(n, _)) => AstValue::Number(format!("-{}", n), false),
+            AstExpr::Value(ast::ValueWithSpan {
+                value: AstValue::Number(n, _),
+                ..
+            }) => AstValue::Number(format!("-{}", n), false),
             other => {
                 return Err(Error::SqlParse(format!(
                     "binder: VALUES literal expected, got -{:?}",
@@ -3533,7 +3739,10 @@ fn decimal_from_str(s: &str, scale: u8) -> Result<Decimal> {
 /// silent wrong answer. `context` names the position in the error.
 fn literal_usize(e: &AstExpr, context: &str) -> Result<usize> {
     match e {
-        AstExpr::Value(AstValue::Number(n, _)) => n.parse::<usize>().map_err(|err| {
+        AstExpr::Value(ast::ValueWithSpan {
+            value: AstValue::Number(n, _),
+            ..
+        }) => n.parse::<usize>().map_err(|err| {
             Error::SqlParse(format!(
                 "binder: {context} must be a non-negative integer: {err}"
             ))
@@ -3742,7 +3951,10 @@ fn bind_expression<E: StorageEngine>(
         return Ok(Expression::Predicate(Box::new(pred)));
     }
     match e {
-        AstExpr::Value(AstValue::Placeholder(s)) => {
+        AstExpr::Value(ast::ValueWithSpan {
+            value: AstValue::Placeholder(s),
+            ..
+        }) => {
             // P13.7: SQL parameter placeholder. Accept both `?` (anonymous,
             // index-by-occurrence) and `$N` (PostgreSQL-style positional).
             // For `?`, we use the running placeholder count tracked by the
@@ -3797,13 +4009,18 @@ fn bind_expression<E: StorageEngine>(
             // their syntactic shape — narrowing happens at compile time
             // via NULL semantics if the receiving op expects a different
             // shape. For Phase 11 we keep this simple.
-            Ok(Expression::Literal(ast_value_to_value_unconstrained(v)?))
+            Ok(Expression::Literal(ast_value_to_value_unconstrained(
+                v.value,
+            )?))
         }
         AstExpr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
         } => match *expr {
-            AstExpr::Value(AstValue::Number(n, _)) => {
+            AstExpr::Value(ast::ValueWithSpan {
+                value: AstValue::Number(n, _),
+                ..
+            }) => {
                 let neg = format!("-{}", n);
                 Ok(Expression::Literal(ast_value_to_value_unconstrained(
                     AstValue::Number(neg, false),
@@ -3944,9 +4161,8 @@ fn bind_expression<E: StorageEngine>(
         AstExpr::Case {
             operand,
             conditions,
-            results,
             else_result,
-        } => bind_case(scope, operand, conditions, results, else_result, binder),
+        } => bind_case(scope, operand, conditions, else_result, binder),
         AstExpr::Nested(inner) => bind_expression(scope, *inner, binder),
         other => Err(Error::SqlParse(format!(
             "binder: expression shape unsupported: {:?}",
@@ -4275,8 +4491,7 @@ pub(crate) fn align_target(op: BinaryOp, other: Option<ColumnType>) -> Option<Co
 fn bind_case<E: StorageEngine>(
     scope: &Scope,
     operand: Option<Box<AstExpr>>,
-    conditions: Vec<AstExpr>,
-    results: Vec<AstExpr>,
+    conditions: Vec<ast::CaseWhen>,
     else_result: Option<Box<AstExpr>>,
     binder: &Binder<E>,
 ) -> Result<Expression> {
@@ -4287,9 +4502,12 @@ fn bind_case<E: StorageEngine>(
                 .into(),
         ));
     }
-    // sqlparser pairs conditions[i] with results[i] for a searched CASE.
     let mut branches: Vec<(Predicate, Expression)> = Vec::with_capacity(conditions.len());
-    for (cond, result) in conditions.into_iter().zip(results.into_iter()) {
+    for ast::CaseWhen {
+        condition: cond,
+        result,
+    } in conditions
+    {
         // A CASE branch predicate cannot carry a subquery (the compiled CASE
         // closure has no set to capture) — bind through a local ctx that
         // rejects one loudly rather than dropping it into an unmaterialized
@@ -4594,7 +4812,7 @@ fn fold_date_expr(e: &AstExpr) -> Result<Option<i32>> {
         AstExpr::TypedString {
             data_type: AstDataType::Date,
             value,
-        } => Ok(Some(parse_date_literal(value)?)),
+        } => Ok(Some(parse_date_literal(typed_string_text(value)?)?)),
         AstExpr::Nested(inner) => fold_date_expr(inner),
         AstExpr::BinaryOp { left, op, right }
             if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) =>
@@ -4701,8 +4919,14 @@ pub(crate) fn parse_date_literal(value: &str) -> Result<i32> {
 /// loud error (matching the "fold at bind time, else refuse" contract).
 fn interval_amount(iv: &ast::Interval) -> Result<(i64, IntervalUnit)> {
     let amount = match &*iv.value {
-        AstExpr::Value(AstValue::SingleQuotedString(s))
-        | AstExpr::Value(AstValue::Number(s, _)) => s
+        AstExpr::Value(ast::ValueWithSpan {
+            value: AstValue::SingleQuotedString(s),
+            ..
+        })
+        | AstExpr::Value(ast::ValueWithSpan {
+            value: AstValue::Number(s, _),
+            ..
+        }) => s
             .trim()
             .parse::<i64>()
             .map_err(|e| Error::SqlParse(format!("invalid INTERVAL amount '{s}': {e}")))?,
@@ -4938,10 +5162,12 @@ fn bind_predicate<E: StorageEngine>(
         }
         AstExpr::Like {
             negated,
+            any: false,
             expr,
             pattern,
             escape_char,
         } => bind_like(scope, negated, *expr, *pattern, escape_char, ctx.binder),
+        AstExpr::Like { any: true, .. } => Err(refused("LIKE ANY")),
         // ILIKE (case-insensitive) has different matching semantics we don't
         // implement — a loud, named refusal rather than a silent LIKE.
         AstExpr::ILike { .. } => Err(Error::SqlParse(
@@ -5201,7 +5427,10 @@ fn bind_like<E: StorageEngine>(
         ));
     }
     let pattern = match pattern {
-        AstExpr::Value(AstValue::SingleQuotedString(s)) => s,
+        AstExpr::Value(ast::ValueWithSpan {
+            value: AstValue::SingleQuotedString(s),
+            ..
+        }) => s,
         other => {
             return Err(Error::SqlParse(format!(
                 "binder: LIKE pattern must be a string literal, got {other:?}"
@@ -5693,14 +5922,14 @@ fn map_expr(e: &AstExpr, f: &mut dyn FnMut(&AstExpr) -> Option<AstExpr>) -> AstE
         AstExpr::Case {
             operand,
             conditions,
-            results,
             else_result,
         } => {
             if let Some(o) = operand {
                 **o = map_expr(o, f);
             }
-            for c in conditions.iter_mut().chain(results.iter_mut()) {
-                *c = map_expr(c, f);
+            for ast::CaseWhen { condition, result } in conditions.iter_mut() {
+                *condition = map_expr(condition, f);
+                *result = map_expr(result, f);
             }
             if let Some(x) = else_result {
                 **x = map_expr(x, f);
@@ -5751,7 +5980,10 @@ fn resolve_operand(
     clause: &str,
 ) -> Result<AstExpr> {
     match unnest(e) {
-        AstExpr::Value(AstValue::Number(n, _)) => item_at_position(items, n, clause),
+        AstExpr::Value(ast::ValueWithSpan {
+            value: AstValue::Number(n, _),
+            ..
+        }) => item_at_position(items, n, clause),
         AstExpr::Identifier(id) => {
             let is_input_column = !matches!(local_column_index(scope, &id.value), Ok(None));
             if prefer_alias || !is_input_column {
@@ -5850,7 +6082,7 @@ fn reshape_query(scope: &Scope, q: &Query) -> Result<Option<Query>> {
     let ast::GroupByExpr::Expressions(group_given, modifiers) = &select.group_by else {
         return Ok(None);
     };
-    let order_given: Vec<&ast::OrderByExpr> = q.order_by.iter().flat_map(|ob| &ob.exprs).collect();
+    let order_given: Vec<&ast::OrderByExpr> = q.order_by.iter().flat_map(order_keys).collect();
     if !modifiers.is_empty()
         || (select.distinct.is_none() && group_given.is_empty() && order_given.is_empty())
     {
@@ -5907,7 +6139,7 @@ fn reshape_query(scope: &Scope, q: &Query) -> Result<Option<Query>> {
                     .into(),
             ));
         }
-        order.push((operand, obe.asc));
+        order.push((operand, obe.options.asc));
     }
     let direct = |e: &AstExpr| {
         is_bare_column_expr(e)
@@ -5941,7 +6173,7 @@ fn reshape_query(scope: &Scope, q: &Query) -> Result<Option<Query>> {
         }
         let mut out = with_select(q, select);
         if let Some(ob) = &mut out.order_by {
-            for (obe, (operand, _)) in ob.exprs.iter_mut().zip(&order) {
+            for (obe, (operand, _)) in order_keys_mut(ob).iter_mut().zip(&order) {
                 obe.expr = operand.clone();
             }
         }
@@ -5974,8 +6206,10 @@ fn sort_over_derived(
         inner_items.push(select_item(operand.clone(), &name));
         outer_order.push(ast::OrderByExpr {
             expr: ast_ident(&name),
-            asc: *asc,
-            nulls_first: None,
+            options: ast::OrderByOptions {
+                asc: *asc,
+                nulls_first: None,
+            },
             with_fill: None,
         });
     }
@@ -5984,12 +6218,15 @@ fn sort_over_derived(
     // The inner query is bound again, so a key that resolved to a number
     // literal goes back as the position it came from, never as the number.
     let keys = keys.iter().map(|key| match unnest(key) {
-        AstExpr::Value(AstValue::Number(..)) => items
+        AstExpr::Value(ast::ValueWithSpan {
+            value: AstValue::Number(..),
+            ..
+        }) => items
             .iter()
             .position(|(item, _)| same_expr(item, key))
             .map_or_else(
                 || key.clone(),
-                |i| AstExpr::Value(AstValue::Number((i + 1).to_string(), false)),
+                |i| AstExpr::value(AstValue::Number((i + 1).to_string(), false)),
             ),
         _ => key.clone(),
     });
@@ -6008,7 +6245,7 @@ fn sort_over_derived(
         },
     );
     if let Some(ob) = &mut outer.order_by {
-        ob.exprs = outer_order;
+        *order_keys_mut(ob) = outer_order;
     }
     outer
 }
@@ -6111,7 +6348,7 @@ fn group_over_derived(
         },
     );
     if let Some(ob) = &mut outer.order_by {
-        for (obe, expr) in ob.exprs.iter_mut().zip(order_exprs) {
+        for (obe, expr) in order_keys_mut(ob).iter_mut().zip(order_exprs) {
             obe.expr = expr;
         }
     }

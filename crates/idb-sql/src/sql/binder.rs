@@ -21,16 +21,23 @@ use sqlparser::ast::{
     UnaryOperator, Value as AstValue, Values,
 };
 
+use crate::catalog::constraints::{
+    check_type_compat_one, check_value_bounds_one, cut_excess_spaces,
+};
+use crate::catalog::schema::{
+    ALWAYS_IDENTITY_DEFAULT, DEFAULT_EPOCH_NOW, DEFAULT_NOW_MICROS, HIDDEN_ROW_ID,
+    NEXT_VALUE_DEFAULT,
+};
 use crate::catalog::{Catalog, ColumnDef, IndexBackend, Schema, TableId};
 use crate::common::{Error, Result};
 use crate::sql::ir::cast::{cast_supported, cast_value, type_untyped, Context};
 use crate::sql::ir::expr::{BinaryOp, CompareOp, Expression, Predicate};
-use crate::sql::ir::function::{bind_call, unify};
+use crate::sql::ir::function::{bind_call, unify, FunctionId};
 use crate::sql::ir::logical::{
     select_output_schema, AggregateSpec, DerivedTable, JoinKind, LogicalPlan, OrderDir,
 };
 use crate::storage::StorageEngine;
-use crate::types::{ColumnType, Decimal, Value};
+use crate::types::{ColumnType, Decimal, Float8, Value};
 
 /// Maximum nesting depth for derived tables / FROM-subqueries (H4a),
 /// enforced at bind time. A bounded limit on bind recursion — a query
@@ -523,6 +530,7 @@ impl<E: StorageEngine> Binder<E> {
                         ident.value
                     ))
                 })?;
+            refuse_numeric_key(&schema.columns[idx])?;
             columns.push(idx);
         }
         if columns.is_empty() {
@@ -549,6 +557,11 @@ impl<E: StorageEngine> Binder<E> {
 
         for (idx, col) in ct.columns.iter().enumerate() {
             let coldef = self.bind_column_def(col)?;
+            if coldef.is_hidden() {
+                return Err(Error::SqlParse(format!(
+                    "binder: column name '{HIDDEN_ROW_ID}' is reserved"
+                )));
+            }
             if columns.iter().any(|seen| seen.name == coldef.name) {
                 return Err(Error::SqlParse(format!(
                     "binder: column '{}' specified more than once",
@@ -615,11 +628,16 @@ impl<E: StorageEngine> Binder<E> {
         let primary_key = match (inline_pk, table_pk) {
             (Some(_), Some(_)) => return Err(multiple_primary_keys()),
             (Some(pk), None) | (None, Some(pk)) => pk,
+            // No PRIMARY KEY: rows are keyed by a hidden row number (owner
+            // decision DB-07). Duplicate rows stay allowed.
             (None, None) => {
-                return Err(Error::SqlParse(format!(
-                    "table '{}' must declare a PRIMARY KEY",
-                    name
-                )))
+                columns.push(ColumnDef {
+                    name: HIDDEN_ROW_ID.to_string(),
+                    ty: ColumnType::Int64,
+                    nullable: false,
+                    default: Some(Value::Int64(NEXT_VALUE_DEFAULT)),
+                });
+                vec![columns.len() - 1]
             }
         };
 
@@ -628,38 +646,165 @@ impl<E: StorageEngine> Binder<E> {
         // the column's options, so we patch here. Catalog rejects nullable
         // PK columns at create_table.
         for &i in &primary_key {
+            refuse_numeric_key(&columns[i])?;
             columns[i].nullable = false;
         }
+        check_defaults_fit(&name, &mut columns, &primary_key)?;
 
-        Ok(LogicalPlan::CreateTable {
+        // Column UNIQUE becomes a unique index named as Postgres names it. A
+        // primary key column already is unique, and Postgres creates one index
+        // however often UNIQUE is written.
+        let indexes: Vec<LogicalPlan> = ct
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(idx, col)| {
+                !primary_key.contains(idx)
+                    && col.options.iter().any(|o| {
+                        matches!(
+                            o.option,
+                            ColumnOption::Unique {
+                                is_primary: false,
+                                ..
+                            }
+                        )
+                    })
+            })
+            .map(|(idx, col)| LogicalPlan::CreateIndex {
+                name: format!("{name}_{}_key", col.name.value),
+                table: name.clone(),
+                columns: vec![idx],
+                unique: true,
+                backend: IndexBackend::BTree,
+            })
+            .collect();
+
+        let create = LogicalPlan::CreateTable {
             name,
             columns,
             primary_key,
             if_not_exists: ct.if_not_exists,
+        };
+        if indexes.is_empty() {
+            return Ok(create);
+        }
+        Ok(LogicalPlan::CreateTableWithIndexes {
+            table: Box::new(create),
+            indexes,
         })
     }
 
     fn bind_column_def(&self, c: &AstColumnDef) -> Result<ColumnDef> {
         refuse_unread_column_options(c)?;
-        let ty = map_data_type(&c.data_type)?;
+        let serial = serial_width(&c.data_type);
+        let ty = match serial {
+            Some(4) => ColumnType::Int32,
+            Some(_) => ColumnType::Int64,
+            None => map_data_type(&c.data_type)?,
+        };
+        // SERIAL and GENERATED ... AS IDENTITY: the counter's next value is the
+        // default; the column is NOT NULL. `ALWAYS` also refuses given values.
+        let mut counter = serial.map(|_| NEXT_VALUE_DEFAULT);
+        for option in &c.options {
+            if let ColumnOption::Generated { generated_as, .. } = &option.option {
+                if !matches!(ty, ColumnType::Int32 | ColumnType::Int64) || counter.is_some() {
+                    return Err(Error::SqlParse(format!(
+                        "binder: column '{}' cannot be an identity column here (needs INT or BIGINT, once)",
+                        c.name.value
+                    )));
+                }
+                counter = Some(if matches!(generated_as, ast::GeneratedAs::Always) {
+                    ALWAYS_IDENTITY_DEFAULT
+                } else {
+                    NEXT_VALUE_DEFAULT
+                });
+            }
+        }
         // ANSI SQL: inline PRIMARY KEY implies NOT NULL. Our catalog
         // enforces non-nullable PK columns, so collapse both cases here.
-        let nullable = !c.options.iter().any(|o| {
-            matches!(
-                o.option,
-                ColumnOption::NotNull
-                    | ColumnOption::Unique {
-                        is_primary: true,
-                        ..
-                    }
-            )
+        let nullable = counter.is_none()
+            && !c.options.iter().any(|o| {
+                matches!(
+                    o.option,
+                    ColumnOption::NotNull
+                        | ColumnOption::Unique {
+                            is_primary: true,
+                            ..
+                        }
+                )
+            });
+        let mut defaults = c.options.iter().filter_map(|o| match &o.option {
+            ColumnOption::Default(expr) => Some(expr),
+            _ => None,
         });
+        let default = match (defaults.next(), defaults.next()) {
+            (Some(_), _) if counter.is_some() => {
+                return Err(Error::SqlParse(format!(
+                    "binder: both default and identity specified for column '{}'",
+                    c.name.value
+                )))
+            }
+            (None, _) => counter.map(Value::Int64),
+            (Some(expr), None) if is_now_call(expr) => {
+                if ty != ColumnType::Timestamp {
+                    return Err(Error::SqlParse(format!(
+                        "binder: DEFAULT now() needs a TIMESTAMP column, '{}' is {ty:?}",
+                        c.name.value
+                    )));
+                }
+                Some(Value::Timestamp(DEFAULT_NOW_MICROS))
+            }
+            (Some(expr), None) if is_epoch_now_int(expr) => {
+                if ty != ColumnType::Int32 {
+                    return Err(Error::SqlParse(format!(
+                        "binder: DEFAULT EXTRACT(EPOCH FROM now())::int needs an INT column, '{}' is {ty:?}",
+                        c.name.value
+                    )));
+                }
+                Some(Value::Timestamp(DEFAULT_EPOCH_NOW))
+            }
+            (Some(expr), None) => Some(literal_from_expr(expr.clone(), &ty)?),
+            (Some(_), Some(_)) => {
+                return Err(Error::SqlParse(format!(
+                    "binder: multiple default values specified for column '{}'",
+                    c.name.value
+                )))
+            }
+        };
+        for option in &c.options {
+            if let ColumnOption::ForeignKey {
+                foreign_table,
+                referred_columns,
+                ..
+            } = &option.option
+            {
+                self.check_reference(foreign_table, referred_columns)?;
+            }
+        }
         Ok(ColumnDef {
             name: c.name.value.clone(),
             ty,
             nullable,
-            default: None,
+            default,
         })
+    }
+
+    /// `REFERENCES table [(column)]`: the table and the column must exist.
+    // NOTE (owner decision 2026-12-15): REFERENCES is accepted and not enforced;
+    // DOOMbench never violates one. Nothing is stored.
+    fn check_reference(&self, foreign_table: &ObjectName, referred: &[ast::Ident]) -> Result<()> {
+        let schema = self
+            .catalog
+            .get_table(&object_name_to_string(foreign_table))?;
+        match referred.first() {
+            Some(column) if !schema.columns.iter().any(|c| c.name == column.value) => {
+                Err(Error::SqlParse(format!(
+                    "binder: column '{}' referenced in REFERENCES does not exist in table '{}'",
+                    column.value, schema.name
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1351,7 +1496,9 @@ impl<E: StorageEngine> Binder<E> {
         // Column list. INSERT INTO t VALUES … → schema order;
         // INSERT INTO t (a, b) VALUES … → those columns in that order.
         let col_indices: Vec<usize> = if ins.columns.is_empty() {
-            (0..schema.columns.len()).collect()
+            (0..schema.columns.len())
+                .filter(|&i| !schema.columns[i].is_hidden())
+                .collect()
         } else {
             ins.columns
                 .iter()
@@ -1359,7 +1506,7 @@ impl<E: StorageEngine> Binder<E> {
                     schema
                         .columns
                         .iter()
-                        .position(|c| c.name == ident.value)
+                        .position(|c| c.name == ident.value && !c.is_hidden())
                         .ok_or_else(|| {
                             Error::SqlParse(format!(
                                 "column '{}' not found in table '{}'",
@@ -1391,10 +1538,16 @@ impl<E: StorageEngine> Binder<E> {
             // Build a full-width row of Expressions; fill specified columns,
             // leave others as Literal(Null) (column list semantics).
             let mut full: Vec<Expression> = (0..schema.columns.len())
-                .map(|_| Expression::Literal(Value::Null))
-                .collect();
+                .map(|index| omitted_column_value(&schema, index))
+                .collect::<Result<_>>()?;
             for (src_pos, expr) in row.into_iter().enumerate() {
                 let dst = col_indices[src_pos];
+                if schema.columns[dst].is_always_identity() {
+                    return Err(Error::SqlParse(format!(
+                        "cannot insert a non-DEFAULT value into column \"{}\"",
+                        schema.columns[dst].name
+                    )));
+                }
                 full[dst] = insert_value_expr(self, expr, &schema.columns[dst].ty)?;
             }
             rows.push(full);
@@ -1446,6 +1599,11 @@ impl<E: StorageEngine> Binder<E> {
                 }
             };
             let idx = column_index(&scope, &col_name)?;
+            if schema.columns[idx].is_always_identity() {
+                return Err(Error::SqlParse(format!(
+                    "column \"{col_name}\" can only be updated to DEFAULT"
+                )));
+            }
             // NOTE (Q-107): the row stays under its OLD storage key, so a later
             // lookup by the new key finds nothing. Refused (even `SET id = id`,
             // the simplest rule) until the row move lands; then remove this.
@@ -1643,6 +1801,20 @@ fn refuse_present(clauses: &[(bool, &str)]) -> Result<()> {
 }
 
 /// Postgres wording: `multiple primary keys for table "t" are not allowed`.
+/// NOTE (DB-04): an unconstrained numeric is no key column. A key is
+/// encoded by its mantissa at one column-wide scale, and 1.5 and 1.50 must be
+/// one key; Postgres allows it. DOOMbench keys none.
+fn refuse_numeric_key(column: &ColumnDef) -> Result<()> {
+    if column.ty == ColumnType::Numeric {
+        return Err(Error::SqlParse(format!(
+            "binder: column '{}' is an unconstrained NUMERIC, which cannot be a key; \
+             declare NUMERIC(p, s)",
+            column.name
+        )));
+    }
+    Ok(())
+}
+
 fn multiple_primary_keys() -> Error {
     Error::SqlParse("binder: multiple primary keys for table are not allowed".into())
 }
@@ -1653,6 +1825,31 @@ fn refused_q107() -> Error {
 
 fn refused(clause: &str) -> Error {
     Error::SqlParse(format!("binder: {clause} is not supported"))
+}
+
+/// A column default must fit its column, as an INSERT value must (Postgres
+/// refuses a bad default at CREATE TABLE, not at the first INSERT). Excess
+/// trailing spaces of a text default are cut, as on assignment.
+fn check_defaults_fit(name: &str, columns: &mut [ColumnDef], primary_key: &[usize]) -> Result<()> {
+    let probe = Schema {
+        name: name.to_string(),
+        table_id: TableId(0),
+        columns: columns.to_vec(),
+        primary_key: primary_key.to_vec(),
+    };
+    for (idx, column) in columns.iter_mut().enumerate() {
+        let Some(default) = &column.default else {
+            continue;
+        };
+        if column.is_counter() || *default == Value::Timestamp(DEFAULT_EPOCH_NOW) {
+            continue;
+        }
+        let fitted = cut_excess_spaces(&probe.columns[idx], default);
+        check_type_compat_one(&probe, idx, &fitted)?;
+        check_value_bounds_one(&probe, idx, &fitted)?;
+        column.default = Some(fitted);
+    }
+    Ok(())
 }
 
 /// `DROP TABLE [IF EXISTS] name [, name ...]`. Other object kinds, CASCADE,
@@ -1872,19 +2069,57 @@ fn refuse_unread_column_options(c: &AstColumnDef) -> Result<()> {
                 .is_some()
                 .then_some("a DEFERRABLE characteristic on PRIMARY KEY"),
             ColumnOption::Unique {
-                is_primary: false, ..
-            } => Some("UNIQUE"),
-            ColumnOption::Default(_) => Some("DEFAULT"),
+                is_primary: false,
+                characteristics,
+            } => characteristics
+                .is_some()
+                .then_some("a DEFERRABLE characteristic on UNIQUE"),
+            ColumnOption::Default(expr) => (!is_default_literal(expr) && !is_epoch_now_int(expr))
+                .then_some("a DEFAULT expression (only literals)"),
             ColumnOption::Materialized(_) => Some("MATERIALIZED"),
             ColumnOption::Ephemeral(_) => Some("EPHEMERAL"),
             ColumnOption::Alias(_) => Some("ALIAS"),
-            ColumnOption::ForeignKey { .. } => Some("REFERENCES (foreign key)"),
+            ColumnOption::ForeignKey {
+                foreign_table: _,
+                referred_columns,
+                on_delete,
+                on_update,
+                characteristics,
+            } => {
+                if referred_columns.len() > 1 {
+                    Some("REFERENCES with several columns")
+                } else if on_delete.is_some() || on_update.is_some() {
+                    Some("ON DELETE / ON UPDATE on REFERENCES")
+                } else {
+                    characteristics
+                        .is_some()
+                        .then_some("a DEFERRABLE characteristic on REFERENCES")
+                }
+            }
             ColumnOption::Check(_) => Some("CHECK"),
             ColumnOption::DialectSpecific(_) => Some("a dialect-specific column option"),
             ColumnOption::CharacterSet(_) => Some("CHARACTER SET"),
             ColumnOption::Comment(_) => Some("a column COMMENT"),
             ColumnOption::OnUpdate(_) => Some("ON UPDATE"),
-            ColumnOption::Generated { .. } => Some("GENERATED / IDENTITY"),
+            ColumnOption::Generated {
+                generated_as,
+                sequence_options,
+                generation_expr,
+                generation_expr_mode,
+                generated_keyword: _,
+            } => {
+                if generation_expr.is_some()
+                    || generation_expr_mode.is_some()
+                    || matches!(generated_as, ast::GeneratedAs::ExpStored)
+                {
+                    Some("GENERATED ... AS (expression)")
+                } else {
+                    sequence_options
+                        .as_ref()
+                        .is_some_and(|options| !options.is_empty())
+                        .then_some("sequence options on IDENTITY")
+                }
+            }
             ColumnOption::Options(_) => Some("a column OPTIONS list"),
         };
         if let Some(clause) = unread {
@@ -1892,6 +2127,109 @@ fn refuse_unread_column_options(c: &AstColumnDef) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What an INSERT stores in a column it does not name: the column's default
+/// (a `now()` call is evaluated for this statement), else NULL. An explicit
+/// NULL is not an omitted column and stays NULL.
+fn omitted_column_value(table: &Schema, index: usize) -> Result<Expression> {
+    let column = &table.columns[index];
+    match &column.default {
+        None => Ok(Expression::Literal(Value::Null)),
+        Some(_) if column.is_counter() => {
+            let width = if column.ty == ColumnType::Int32 { 4 } else { 8 };
+            Ok(Expression::Function {
+                id: FunctionId::NextValue,
+                args: vec![
+                    Expression::Literal(Value::Int64(i64::from(table.table_id.0))),
+                    Expression::Literal(Value::Int64(index as i64)),
+                    Expression::Literal(Value::Int64(width)),
+                ],
+            })
+        }
+        Some(Value::Timestamp(DEFAULT_NOW_MICROS)) => bind_call("now", Vec::new(), &[]),
+        Some(Value::Timestamp(DEFAULT_EPOCH_NOW)) => Ok(Expression::Cast {
+            input: Box::new(bind_call(
+                "?extract_epoch",
+                vec![bind_call("now", Vec::new(), &[])?],
+                &[],
+            )?),
+            to: ColumnType::Int32,
+        }),
+        Some(value) => Ok(Expression::Literal(value.clone())),
+    }
+}
+
+/// Byte width of a SERIAL (4) or BIGSERIAL (8) column type, `None` for any
+/// other type. The parser reads these as custom type names.
+fn serial_width(ty: &AstDataType) -> Option<u8> {
+    let AstDataType::Custom(ObjectName(parts), modifiers) = ty else {
+        return None;
+    };
+    let [name] = parts.as_slice() else {
+        return None;
+    };
+    if !modifiers.is_empty() {
+        return None;
+    }
+    match name.value.to_ascii_lowercase().as_str() {
+        "serial" | "serial4" => Some(4),
+        "bigserial" | "serial8" => Some(8),
+        _ => None,
+    }
+}
+
+/// A DEFAULT the binder can read: a number, string, boolean or NULL literal,
+/// with an optional minus sign on a number, or `now()`.
+fn is_default_literal(expr: &AstExpr) -> bool {
+    is_now_call(expr)
+        || match expr {
+            AstExpr::Value(AstValue::Placeholder(_)) => false,
+            AstExpr::Value(_) => true,
+            AstExpr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => matches!(**expr, AstExpr::Value(AstValue::Number(..))),
+            _ => false,
+        }
+}
+
+/// `EXTRACT(EPOCH FROM now())::int`, `now()` alone or in parentheses: the one
+/// DEFAULT expression DOOMbench declares (`players.last_ammo_refill`). Other
+/// expressions stay refused.
+fn is_epoch_now_int(expr: &AstExpr) -> bool {
+    let AstExpr::Cast {
+        kind: ast::CastKind::DoubleColon,
+        expr,
+        data_type: AstDataType::Int(None) | AstDataType::Integer(None) | AstDataType::Int4(None),
+        format: None,
+    } = expr
+    else {
+        return false;
+    };
+    let AstExpr::Extract {
+        field: ast::DateTimeField::Epoch,
+        expr,
+        ..
+    } = &**expr
+    else {
+        return false;
+    };
+    match &**expr {
+        AstExpr::Nested(inner) => is_now_call(inner),
+        other => is_now_call(other),
+    }
+}
+
+/// `now()` with no arguments (the only function a DEFAULT may call).
+fn is_now_call(expr: &AstExpr) -> bool {
+    let AstExpr::Function(func) = expr else {
+        return false;
+    };
+    object_name_to_string(&func.name).eq_ignore_ascii_case("now")
+        && matches!(&func.args, ast::FunctionArguments::List(list) if list.args.is_empty())
+        && func.over.is_none()
+        && func.filter.is_none()
 }
 
 /// `INSERT` fields the binder does not read. Exhaustive destructure, as for
@@ -2217,6 +2555,28 @@ fn bind_select_items<E: StorageEngine>(
             return Err(Error::SqlParse(
                 "binder: SELECT * with no tables specified is not valid".into(),
             ));
+        }
+        // A table with a hidden row key must not show it: list the visible
+        // columns (the hidden one is always last, so positions are unchanged).
+        let visible: Vec<usize> = scope
+            .tables
+            .iter()
+            .flat_map(|t| {
+                t.schema
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !c.is_hidden())
+                    .map(move |(i, _)| t.column_offset + i)
+            })
+            .collect();
+        let hides_a_column = scope
+            .tables
+            .iter()
+            .any(|t| t.schema.columns.iter().any(|c| c.is_hidden()));
+        if hides_a_column {
+            let aliases = vec![None; visible.len()];
+            return Ok((visible, Vec::new(), Vec::new(), aliases));
         }
         return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     }
@@ -3009,7 +3369,28 @@ fn insert_value_expr<E: StorageEngine>(
             "use $1, $2, … for parameter placeholders in INSERT VALUES".into(),
         ));
     }
-    literal_from_expr(e, target_ty).map(Expression::Literal)
+    let is_literal = match &e {
+        AstExpr::Value(_) | AstExpr::TypedString { .. } => true,
+        AstExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => matches!(**expr, AstExpr::Value(AstValue::Number(..))),
+        _ => false,
+    };
+    if is_literal {
+        return literal_from_expr(e, target_ty).map(Expression::Literal);
+    }
+    // NOTE (DB-01a): a column-free expression (`PI()/3`, DOOMbench
+    // schema.sql) binds in an empty scope and converts with the assignment
+    // rule; `plan_insert` evaluates it once. A column reference fails to
+    // resolve here, as in Postgres.
+    let scope = Scope {
+        tables: Vec::new(),
+        correlated_columns: Vec::new(),
+        outer_refs: RefCell::new(Vec::new()),
+    };
+    let bound = bind_expression(&scope, e, binder)?;
+    assign_to_column(&[], bound, *target_ty)
 }
 
 /// Convert an AST expression that must be a literal (used by INSERT VALUES).
@@ -3066,6 +3447,8 @@ fn ast_value_to_value(v: AstValue, target_ty: &ColumnType) -> Result<Value> {
             ty @ (ColumnType::Int32
             | ColumnType::Int64
             | ColumnType::Decimal { .. }
+            | ColumnType::Float8
+            | ColumnType::Numeric
             | ColumnType::Varchar(_)
             | ColumnType::Char(_)),
         ) => type_untyped(ast_value_to_value_unconstrained(v)?, *ty, Context::Assign),
@@ -3077,6 +3460,39 @@ fn ast_value_to_value(v: AstValue, target_ty: &ColumnType) -> Result<Value> {
             other_v, other_ty
         ))),
     }
+}
+
+/// `1.5e3` as `1500`, `15e-1` as `1.5`: the same digits with the point moved,
+/// so the numeric keeps the scale Postgres gives it (`1.50e1` is `15.0`).
+fn number_without_exponent(n: &str) -> Result<String> {
+    let invalid = || Error::SqlParse(format!("binder: invalid number literal {n}"));
+    let (mantissa, exponent) = n.split_once(['e', 'E']).ok_or_else(invalid)?;
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa),
+    };
+    let exponent: i64 = exponent.parse().map_err(|_| invalid())?;
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    // Beyond this the numeric cannot hold the value anyway (18 digits).
+    if exponent.unsigned_abs() > 64 {
+        return Err(Error::NumericOverflow(format!(
+            "number literal {n} is out of range for this engine's numeric"
+        )));
+    }
+    let point = whole.len() as i64 + exponent;
+    let plain = if point <= 0 {
+        format!("0.{}{digits}", "0".repeat(point.unsigned_abs() as usize))
+    } else if point as usize >= digits.len() {
+        format!("{digits}{}", "0".repeat(point as usize - digits.len()))
+    } else {
+        let (int, frac) = digits.split_at(point as usize);
+        format!("{int}.{frac}")
+    };
+    Ok(format!("{sign}{plain}"))
 }
 
 /// Parse a decimal string ("123.45") at a target scale.
@@ -3208,6 +3624,16 @@ fn scalar_call_parts(e: &AstExpr) -> Result<Option<(String, Vec<AstExpr>)>> {
             "position".to_string(),
             vec![(**expr).clone(), (**r#in).clone()],
         ),
+        // The parser reads `floor(x)` as its own node, not a function call.
+        // Postgres has no `floor(x, n)` and no `floor(x TO field)`.
+        AstExpr::Floor { expr, field } => {
+            if *field != ast::CeilFloorKind::DateTimeField(ast::DateTimeField::NoDateTime) {
+                return Err(Error::SqlParse(
+                    "binder: function floor takes one argument".into(),
+                ));
+            }
+            ("floor".to_string(), vec![(**expr).clone()])
+        }
         AstExpr::Trim {
             expr,
             trim_where,
@@ -3421,10 +3847,15 @@ fn bind_expression<E: StorageEngine>(
             })
         }
         AstExpr::Extract { field, expr, .. } => {
-            // Only YEAR is supported; other fields are a loud, named refusal.
+            // Only YEAR and EPOCH are supported; other fields are a loud,
+            // named refusal.
+            if field == ast::DateTimeField::Epoch {
+                let arg = bind_expression(scope, *expr, binder)?;
+                return bind_call("?extract_epoch", vec![arg], &scope_column_types(scope));
+            }
             if !matches!(field, ast::DateTimeField::Year) {
                 return Err(Error::SqlParse(format!(
-                    "binder: EXTRACT({field}) not supported (only YEAR)"
+                    "binder: EXTRACT({field}) not supported (only YEAR and EPOCH)"
                 )));
             }
             let arg = bind_expression(scope, *expr, binder)?;
@@ -3578,6 +4009,15 @@ fn promote_operands(
     let add_sub = matches!(op, BinaryOp::Add | BinaryOp::Sub);
     Ok(match (lt, rt) {
         (a, b) if a == b => (l, r),
+        // float8 is the top of the order (DB-01a): the other operand, any
+        // integer or numeric, converts to float8, as Postgres casts it.
+        (ColumnType::Float8, _) => (l, cast_to(r, ColumnType::Float8)),
+        (_, ColumnType::Float8) => (cast_to(l, ColumnType::Float8), r),
+        // An unconstrained numeric is next (DB-04): the other operand, an
+        // integer or a constrained numeric, becomes one too; the values keep
+        // their scales and the arithmetic aligns them (`align_scales`).
+        (ColumnType::Numeric, _) => (l, cast_to(r, ColumnType::Numeric)),
+        (_, ColumnType::Numeric) => (cast_to(l, ColumnType::Numeric), r),
         // Same scale: the precisions differ but the values already align.
         (ColumnType::Decimal { scale: s1, .. }, ColumnType::Decimal { scale: s2, .. })
             if s1 == s2 =>
@@ -3612,7 +4052,11 @@ fn decimal_of_scale(scale: u8) -> ColumnType {
 fn is_number(ty: &ColumnType) -> bool {
     matches!(
         ty,
-        ColumnType::Int32 | ColumnType::Int64 | ColumnType::Decimal { .. }
+        ColumnType::Int32
+            | ColumnType::Int64
+            | ColumnType::Decimal { .. }
+            | ColumnType::Float8
+            | ColumnType::Numeric
     )
 }
 
@@ -3634,12 +4078,13 @@ fn type_name(ty: &ColumnType) -> &'static str {
     match ty {
         ColumnType::Int32 => "integer",
         ColumnType::Int64 => "bigint",
-        ColumnType::Decimal { .. } => "numeric",
+        ColumnType::Decimal { .. } | ColumnType::Numeric => "numeric",
         ColumnType::Varchar(_) | ColumnType::Char(_) => "character varying",
         ColumnType::Boolean => "boolean",
         ColumnType::Date => "date",
         ColumnType::Timestamp => "timestamp without time zone",
         ColumnType::Bytes(_) => "bytea",
+        ColumnType::Float8 => "double precision",
     }
 }
 
@@ -3730,6 +4175,7 @@ fn negate(types: &[ColumnType], inner: Expression) -> Result<Expression> {
                 d.scale(),
             )))
         }
+        Expression::Literal(Value::Float8(f)) => Some(Value::Float8(Float8(-f.0))),
         Expression::Literal(Value::Varchar(_) | Value::Null) => {
             return Err(Error::SqlParse(
                 "binder: operator is not unique: - unknown; add a CAST".into(),
@@ -3739,6 +4185,16 @@ fn negate(types: &[ColumnType], inner: Expression) -> Result<Expression> {
     };
     if let Some(value) = folded {
         return Ok(Expression::Literal(value));
+    }
+    // A float is negated as `-1 * x`, not `0 - x`: IEEE `0 - 0` is `+0`, and
+    // Postgres' `-x` of `0` is `-0` (and of `-0` is `0`). `-1 * x` is exact
+    // and can neither overflow nor underflow.
+    if inner.column_type(types) == Some(ColumnType::Float8) {
+        return Ok(Expression::BinaryOp {
+            op: BinaryOp::Mul,
+            left: Box::new(Expression::Literal(Value::Float8(Float8(-1.0)))),
+            right: Box::new(inner),
+        });
     }
     let zero = Expression::Literal(Value::Int32(0));
     let (zero, inner) = align_operands(types, BinaryOp::Sub, zero, inner)?;
@@ -4069,8 +4525,22 @@ fn ast_value_to_value_unconstrained(v: AstValue) -> Result<Value> {
             // Postgres literal typing: a whole number is integer when it
             // fits int4 and bigint when it fits int8 (`-2147483648` is an
             // integer, `-2147483649` a bigint). Beyond bigint, or with a
-            // point, it is a numeric.
-            if let Ok(i) = n.parse::<i64>() {
+            // point, it is a numeric. With an exponent it is a numeric too
+            // (`1e9` is numeric 1000000000, never a float, in Postgres).
+            if n.contains(['e', 'E']) {
+                let plain = number_without_exponent(&n)?;
+                let scale = plain.split_once('.').map_or(0, |(_, f)| f.len());
+                let scale = u8::try_from(scale)
+                    .ok()
+                    .filter(|&scale| scale <= Decimal::MAX_SCALE)
+                    .ok_or_else(|| {
+                        Error::NumericOverflow(format!(
+                            "number literal {n} needs more than {} fractional digits",
+                            Decimal::MAX_SCALE
+                        ))
+                    })?;
+                Ok(Value::Decimal(decimal_from_str(&plain, scale)?))
+            } else if let Ok(i) = n.parse::<i64>() {
                 Ok(whole_number_value(i))
             } else if n.contains('.') {
                 let fraction_digits = n.split_once('.').map_or(0, |(_, f)| f.len());
@@ -4597,6 +5067,7 @@ fn finish_compare(
     l: Expression,
     r: Expression,
 ) -> Result<Predicate> {
+    let (l, r) = float_compare_operands(types, l, r);
     let (l, r) = narrow_compare_operands(scope, l, r);
     check_comparable(types, op, &l, &r)?;
     Ok(Predicate::Compare {
@@ -4604,6 +5075,32 @@ fn finish_compare(
         left: l,
         right: r,
     })
+}
+
+/// A comparison of a float8 with an integer or numeric is a float8 comparison
+/// in Postgres (the other side converts to float8). Cast it here so every
+/// comparison the plan holds is float-with-float: a hash join or an index
+/// probe then never meets a float key beside an int key (their join keys
+/// differ although `compare_sql` calls them equal), and a literal folds to a
+/// float8 literal that probes a float index.
+fn float_compare_operands(
+    types: &[ColumnType],
+    l: Expression,
+    r: Expression,
+) -> (Expression, Expression) {
+    match (l.column_type(types), r.column_type(types)) {
+        (Some(ColumnType::Float8), Some(other))
+            if other != ColumnType::Float8 && is_number(&other) =>
+        {
+            (l, cast_to(r, ColumnType::Float8))
+        }
+        (Some(other), Some(ColumnType::Float8))
+            if other != ColumnType::Float8 && is_number(&other) =>
+        {
+            (cast_to(l, ColumnType::Float8), r)
+        }
+        _ => (l, r),
+    }
 }
 
 /// The number type rule for comparisons: two operands of known type must be
@@ -4808,13 +5305,17 @@ fn map_compare_op(op: &BinaryOperator) -> Result<CompareOp> {
 /// - `Varchar/CharacterVarying/CharVarying(length)`: `(n)` and `(n CHARACTERS)`
 ///   honored up to u16; no length (unbounded in Postgres), `(MAX)`, an
 ///   `OCTETS` unit and `(0)` refused.
-/// - `Char/Character(length)`: same; bare `CHAR` is refused (NOTE (DB-43) below).
+/// - `Char/Character(length)`: same; bare `CHAR` is `CHAR(1)`.
 /// - `Decimal/Numeric(info)`: `(p)` is scale 0 and `(p, s)` exact, as in
-///   Postgres; bare `NUMERIC` is unconstrained there, so it is refused.
+///   Postgres; bare `NUMERIC` is unconstrained (DB-04): each value keeps its
+///   own scale, within `Decimal`'s digit limit.
 /// - `Timestamp(precision, timezone)`: stored as UTC-free microseconds, so
 ///   only precision 6 (or none) and no time zone are honored.
 /// - `Boolean/Bool`, `Date`: no modifiers.
-/// - everything else (SMALLINT, FLOAT, REAL, DOUBLE, TEXT, BYTEA, TIME,
+/// - `Text`: the unbounded string (`VARCHAR(65535)`).
+/// - `DOUBLE PRECISION`, `FLOAT8`, `FLOAT`, `FLOAT(25..=53)`: float8 (DB-01a);
+///   `REAL`, `FLOAT4`, `FLOAT(1..=24)` (a 4-byte float) refused.
+/// - everything else (SMALLINT, DOUBLE, BYTEA, TIME,
 ///   arrays, UNSIGNED, custom names): refused by the last arm.
 fn map_data_type(t: &AstDataType) -> Result<ColumnType> {
     match t {
@@ -4837,16 +5338,18 @@ fn map_data_type(t: &AstDataType) -> Result<ColumnType> {
             "VARCHAR",
             n.as_ref(),
         )?)),
-        // NOTE (DB-43): a bare CHAR is CHAR(1) in Postgres, but lengths here count
-        // UTF-8 bytes, so `'é'` would not fit. Refused until DB-43 makes lengths
-        // count characters; then allow the bare form as CHAR(1).
+        // A bare CHAR is CHAR(1), as in Postgres.
+        AstDataType::Char(None) | AstDataType::Character(None) => Ok(ColumnType::Char(1)),
         AstDataType::Char(n) | AstDataType::Character(n) => {
             Ok(ColumnType::Char(character_length("CHAR", n.as_ref())?))
         }
+        // NOTE: TEXT is the engine's unbounded string, the same type as an
+        // unbounded VARCHAR (accepted: Postgres treats them alike too).
+        AstDataType::Text => Ok(ColumnType::Varchar(u16::MAX)),
         AstDataType::Boolean | AstDataType::Bool => Ok(ColumnType::Boolean),
         AstDataType::Decimal(info) | AstDataType::Numeric(info) => {
             if matches!(info, ast::ExactNumberInfo::None) {
-                return Err(refused("NUMERIC without a precision"));
+                return Ok(ColumnType::Numeric);
             }
             let (precision, scale) = decimal_args(info)?;
             Ok(ColumnType::Decimal { precision, scale })
@@ -4867,6 +5370,22 @@ fn map_data_type(t: &AstDataType) -> Result<ColumnType> {
             }
         }
         AstDataType::Date => Ok(ColumnType::Date),
+        // Postgres: FLOAT(p) is real for p in 1..=24 and double precision for
+        // 25..=53; outside 1..=53 it is an error.
+        AstDataType::DoublePrecision | AstDataType::Float8 | AstDataType::Float(None) => {
+            Ok(ColumnType::Float8)
+        }
+        AstDataType::Float(Some(bits)) => match bits {
+            25..=53 => Ok(ColumnType::Float8),
+            1..=24 => Err(refused(&format!("FLOAT({bits}) (real, 4-byte float)"))),
+            0 => Err(Error::SqlParse(
+                "binder: precision for type float must be at least 1 bit".into(),
+            )),
+            _ => Err(Error::SqlParse(
+                "binder: precision for type float must be less than 54 bits".into(),
+            )),
+        },
+        AstDataType::Real | AstDataType::Float4 => Err(refused("REAL (4-byte float)")),
         other => Err(Error::SqlParse(format!(
             "binder: data type {:?} unsupported",
             other
@@ -4960,7 +5479,6 @@ fn cast_target_type(kind: &ast::CastKind, t: &AstDataType, has_format: bool) -> 
         _ => {}
     }
     match t {
-        AstDataType::Text => Ok(ColumnType::Varchar(u16::MAX)),
         AstDataType::Varchar(None)
         | AstDataType::CharacterVarying(None)
         | AstDataType::CharVarying(None) => Ok(ColumnType::Varchar(u16::MAX)),
@@ -5171,6 +5689,7 @@ fn map_expr(e: &AstExpr, f: &mut dyn FnMut(&AstExpr) -> Option<AstExpr>) -> AstE
             **expr = map_expr(expr, f);
             **r#in = map_expr(r#in, f);
         }
+        AstExpr::Floor { expr, .. } => **expr = map_expr(expr, f),
         AstExpr::Case {
             operand,
             conditions,
@@ -5256,7 +5775,7 @@ fn reshape_items(
         let mut items = Vec::new();
         for t in &scope.tables {
             let qualifier = t.alias.clone().unwrap_or_else(|| t.table_name.clone());
-            for c in &t.schema.columns {
+            for c in t.schema.columns.iter().filter(|c| !c.is_hidden()) {
                 let parts = vec![ast::Ident::new(&qualifier), ast::Ident::new(&c.name)];
                 items.push((AstExpr::CompoundIdentifier(parts), None));
             }
@@ -5721,11 +6240,20 @@ mod tests {
     }
 
     #[test]
-    fn create_table_requires_primary_key() {
+    fn create_table_without_primary_key_gets_a_hidden_last_key_column() {
         let (binder, _dir) = fresh_catalog();
-        let stmts = parse("CREATE TABLE t (id INT)").unwrap();
-        let err = binder.bind(stmts.into_iter().next().unwrap()).unwrap_err();
-        assert!(matches!(err, Error::SqlParse(ref m) if m.contains("PRIMARY KEY")));
+        match bind_first(&binder, "CREATE TABLE t (id INT)") {
+            LogicalPlan::CreateTable {
+                columns,
+                primary_key,
+                ..
+            } => {
+                assert_eq!(columns.len(), 2);
+                assert!(columns[1].is_hidden() && columns[1].is_counter());
+                assert_eq!(primary_key, vec![1]);
+            }
+            other => panic!("expected CreateTable, got {other:?}"),
+        }
     }
 
     // Helper: install a warehouse schema so the remaining tests can resolve names.

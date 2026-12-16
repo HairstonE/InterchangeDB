@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::{Error, Result};
 use crate::sql::ir::cast::{cast_value, record_cast_fault, type_untyped, Context};
 use crate::sql::ir::function::{self, division_by_zero, out_of_range, FunctionId};
+use crate::types::decimal::align_scales;
 use crate::types::Tuple;
 use crate::types::{ColumnType, Decimal, Value};
 
@@ -951,6 +952,10 @@ fn unify_case_type(a: ColumnType, b: ColumnType) -> Option<ColumnType> {
             precision: p1.max(p2),
             scale: s1,
         }),
+        // An unconstrained numeric holds a decimal of any scale as it is
+        // (DB-04), so a constrained branch's value needs no cast.
+        (ColumnType::Numeric, ColumnType::Decimal { .. })
+        | (ColumnType::Decimal { .. }, ColumnType::Numeric) => Some(ColumnType::Numeric),
         (x, y) if x == y => Some(x),
         _ => None,
     }
@@ -976,6 +981,13 @@ fn infer_binary_op_type(op: BinaryOp, l: ColumnType, r: ColumnType) -> Option<Co
         // precision (see `eval_binary_op`'s Int×Decimal arms).
         (Int32 | Int64, Decimal { precision, scale }) => decimal_op_type(op, precision, 0, scale),
         (Decimal { precision, scale }, Int32 | Int64) => decimal_op_type(op, precision, scale, 0),
+        // float8 with any number is float8 (`eval_binary_op`'s float arms).
+        (Float8, Int32 | Int64 | Decimal { .. } | Float8 | Numeric)
+        | (Int32 | Int64 | Decimal { .. } | Numeric, Float8) => Some(Float8),
+        // An unconstrained numeric with an integer or numeric stays one
+        // (DB-04): each result value carries the scale its operation gives.
+        (Numeric, Int32 | Int64 | Decimal { .. } | Numeric)
+        | (Int32 | Int64 | Decimal { .. }, Numeric) => Some(Numeric),
         // Every other pair is NULL in `eval_binary_op`.
         _ => None,
     }
@@ -984,20 +996,15 @@ fn infer_binary_op_type(op: BinaryOp, l: ColumnType, r: ColumnType) -> Option<Co
 /// Decimal-op scale algebra (`s1` = left scale, `s2` = right scale,
 /// `precision` from the left operand), an exact mirror of the runtime
 /// `Decimal` methods:
-/// - Add/Sub require equal scales (else `None`, mirroring the runtime NULL —
-///   `add`/`sub` reject a scale mismatch), keeping the shared scale.
+/// - Add/Sub take the larger scale (DB-04: the runtime aligns the operands,
+///   as Postgres; typed operands already share a scale after binding).
 /// - Mul promotes, summing the operand scales.
 /// - Div is native max-scale: result scale = `max(s1, s2)`, no equal-scale
 ///   requirement (mirrors `Decimal::div`), so a scale-4 ÷ scale-2 division
 ///   (TPC-H Q14) infers a scale-4 result instead of bailing to `None`.
 fn decimal_op_type(op: BinaryOp, precision: u8, s1: u8, s2: u8) -> Option<ColumnType> {
     let scale = match op {
-        BinaryOp::Add | BinaryOp::Sub => {
-            if s1 != s2 {
-                return None;
-            }
-            s1
-        }
+        BinaryOp::Add | BinaryOp::Sub => s1.max(s2),
         BinaryOp::Mul => {
             // Scales are individually catalog-bounded ≤ MAX_SCALE, so their
             // sum can't overflow the u8 — but (unlike Div's max()) the sum CAN
@@ -1720,6 +1727,15 @@ fn eval_binary_op(op: BinaryOp, l: Value, r: Value) -> Value {
         (Value::Decimal(a), Value::Int64(b)) => {
             apply_decimal_op(op, &a, &Decimal::from_i64_with_scale(b, 0))
         }
+        (Value::Float8(a), Value::Float8(b)) => float8_op(op, a.0, b.0),
+        // A float beside an integer or numeric whose type was known only at
+        // run time (a subquery result): Postgres converts it to float8.
+        (Value::Float8(a), other @ (Value::Int32(_) | Value::Int64(_) | Value::Decimal(_))) => {
+            float8_op(op, a.0, other.as_f64().expect("a number"))
+        }
+        (other @ (Value::Int32(_) | Value::Int64(_) | Value::Decimal(_)), Value::Float8(b)) => {
+            float8_op(op, other.as_f64().expect("a number"), b.0)
+        }
         (l, r) => Err(Error::Internal(format!(
             "arithmetic on {:?} and {:?}: the binder must give both operands one type",
             l.type_of(),
@@ -1730,6 +1746,43 @@ fn eval_binary_op(op: BinaryOp, l: Value, r: Value) -> Value {
         record_cast_fault(err);
         Value::Null
     })
+}
+
+/// IEEE float8 arithmetic with Postgres' checks (`float.c`): dividing by zero
+/// is an error unless the dividend is NaN; a result that becomes infinite
+/// from finite operands is `value out of range: overflow`; a `*` or `/`
+/// result of zero from nonzero (and, for `/`, finite-divisor) operands is
+/// `value out of range: underflow`. Infinities and NaN otherwise propagate.
+fn float8_op(op: BinaryOp, a: f64, b: f64) -> Result<Value> {
+    if op == BinaryOp::Div && b == 0.0 && !a.is_nan() {
+        return Err(division_by_zero());
+    }
+    let result = match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        BinaryOp::Div => a / b,
+    };
+    let finite_operands = match op {
+        BinaryOp::Div => !a.is_infinite(),
+        _ => !a.is_infinite() && !b.is_infinite(),
+    };
+    if result.is_infinite() && finite_operands {
+        return Err(Error::NumericOverflow(
+            "value out of range: overflow".into(),
+        ));
+    }
+    let underflow = match op {
+        BinaryOp::Mul => result == 0.0 && a != 0.0 && b != 0.0,
+        BinaryOp::Div => result == 0.0 && a != 0.0 && !b.is_infinite(),
+        BinaryOp::Add | BinaryOp::Sub => false,
+    };
+    if underflow {
+        return Err(Error::NumericOverflow(
+            "value out of range: underflow".into(),
+        ));
+    }
+    Ok(Value::Float8(crate::types::Float8(result)))
 }
 
 /// Checked integer arithmetic in `i64`. `type_name` names the Postgres result
@@ -1751,9 +1804,13 @@ fn int_op(op: BinaryOp, a: i64, b: i64, type_name: &str) -> Result<i64> {
 /// (scale mismatch, overflow, division by zero) is returned for the caller to
 /// park as a fault.
 fn apply_decimal_op(op: BinaryOp, a: &Decimal, b: &Decimal) -> Result<Value> {
+    // Postgres adds and subtracts at the larger scale. Two values of one
+    // constrained type already share a scale (the binder aligns them), so
+    // this widens only an unconstrained numeric's value (DB-04).
+    let aligned = || align_scales(a, b);
     let result = match op {
-        BinaryOp::Add => a.add(b),
-        BinaryOp::Sub => a.sub(b),
+        BinaryOp::Add => aligned().and_then(|(a, b)| a.add(&b)),
+        BinaryOp::Sub => aligned().and_then(|(a, b)| a.sub(&b)),
         BinaryOp::Mul => a.mul(b),
         BinaryOp::Div => a.div(b),
     };
@@ -1956,8 +2013,16 @@ mod tests {
                 scale: 2
             })
         );
-        // Add scale mismatch → None (mirrors the runtime NULL).
-        assert_eq!(add(col(0), col(1)).column_type(&types), None);
+        // Add scale mismatch → the larger scale (DB-04: was None; the runtime
+        // now aligns, Postgres 18: `1.50::numeric(12,2) + 1.5000::numeric(12,4)`
+        // is 3.0000).
+        assert_eq!(
+            add(col(0), col(1)).column_type(&types),
+            Some(ColumnType::Decimal {
+                precision: 12,
+                scale: 4
+            })
+        );
         // Mul sums scales: 2 + 4 = 6.
         assert_eq!(
             binop(BinaryOp::Mul, col(0), col(1)).column_type(&types),
@@ -2001,11 +2066,14 @@ mod tests {
                 scale: 2
             })
         );
-        // Int − Decimal is scale 0 vs 2 → mismatch → None (why Q1's
-        // `1 - l_discount` needs bind-time literal alignment).
+        // Int − Decimal is scale 0 vs 2 → the larger, 2 (DB-04: was None; the
+        // runtime now aligns, Postgres 18: `1 - 0.25::numeric(12,2)` is 0.75).
         assert_eq!(
             binop(BinaryOp::Sub, lit(Value::Int64(1)), col(0)).column_type(&types),
-            None
+            Some(ColumnType::Decimal {
+                precision: 12,
+                scale: 2
+            })
         );
     }
 
@@ -2306,9 +2374,14 @@ mod tests {
     }
 
     #[test]
-    fn decimal_add_scale_mismatch_yields_null() {
+    fn decimal_add_scale_mismatch_aligns_to_the_larger_scale() {
+        // DB-04: was NULL. Postgres 18: `SELECT 1.50 + 1.5` is 3.00 and
+        // `SELECT 1.5 - 1.50` is 0.00 (an unconstrained numeric's values
+        // carry their own scales, so a mismatch reaches the runtime).
         let f = add(lit(dec(150, 2)), lit(dec(15, 1))).compile();
-        assert_eq!(f(&vec![]), Value::Null);
+        assert_eq!(f(&vec![]), dec(300, 2));
+        let g = binop(BinaryOp::Sub, lit(dec(15, 1)), lit(dec(150, 2))).compile();
+        assert_eq!(g(&vec![]), dec(0, 2));
     }
 
     #[test]
@@ -2816,5 +2889,45 @@ mod tests {
             }),
         );
         assert!(!contains_correlated(&plain));
+    }
+
+    // ---- float8 arithmetic (DB-01a): Postgres float.c's checks ----
+
+    fn fl(x: f64) -> Value {
+        Value::Float8(crate::types::Float8(x))
+    }
+
+    /// Each case's value or error was read from Postgres 18 (psql).
+    #[test]
+    fn float8_arithmetic_follows_postgres_checks() {
+        let run =
+            |op, a: f64, b: f64| eval_with_fault(&binop(op, lit(fl(a)), lit(fl(b))).compile());
+        use BinaryOp::*;
+        assert_eq!(run(Add, 1.5, 2.0), (fl(3.5), None));
+        assert_eq!(run(Div, f64::NAN, 0.0).0, fl(f64::NAN));
+        assert_eq!(run(Mul, f64::INFINITY, 2.0), (fl(f64::INFINITY), None));
+        assert_eq!(run(Sub, f64::INFINITY, f64::INFINITY).0, fl(f64::NAN));
+        assert_eq!(run(Div, 1.0, f64::INFINITY), (fl(0.0), None));
+        for (op, a, b, message) in [
+            (Div, 1.0, 0.0, "division by zero"),
+            (Div, 0.0, 0.0, "division by zero"),
+            (Mul, 1e308, 10.0, "value out of range: overflow"),
+            (Add, 1e308, 1e308, "value out of range: overflow"),
+            (Div, 1e308, 1e-10, "value out of range: overflow"),
+            (Mul, 1e-300, 1e-300, "value out of range: underflow"),
+            (Div, 1e-300, 1e300, "value out of range: underflow"),
+            (Div, 5e-324, 2.0, "value out of range: underflow"),
+        ] {
+            let (value, fault) = run(op, a, b);
+            assert_eq!(value, Value::Null, "{a} {op:?} {b}");
+            assert!(fault.unwrap().contains(message), "{a} {op:?} {b}");
+        }
+        // An int or numeric beside a float (typed only at run time) is float8.
+        let (value, _) = eval_with_fault(&binop(Mul, lit(fl(0.5)), lit(dec(3, 1))).compile());
+        assert_eq!(value, fl(0.15));
+        assert_eq!(
+            infer_binary_op_type(Mul, ColumnType::Int32, ColumnType::Float8),
+            Some(ColumnType::Float8)
+        );
     }
 }

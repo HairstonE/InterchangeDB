@@ -38,6 +38,7 @@ use crate::execution::{Executor, Tuple};
 use crate::sql::ir::expr::Expression;
 use crate::sql::ir::function::STRING_CHARS_MAX;
 use crate::sql::ir::logical::{AggregateSpec, OrderDir};
+use crate::types::decimal::align_scales;
 use crate::types::{ColumnType, Decimal, Value};
 
 /// A per-row argument evaluator, compiled once from an aggregate's
@@ -351,7 +352,9 @@ impl AggState {
             AggregateFn::Sum(_) => {
                 match infer_arg_type(agg, input_schema)?.expect("Sum has an arg") {
                     ColumnType::Int32 | ColumnType::Int64 => Ok(AggState::SumInt(None)),
-                    ColumnType::Decimal { .. } => Ok(AggState::SumDecimal(None)),
+                    ColumnType::Decimal { .. } | ColumnType::Numeric => {
+                        Ok(AggState::SumDecimal(None))
+                    }
                     other => Err(Error::SqlParse(format!(
                         "SUM of non-numeric type {:?} not supported",
                         other
@@ -644,8 +647,10 @@ pub(crate) fn update_state(
                 Some(Value::Decimal(d)) => {
                     *acc = Some(match acc {
                         None => d,
-                        Some(prev) => prev
-                            .add(&d)
+                        // An unconstrained numeric's values differ in scale;
+                        // the sum takes the larger, as Postgres (DB-04).
+                        Some(prev) => align_scales(prev, &d)
+                            .and_then(|(prev, d)| prev.add(&d))
                             .map_err(|e| Error::SqlParse(format!("SUM: {}", e)))?,
                     });
                 }

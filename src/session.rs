@@ -84,6 +84,9 @@ pub struct Session<E: StorageEngine + 'static> {
     catalog: Arc<Catalog<E>>,
     binder: Binder<E>,
     current_txn: Option<TxnId>,
+    /// Wall clock (UTC microseconds) read at the start of the current
+    /// transaction, or of the running statement outside a block: `now()`.
+    transaction_start_micros: i64,
     log: Option<Arc<WorkloadLog>>,
     planner: Planner,
     execution_model: ExecModel,
@@ -97,6 +100,7 @@ impl<E: StorageEngine + 'static> Session<E> {
             catalog,
             binder,
             current_txn: None,
+            transaction_start_micros: 0,
             log: None,
             planner: Planner::default(),
             execution_model: ExecModel::default(),
@@ -211,6 +215,16 @@ impl<E: StorageEngine + 'static> Session<E> {
     fn execute_logical(&mut self, logical: LogicalPlan) -> Result<QueryResult> {
         // A fault parked by an earlier use of this thread must not reach this statement.
         crate::sql::ir::cast::clear_cast_fault();
+        // One clock reading per transaction; outside a block, one per statement
+        // (BEGIN reads it here, then the block keeps it).
+        if self.current_txn.is_none() {
+            self.transaction_start_micros = wall_clock_micros();
+        }
+        crate::sql::ir::function::set_transaction_start_micros(self.transaction_start_micros);
+        let catalog = self.catalog.clone();
+        crate::sql::ir::function::set_counter_source(std::rc::Rc::new(move |table_id, column| {
+            catalog.next_counter_value(crate::catalog::TableId(table_id), column)
+        }));
         match logical {
             LogicalPlan::BeginTxn => self.handle_begin(),
             LogicalPlan::CommitTxn => self.handle_commit(),
@@ -221,6 +235,9 @@ impl<E: StorageEngine + 'static> Session<E> {
                 primary_key,
                 if_not_exists,
             } => self.handle_create_table(name, columns, primary_key, if_not_exists),
+            LogicalPlan::CreateTableWithIndexes { table, indexes } => {
+                self.handle_create_table_with_indexes(*table, indexes)
+            }
             LogicalPlan::DropTable { names, if_exists } => self.handle_drop_table(names, if_exists),
             LogicalPlan::CreateIndex {
                 name,
@@ -645,6 +662,38 @@ impl<E: StorageEngine + 'static> Session<E> {
         }
     }
 
+    /// `CREATE TABLE` with column `UNIQUE`: create the table, then its unique
+    /// indexes through the `CREATE UNIQUE INDEX` path. If an index fails (its
+    /// name is taken) the new table is dropped again, so the statement leaves
+    /// nothing behind. `IF NOT EXISTS` on an existing table creates no index.
+    fn handle_create_table_with_indexes(
+        &mut self,
+        table: LogicalPlan,
+        indexes: Vec<LogicalPlan>,
+    ) -> Result<QueryResult> {
+        let LogicalPlan::CreateTable {
+            name,
+            if_not_exists,
+            ..
+        } = &table
+        else {
+            unreachable!("the binder wraps a CreateTable");
+        };
+        let name = name.clone();
+        let existed = *if_not_exists && self.catalog.get_table(&name).is_ok();
+        self.execute_logical(table)?;
+        if existed {
+            return Ok(QueryResult::Ack);
+        }
+        for index in indexes {
+            if let Err(e) = self.execute_logical(index) {
+                self.handle_drop_table(vec![name], false)?;
+                return Err(e);
+            }
+        }
+        Ok(QueryResult::Ack)
+    }
+
     /// `DROP TABLE [IF EXISTS] a, b`. All names are checked first, so a missing
     /// one fails the whole statement before anything is dropped (as Postgres).
     ///
@@ -790,6 +839,13 @@ impl<E: StorageEngine + 'static> Session<E> {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+fn wall_clock_micros() -> i64 {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the system clock is after 1970");
+    i64::try_from(since_epoch.as_micros()).expect("microseconds since 1970 fit i64")
+}
 
 fn is_write(plan: &LogicalPlan) -> bool {
     match plan {

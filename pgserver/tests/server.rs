@@ -690,6 +690,42 @@ async fn row_description_type_sizes() {
     );
 }
 
+/// Covers (DB-01a, E): a float8 column is type OID 701 with typlen 8, and its
+/// values travel in Postgres' text form (`float8out`, extra_float_digits 1):
+/// 0.1, -0, 1e+20, NaN, as psql shows them.
+#[tokio::test]
+async fn float8_oid_size_and_text() {
+    let (mut stream, _) = raw_connect(start(8).await).await;
+    raw_query(
+        &mut stream,
+        "CREATE TABLE f (id INT PRIMARY KEY, x DOUBLE PRECISION)",
+    )
+    .await;
+    raw_query(
+        &mut stream,
+        "INSERT INTO f VALUES (1, 0.1), (2, '-0'), (3, '1e20'), (4, 'NaN')",
+    )
+    .await;
+    let reply = raw_query(&mut stream, "SELECT x FROM f ORDER BY id").await;
+    let (_, body) = reply
+        .iter()
+        .find(|(kind, _)| *kind == b'T')
+        .expect("RowDescription");
+    let (_, next) = cstring_at(body, 2);
+    let oid = i32::from_be_bytes(body[next + 6..next + 10].try_into().unwrap());
+    let size = i16::from_be_bytes(body[next + 10..next + 12].try_into().unwrap());
+    assert_eq!((oid, size), (701, 8));
+    let texts: Vec<String> = reply
+        .iter()
+        .filter(|(kind, _)| *kind == b'D')
+        .map(|(_, row)| {
+            let length = i32::from_be_bytes(row[2..6].try_into().unwrap()) as usize;
+            String::from_utf8(row[6..6 + length].to_vec()).unwrap()
+        })
+        .collect();
+    assert_eq!(texts, ["0.1", "-0", "1e+20", "NaN"]);
+}
+
 /// The (type OID, typlen, atttypmod) of every column in a reply's RowDescription.
 fn row_description(messages: &[Message]) -> Vec<(i32, i16, i32)> {
     let (_, body) = messages

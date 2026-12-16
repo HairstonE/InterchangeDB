@@ -12,9 +12,9 @@
 # engine limits where PostgreSQL succeeds: a decimal literal with more than 18
 # fractional digits, TIMESTAMP(p) with p other than 6, and a string length above
 # 65535. Bare DECIMAL is DECIMAL(18,0), and Boolean<->BIGINT is refused at bind
-# time exactly as PostgreSQL refuses it. A cast to VARCHAR(n) cuts at n BYTES (the
-# unit of the column check) where PostgreSQL cuts at n characters, and smallint /
-# int2 is refused (no 16-bit type); neither is in a `query` block here.
+# time exactly as PostgreSQL refuses it. smallint /
+# int2 is refused (no 16-bit type); it is not in a `query` block here. (DB-05:
+# a cast to VARCHAR(n) now cuts at n characters, as PostgreSQL does.)
 
 statement ok
 CREATE TABLE c (id INT PRIMARY KEY, i INT, b BIGINT, d DECIMAL(12,2), s VARCHAR(32), f BOOLEAN, dt DATE)
@@ -410,8 +410,17 @@ SELECT CAST(dt AS BOOLEAN) FROM c
 statement error cannot cast Decimal
 SELECT CAST(d AS TIMESTAMP) FROM c
 
-statement error unsupported
-SELECT CAST(i AS FLOAT) FROM c
+# DB-01a: FLOAT is float8 now (Postgres 18: 7, -7, NULL); REAL, a 4-byte
+# float, is still refused (a DEVIATION: Postgres has it).
+query R
+SELECT CAST(i AS FLOAT) FROM c ORDER BY id
+----
+7
+-7
+NULL
+
+statement error not supported
+SELECT CAST(i AS REAL) FROM c
 
 statement error TRY_CAST|TryCast
 SELECT TRY_CAST(s AS INT) FROM c

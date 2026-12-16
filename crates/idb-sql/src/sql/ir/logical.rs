@@ -44,6 +44,14 @@ pub enum LogicalPlan {
         if_not_exists: bool,
     },
 
+    /// `CREATE TABLE` whose columns carry `UNIQUE`: the table, then one unique
+    /// index per such column. `table` is a `CreateTable`, `indexes` are
+    /// `CreateIndex`. Session-handled DDL.
+    CreateTableWithIndexes {
+        table: Box<LogicalPlan>,
+        indexes: Vec<LogicalPlan>,
+    },
+
     /// `DROP TABLE [IF EXISTS] name [, name ...]`. Session-handled DDL.
     DropTable {
         names: Vec<String>,
@@ -334,12 +342,20 @@ impl AggregateSpec {
                 } else {
                     "COUNT"
                 };
-                require_arg_type(arg, input_types, label)?;
+                let ty = require_arg_type(arg, input_types, label)?;
+                if *distinct {
+                    refuse_unconstrained_numeric(ty, "COUNT(DISTINCT ...)")?;
+                }
                 Ok(ColumnType::Int64)
             }
             AggregateSpec::Sum(arg) => match require_arg_type(arg, input_types, "SUM")? {
                 ColumnType::Int32 | ColumnType::Int64 => Ok(ColumnType::Int64),
-                ty @ ColumnType::Decimal { .. } => Ok(ty),
+                // An unconstrained numeric sums at the larger scale (DB-04).
+                ty @ (ColumnType::Decimal { .. } | ColumnType::Numeric) => Ok(ty),
+                // NOTE (DB-01a): DOOMbench uses only MIN / MAX / COUNT on floats.
+                ColumnType::Float8 => Err(Error::SqlParse(
+                    "SUM of double precision is not supported".into(),
+                )),
                 other => Err(Error::SqlParse(format!(
                     "SUM of non-numeric type {:?} not supported",
                     other
@@ -353,6 +369,17 @@ impl AggregateSpec {
                     scale: 4,
                 }),
                 ty @ ColumnType::Decimal { .. } => Ok(ty),
+                ColumnType::Float8 => Err(Error::SqlParse(
+                    "AVG of double precision is not supported".into(),
+                )),
+                // NOTE (DB-04): Postgres gives an unconstrained numeric's AVG
+                // at least 16 fraction digits; this engine's AVG keeps the
+                // input scale, which such a column does not have. DOOMbench
+                // does not average one.
+                ColumnType::Numeric => Err(Error::SqlParse(
+                    "AVG of an unconstrained numeric is not supported; cast it to NUMERIC(p, s)"
+                        .into(),
+                )),
                 other => Err(Error::SqlParse(format!(
                     "AVG of non-numeric type {:?} not supported",
                     other
@@ -425,6 +452,19 @@ impl AggregateSpec {
 /// loud error naming the aggregate when it can't be inferred (mirrors
 /// `eval_binary_op` — the accumulator and output type are picked from this
 /// and MUST match the runtime values).
+/// NOTE (DB-04): grouping and DISTINCT hash `Value`s, whose decimal
+/// equality is per scale, so 1.5 and 1.50 of an unconstrained numeric would
+/// make two groups where Postgres makes one. Refused until a grouping key
+/// compares numerics by value; DOOMbench groups none.
+fn refuse_unconstrained_numeric(ty: ColumnType, clause: &str) -> Result<()> {
+    if ty == ColumnType::Numeric {
+        return Err(Error::SqlParse(format!(
+            "{clause} over an unconstrained numeric is not supported; cast it to NUMERIC(p, s)"
+        )));
+    }
+    Ok(())
+}
+
 fn require_arg_type(
     arg: &Expression,
     input_types: &[ColumnType],
@@ -589,6 +629,7 @@ impl LogicalPlan {
             ))),
             // No parameters in DDL, transaction control, ANALYZE or the work table.
             plan @ (LogicalPlan::CreateTable { .. }
+            | LogicalPlan::CreateTableWithIndexes { .. }
             | LogicalPlan::DropTable { .. }
             | LogicalPlan::CreateIndex { .. }
             | LogicalPlan::Analyze { .. }
@@ -853,6 +894,9 @@ pub fn aggregate_output_columns(
     aggregates: &[AggregateSpec],
 ) -> Result<Vec<ColumnDef>> {
     let input_types = input.column_types();
+    for &c in group_by {
+        refuse_unconstrained_numeric(input_types[c], "GROUP BY or DISTINCT")?;
+    }
     let mut columns: Vec<ColumnDef> = group_by.iter().map(|&c| input.columns[c].clone()).collect();
     for agg in aggregates {
         columns.push(ColumnDef {

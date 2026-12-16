@@ -195,9 +195,31 @@ impl Decimal {
     }
 }
 
+/// `a` and `b` at the larger of their scales, exactly: Postgres adds and
+/// subtracts numerics at the larger scale (`1.5 + 1.50` is `3.00`). Values of
+/// one constrained column already share a scale (the binder aligns them), so
+/// this only rescales an unconstrained numeric (DB-04). An error when the
+/// widened mantissa does not fit an i64.
+pub fn align_scales(a: &Decimal, b: &Decimal) -> Result<(Decimal, Decimal)> {
+    let scale = a.scale.max(b.scale);
+    let widen = |d: &Decimal| -> Result<Decimal> {
+        let mantissa = rescale_mantissa(d.mantissa, d.scale, scale)?;
+        let mantissa = i64::try_from(mantissa).map_err(|_| {
+            Error::DecimalArithmetic(format!(
+                "numeric overflow: {} at scale {} does not fit at scale {scale}",
+                d.mantissa, d.scale
+            ))
+        })?;
+        Ok(Decimal { mantissa, scale })
+    };
+    let (a, b) = (widen(a)?, widen(b)?);
+    assert_eq!(a.scale, b.scale);
+    Ok((a, b))
+}
+
 /// Widen `mantissa` (interpreted at `from_scale`) to `to_scale`, in `i128`.
-/// `to_scale >= from_scale` is guaranteed by the sole caller (`div` picks the
-/// max of the two operand scales).
+/// `to_scale >= from_scale` is guaranteed by the callers (`div` and
+/// `align_scales` pick the max of the two operand scales).
 ///
 /// The `checked_mul` Err path is UNREACHABLE from a validly-constructed
 /// `Decimal`: the mantissa is an `i64` (|m| ≤ ~9.2e18) and both scales are
@@ -429,5 +451,21 @@ mod tests {
         let bytes = bincode::serialize(&d).unwrap();
         let back: Decimal = bincode::deserialize(&bytes).unwrap();
         assert_eq!(back, d);
+    }
+
+    /// Postgres 18: `1.5 + 1.50` is `3.00` (the larger scale); a value that
+    /// cannot widen to the other's scale is an error, never a rounded value.
+    #[test]
+    fn align_scales_widens_the_smaller_scale() {
+        let d = Decimal::from_i64_with_scale;
+        assert_eq!(
+            align_scales(&d(15, 1), &d(150, 2)).unwrap(),
+            (d(150, 2), d(150, 2))
+        );
+        assert_eq!(
+            align_scales(&d(7, 0), &d(-3, 0)).unwrap(),
+            (d(7, 0), d(-3, 0))
+        );
+        assert!(align_scales(&d(i64::MAX, 0), &d(1, 1)).is_err());
     }
 }

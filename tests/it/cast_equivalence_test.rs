@@ -142,8 +142,8 @@ fn cast_failure_in_dml_writes_nothing_in_both_models() {
 
 /// Finding 1: a cast to VARCHAR(n) never yields a value the column check of the
 /// same type refuses, so the UPDATE succeeds or fails as a whole (path 2).
-/// Here `\u{e9}z` cut to 1 byte is the empty string at a character boundary, so
-/// both rows update; a stored value never exceeds the column's length.
+/// Here `\u{e9}z` cut to 1 character is `\u{e9}` (DB-43: lengths count
+/// characters), so both rows update; a stored value never exceeds the column's length.
 #[test]
 fn cast_to_varchar_never_exceeds_column_check() {
     for model in [ExecModel::Volcano, ExecModel::Push] {
@@ -154,8 +154,8 @@ fn cast_to_varchar_never_exceeds_column_check() {
         s.execute("INSERT INTO u VALUES (1, 'ab', 'x'), (2, '\u{e9}z', 'x')")
             .unwrap();
         s.execute("BEGIN").unwrap();
-        // The cast cuts at one byte on a character boundary, so both results
-        // fit the column and the UPDATE must succeed.
+        // The cast cuts at one character, so both results fit the column and
+        // the UPDATE must succeed.
         s.execute("UPDATE u SET dst = CAST(src AS VARCHAR(1))")
             .unwrap();
         s.execute("COMMIT").unwrap();
@@ -164,7 +164,7 @@ fn cast_to_varchar_never_exceeds_column_check() {
             rows,
             vec![
                 vec![Value::Int32(1), Value::Varchar("a".into())],
-                vec![Value::Int32(2), Value::Varchar(String::new())],
+                vec![Value::Int32(2), Value::Varchar("\u{e9}".into())],
             ]
         );
     }

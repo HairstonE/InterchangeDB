@@ -88,7 +88,21 @@ pub struct Catalog<E: StorageEngine> {
     /// Present iff `index_data_dir` is (they travel together via
     /// `open_persistent`); `open()` runs with neither.
     index_opener: Option<IndexEngineOpener>,
+    /// In-memory state of each `(table id, column index)` counter (SERIAL,
+    /// IDENTITY, hidden row key), loaded from its persisted mark on first use.
+    counters: Mutex<HashMap<(u32, usize), CounterState>>,
 }
+
+/// A counter hands out `last_issued + 1, +2, ...`. `mark` is the persisted
+/// high-water mark: no value above it was ever handed out. It runs ahead of
+/// `last_issued` in chunks of `COUNTER_CHUNK`, so a reopen restarts at `mark`
+/// (skipping values) and never repeats one.
+struct CounterState {
+    last_issued: i64,
+    mark: i64,
+}
+
+const COUNTER_CHUNK: i64 = 64;
 
 impl<E: StorageEngine> Catalog<E> {
     /// Open the catalog backed by `engine`. Initializes system tables on a
@@ -168,6 +182,7 @@ impl<E: StorageEngine> Catalog<E> {
             index_engines: RwLock::new(index_engines),
             index_data_dir,
             index_opener,
+            counters: Mutex::new(HashMap::new()),
         })
     }
 
@@ -239,6 +254,51 @@ impl<E: StorageEngine> Catalog<E> {
         Ok(table_id)
     }
 
+    /// The next value of the counter of `(table_id, column)`, starting at 1.
+    ///
+    /// NOTE: like a Postgres sequence, a counter is not transactional: a value
+    /// handed to an INSERT that later rolls back is gone, and values are never
+    /// handed out twice. Before a value above the persisted mark is returned,
+    /// the mark is moved `COUNTER_CHUNK` further and flushed, so after a crash
+    /// or reopen the counter restarts at the old mark (values are skipped).
+    pub fn next_counter_value(&self, table_id: TableId, column: usize) -> Result<i64> {
+        let mut counters = self.counters.lock();
+        let key = (table_id.0, column);
+        if let std::collections::hash_map::Entry::Vacant(slot) = counters.entry(key) {
+            let mark =
+                crate::catalog::system_tables::read_counter_mark(&*self.engine, table_id, column)?
+                    .unwrap_or(0);
+            slot.insert(CounterState {
+                last_issued: mark,
+                mark,
+            });
+        }
+        let state = counters
+            .get_mut(&key)
+            .expect("present after the entry above");
+        let value = state
+            .last_issued
+            .checked_add(1)
+            .ok_or_else(|| Error::Internal("counter overflow".into()))?;
+        if value > state.mark {
+            let new_mark = value.saturating_add(COUNTER_CHUNK - 1);
+            crate::catalog::system_tables::write_counter_mark(
+                &*self.engine,
+                table_id,
+                column,
+                new_mark,
+            )?;
+            self.engine.flush()?;
+            state.mark = new_mark;
+        }
+        state.last_issued = value;
+        assert!(
+            state.last_issued <= state.mark,
+            "a counter stays under its mark"
+        );
+        Ok(value)
+    }
+
     /// Look up a table by name. Errors with `TableNotFound` if absent.
     pub fn get_table(&self, name: &str) -> Result<Arc<Schema>> {
         self.tables
@@ -280,6 +340,14 @@ impl<E: StorageEngine> Catalog<E> {
             self.index_engines.write().remove(&handle.id);
         }
         crate::catalog::system_tables::delete_user_table_rows(&*self.engine, &schema)?;
+        crate::catalog::system_tables::delete_counter_marks(
+            &*self.engine,
+            schema.table_id,
+            schema.columns.len(),
+        )?;
+        self.counters
+            .lock()
+            .retain(|(table_id, _), _| *table_id != schema.table_id.0);
         self.tables.write().remove(name);
         Ok((schema, handles))
     }

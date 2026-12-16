@@ -12,7 +12,7 @@
 //! updates (`Table::update_columns`), where re-validating untouched columns
 //! would be wasteful and wrong (existing values may already be at-bound).
 
-use crate::catalog::Schema;
+use crate::catalog::{ColumnDef, Schema};
 use crate::common::{ConstraintRule, Error, Result};
 use crate::types::{ColumnType, Decimal, Value};
 
@@ -30,13 +30,13 @@ pub fn check_arity(schema: &Schema, values: &[Value]) -> Result<()> {
     Ok(())
 }
 
-/// Every NOT NULL column without a default must have a non-NULL value.
-/// Defaults are applied by `apply_defaults` *before* this check, so by the
-/// time we get here, any remaining NULL in a non-nullable column means the
-/// caller failed to provide a value.
+/// Every NOT NULL column must have a non-NULL value. A default does not
+/// excuse a NULL: the binder already filled the columns an INSERT leaves out,
+/// so a NULL here was written explicitly (Postgres: an explicit NULL never
+/// becomes the default).
 pub fn check_nullability(schema: &Schema, values: &[Value]) -> Result<()> {
     for (col, val) in schema.columns.iter().zip(values) {
-        if matches!(val, Value::Null) && !col.nullable && col.default.is_none() {
+        if matches!(val, Value::Null) && !col.nullable {
             return Err(Error::ConstraintViolation {
                 column: col.name.clone(),
                 rule: ConstraintRule::NotNull,
@@ -84,13 +84,22 @@ pub fn check_value_bounds(schema: &Schema, values: &[Value]) -> Result<()> {
 pub fn check_value_bounds_one(schema: &Schema, col_idx: usize, val: &Value) -> Result<()> {
     let col = &schema.columns[col_idx];
     match (&col.ty, val) {
-        (ColumnType::Varchar(max), Value::Varchar(s)) if s.len() > *max as usize => {
+        // Declared lengths count characters (Postgres); the physical limit is
+        // the u16 byte prefix of the tuple encoding.
+        (ColumnType::Varchar(max), Value::Varchar(s))
+            if s.chars().count() > *max as usize || s.len() > usize::from(u16::MAX) =>
+        {
             return Err(Error::ConstraintViolation {
                 column: col.name.clone(),
                 rule: ConstraintRule::VarcharTooLong { max: *max },
             });
         }
-        (ColumnType::Char(max), Value::Char(s)) if s.len() > *max as usize => {
+        // NOTE (DB-43): a CHAR(n) field is stored as n BYTES, so a value of at
+        // most n characters that needs more than n bytes is refused with the
+        // same error. Widening the field is a storage format change (not done).
+        (ColumnType::Char(max), Value::Char(s))
+            if s.chars().count() > *max as usize || s.len() > *max as usize =>
+        {
             return Err(Error::ConstraintViolation {
                 column: col.name.clone(),
                 rule: ConstraintRule::CharTooLong { max: *max },
@@ -141,24 +150,28 @@ pub fn check_pk_not_null(schema: &Schema, values: &[Value]) -> Result<()> {
     Ok(())
 }
 
-/// Substitute defaults for any `Value::Null` values in non-nullable columns
-/// that have a declared default. Returns a new `Vec<Value>`; doesn't mutate.
-///
-/// Run *before* `check_nullability` — that's how a NOT NULL column with a
-/// default doesn't error when the caller passes NULL. The default fills in.
-pub fn apply_defaults(schema: &Schema, values: &[Value]) -> Vec<Value> {
-    if values.len() != schema.columns.len() {
-        return values.to_vec(); // arity error will surface in check_arity
+/// Postgres assignment rule for text: a value longer than the column's
+/// declared length is an error unless the excess is only spaces, which are
+/// cut. Returns the value to store; a value that still does not fit is left
+/// for `check_value_bounds` to refuse.
+pub fn cut_excess_spaces(col: &ColumnDef, val: &Value) -> Value {
+    let (ColumnType::Varchar(max) | ColumnType::Char(max)) = col.ty else {
+        return val.clone();
+    };
+    let (Value::Varchar(s) | Value::Char(s)) = val else {
+        return val.clone();
+    };
+    let Some((end, _)) = s.char_indices().nth(usize::from(max)) else {
+        return val.clone();
+    };
+    if !s[end..].chars().all(|c| c == ' ') {
+        return val.clone();
     }
-    schema
-        .columns
-        .iter()
-        .zip(values)
-        .map(|(col, val)| match val {
-            Value::Null => col.default.clone().unwrap_or(Value::Null),
-            other => other.clone(),
-        })
-        .collect()
+    let cut = s[..end].to_string();
+    match val {
+        Value::Char(_) => Value::Char(cut),
+        _ => Value::Varchar(cut),
+    }
 }
 
 #[cfg(test)]
@@ -260,11 +273,11 @@ mod tests {
     }
 
     #[test]
-    fn check_nullability_null_with_default_passes() {
-        // Column 2 (amount) has a default, so NULL is OK here (default applies).
+    fn check_nullability_null_with_default_errors() {
+        // Column 2 (amount) has a default, but an explicit NULL is still NULL.
         let s = three_col_schema();
         let v = vec![Value::Int32(1), Value::Null, Value::Null];
-        assert!(check_nullability(&s, &v).is_ok());
+        assert!(check_nullability(&s, &v).is_err());
     }
 
     #[test]
@@ -349,27 +362,5 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn apply_defaults_substitutes_for_null_with_default() {
-        let s = three_col_schema();
-        let v = vec![Value::Int32(1), Value::Null, Value::Null];
-        let out = apply_defaults(&s, &v);
-        // Column 1 stays NULL (no default), column 2 gets default.
-        assert_eq!(out[0], Value::Int32(1));
-        assert_eq!(out[1], Value::Null);
-        assert_eq!(out[2], Value::Decimal(Decimal::from_i64_with_scale(0, 2)));
-    }
-
-    #[test]
-    fn apply_defaults_doesnt_touch_present_values() {
-        let s = three_col_schema();
-        let original = vec![
-            Value::Int32(1),
-            Value::Varchar("ok".into()),
-            Value::Decimal(Decimal::from_i64_with_scale(42, 2)),
-        ];
-        assert_eq!(apply_defaults(&s, &original), original);
     }
 }

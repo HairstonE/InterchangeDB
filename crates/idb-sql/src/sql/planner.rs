@@ -211,6 +211,9 @@ where
             columns,
             primary_key,
         }),
+        LogicalPlan::CreateTableWithIndexes { .. } => Err(crate::common::Error::Internal(
+            "CREATE TABLE with UNIQUE is run by the session, never planned".into(),
+        )),
         LogicalPlan::DropTable { .. } => Err(crate::common::Error::Internal(
             "DROP TABLE is run by the session, never planned".into(),
         )),

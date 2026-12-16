@@ -18,9 +18,11 @@
 //!     Int32 / Int64 / Timestamp / Decimal:  big-endian + sign-bit XOR, fixed width                  
 //!     Boolean:                               0x00 = false, 0x01 = true                              
 //!     Char(n):                               exactly n bytes, zero-padded right                     
-//!     Varchar(n) / Bytes(n):                 byte-stuffed escape with terminator                    
+//!     Varchar(n) / Bytes(n):                 byte-stuffed escape with terminator
+//!     Float8:                                IEEE bits, sign-flip encoded (see `encode_float8`)                    
 
 use crate::common::{Error, Result};
+use crate::types::value::Float8;
 use crate::types::{ColumnType, Decimal, Value};
 
 /// Sentinel byte for a NULL component. Sorts before any present value.                               
@@ -116,6 +118,11 @@ fn encode_one(value: &Value, ty: &ColumnType, out: &mut Vec<u8>) -> Result<()> {
             encode_int64(d.mantissa(), out);
             Ok(())
         }
+        (Value::Float8(f), ColumnType::Float8) => {
+            out.push(PRESENT_SENTINEL);
+            encode_float8(*f, out);
+            Ok(())
+        }
         (Value::Char(s), ColumnType::Char(n)) => {
             out.push(PRESENT_SENTINEL);
             encode_char(s, *n, out)?;
@@ -181,6 +188,17 @@ fn decode_one(bytes: &[u8], ty: &ColumnType) -> Result<(Value, usize)> {
                 1 + consumed,
             ))
         }
+        ColumnType::Float8 => {
+            let (f, consumed) = decode_float8(body)?;
+            Ok((Value::Float8(f), 1 + consumed))
+        }
+        // NOTE (DB-04): an unconstrained numeric is never a key column (the
+        // binder refuses it in a PRIMARY KEY, UNIQUE or index): 1.5 and 1.50
+        // must be one key, and the mantissa encoding is per scale. Encoding
+        // one falls into the type-mismatch arm of `encode_one`.
+        ColumnType::Numeric => Err(Error::StorageCorrupted(
+            "decode_one: an unconstrained numeric is never a key column".into(),
+        )),
         ColumnType::Char(n) => {
             let (s, consumed) = decode_char(body, *n)?;
             Ok((Value::Char(s), 1 + consumed))
@@ -263,6 +281,47 @@ fn decode_int64(bytes: &[u8]) -> Result<(i64, usize)> {
     let bits = u64::from_be_bytes(bytes[..8].try_into().unwrap());
     let n = (bits ^ INT64_SIGN_MASK) as i64;
     Ok((n, 8))
+}
+
+// ---- Float8 ---------------------------------------------------------------
+
+/// Order-preserving float key: first the SQL-equal classes collapse to one
+/// bit pattern (`-0` to `+0`, every NaN to the positive quiet NaN, see
+/// `Float8::canonical_bits`), then a non-negative float gets its sign bit set
+/// and a negative one has all bits flipped. Big-endian bytes then sort as the
+/// numbers do: negatives (larger magnitude first) < zero < positives <
+/// `Infinity` < NaN, the Postgres order. Decoding gives `+0` for `-0` and the
+/// canonical NaN, values equal to what was written.
+fn encode_float8(f: Float8, out: &mut Vec<u8>) {
+    let bits = f.canonical_bits();
+    let key = if bits & INT64_SIGN_MASK == 0 {
+        bits | INT64_SIGN_MASK
+    } else {
+        !bits
+    };
+    out.extend_from_slice(&key.to_be_bytes());
+}
+
+fn decode_float8(bytes: &[u8]) -> Result<(Float8, usize)> {
+    if bytes.len() < 8 {
+        return Err(Error::StorageCorrupted(
+            "decode_float8: need 8 bytes, got fewer".into(),
+        ));
+    }
+    let key = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+    let bits = if key & INT64_SIGN_MASK != 0 {
+        key & !INT64_SIGN_MASK
+    } else {
+        !key
+    };
+    let f = Float8(f64::from_bits(bits));
+    // Pair assertion: only canonical patterns are ever written.
+    if f.canonical_bits() != bits {
+        return Err(Error::StorageCorrupted(format!(
+            "decode_float8: non-canonical float key 0x{bits:016x}"
+        )));
+    }
+    Ok((f, 8))
 }
 
 // ---- Char(n) --------------------------------------------------------------
@@ -961,5 +1020,40 @@ mod tests {
             "expected arity-mismatch error, got: {:?}",
             err
         );
+    }
+
+    /// Float keys sort in the SQL order and decode to an equal value; -0 and
+    /// 0 share one key, as do NaNs of every payload. (The full bit-pattern
+    /// proptest is `tests/it/float_key_order_test.rs`.)
+    #[test]
+    fn float8_key_order_and_roundtrip() {
+        let key = |x: f64| {
+            encode_key_components(&[&Value::Float8(Float8(x))], &[ColumnType::Float8]).unwrap()
+        };
+        let ascending = [
+            f64::NEG_INFINITY,
+            -1.5,
+            -5e-324,
+            0.0,
+            5e-324,
+            2.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for pair in ascending.windows(2) {
+            assert!(key(pair[0]) < key(pair[1]), "{} !< {}", pair[0], pair[1]);
+        }
+        assert_eq!(key(-0.0), key(0.0));
+        assert_eq!(key(-f64::NAN), key(f64::from_bits(0x7ff0_0000_0000_0001)));
+        for x in ascending {
+            let back = decode_key_components(&key(x), &[ColumnType::Float8]).unwrap();
+            assert_eq!(back, vec![Value::Float8(Float8(x))]);
+        }
+        let null = encode_key_components(&[&Value::Null], &[ColumnType::Float8]).unwrap();
+        assert!(null < key(f64::NEG_INFINITY));
+        // A non-canonical pattern (a -0 key) is corruption, not a value.
+        let mut bad = vec![PRESENT_SENTINEL];
+        bad.extend_from_slice(&(!(1u64 << 63)).to_be_bytes());
+        assert!(decode_key_components(&bad, &[ColumnType::Float8]).is_err());
     }
 }

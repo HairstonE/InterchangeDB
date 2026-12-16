@@ -1,0 +1,324 @@
+# DB-05: the column forms of CREATE TABLE that DOOMbench's schema.sql uses:
+# TEXT, character lengths, bare CHAR, DEFAULT, UNIQUE, REFERENCES.
+# Expected values were checked on PostgreSQL 18.6 (TEMP tables only) unless a
+# row says NOT VERIFIED ON POSTGRES.
+
+# --- TEXT -------------------------------------------------------------------
+statement ok
+CREATE TABLE tx (id INT PRIMARY KEY, s TEXT)
+
+statement ok
+INSERT INTO tx VALUES (1, 'hello'), (2, NULL)
+
+query IT
+SELECT id, CAST(s AS TEXT) FROM tx ORDER BY id
+----
+1 hello
+2 NULL
+
+query T
+SELECT CAST(12 AS TEXT) FROM tx WHERE id = 1
+----
+12
+
+# --- character lengths count characters (DB-43) ---------------------------------
+statement ok
+CREATE TABLE ln (id INT PRIMARY KEY, v VARCHAR(3), c CHAR(1))
+
+# Three two-byte characters fit VARCHAR(3); a fourth does not.
+statement ok
+INSERT INTO ln (id, v) VALUES (1, 'ééé')
+
+statement error value
+INSERT INTO ln (id, v) VALUES (2, 'éééé')
+
+statement error value
+INSERT INTO ln (id, v) VALUES (3, 'abcd')
+
+# Excess spaces are cut on assignment, other excess is an error.
+statement ok
+INSERT INTO ln (id, v, c) VALUES (4, 'ab     ', 'a ')
+
+query II
+SELECT LENGTH(v), LENGTH(c) FROM ln WHERE id = 4
+----
+3 1
+
+statement error value
+INSERT INTO ln (id, c) VALUES (5, 'ab')
+
+statement ok
+UPDATE ln SET v = 'abc   ' WHERE id = 4
+
+query I
+SELECT LENGTH(v) FROM ln WHERE id = 4
+----
+3
+
+statement error value
+UPDATE ln SET v = 'abcd' WHERE id = 4
+
+# An explicit cast cuts silently, by characters.
+query TTTT
+SELECT CAST('abcd' AS VARCHAR(2)), CAST('éz' AS VARCHAR(1)), CAST('abc' AS CHAR), CAST('ab  ' AS CHAR(2)) FROM ln WHERE id = 1
+----
+ab é a ab
+
+# --- DEFAULT <literal> ------------------------------------------------------------
+statement ok
+CREATE TABLE cfg (id INT PRIMARY KEY, a INT DEFAULT 10, b TEXT default 'x', c BOOLEAN DEFAULT TRUE, d INT DEFAULT NULL, e INT DEFAULT -5, f VARCHAR(3) DEFAULT 'ab   ', g INT NOT NULL DEFAULT 3)
+
+# Omitted columns take their default.
+statement ok
+INSERT INTO cfg (id) VALUES (1)
+
+statement ok
+INSERT INTO cfg (id, b) VALUES (2, 'y')
+
+# A full-width INSERT with no column list gives every value; it needs no default.
+statement ok
+INSERT INTO cfg VALUES (3, 1, 'z', FALSE, 2, 3, 'q', 4)
+
+query IITTIITI
+SELECT id, a, b, c, d, e, f, g FROM cfg ORDER BY id
+----
+1 10 x true NULL -5 ab 3
+2 10 y true NULL -5 ab 3
+3 1 z false 2 3 q 4
+
+# A default that does not fit its column is an error at CREATE TABLE.
+statement error
+CREATE TABLE bad1 (id INT PRIMARY KEY, v INT DEFAULT 'abc')
+
+statement error value
+CREATE TABLE bad2 (id INT PRIMARY KEY, v VARCHAR(2) DEFAULT 'abc')
+
+statement error multiple default values
+CREATE TABLE bad3 (id INT PRIMARY KEY, v INT DEFAULT 1 DEFAULT 2)
+
+# Expressions stay refused.
+statement error a DEFAULT expression \(only literals\) is not supported
+CREATE TABLE bad4 (id INT PRIMARY KEY, v INT DEFAULT 1 + 1)
+
+statement error a DEFAULT expression \(only literals\) is not supported
+CREATE TABLE bad5 (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP)
+
+statement error a DEFAULT expression \(only literals\) is not supported
+CREATE TABLE bad6 (id INT PRIMARY KEY, n INT DEFAULT now() + 1)
+
+statement error DEFAULT now\(\) needs a TIMESTAMP column
+CREATE TABLE bad7 (id INT PRIMARY KEY, n INT DEFAULT now())
+
+# --- explicit NULL is not the default; UPDATE to NULL stays NULL -------------------
+statement ok
+CREATE TABLE nl (id INT PRIMARY KEY, a INT DEFAULT 10, g INT NOT NULL DEFAULT 3)
+
+statement ok
+INSERT INTO nl (id) VALUES (1)
+
+statement ok
+INSERT INTO nl (id, a, g) VALUES (2, NULL, 4)
+
+statement ok
+INSERT INTO nl (id, a) VALUES (3, 5)
+
+statement error not-null|NOT NULL
+INSERT INTO nl (id, g) VALUES (4, NULL)
+
+statement ok
+UPDATE nl SET a = NULL WHERE id = 3
+
+query III
+SELECT id, a, g FROM nl ORDER BY id
+----
+1 10 3
+2 NULL 4
+3 NULL 3
+
+# --- DEFAULT now() is read at INSERT time, one value per transaction ------------------
+statement ok
+CREATE TABLE ev (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT NOW())
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ev (id) VALUES (1), (2)
+
+statement ok
+INSERT INTO ev (id) VALUES (3)
+
+statement ok
+COMMIT
+
+query I
+SELECT COUNT(DISTINCT ts) FROM ev
+----
+1
+
+# --- UNIQUE ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE sp (id INT PRIMARY KEY, name TEXT UNIQUE NOT NULL, tag VARCHAR(5) UNIQUE)
+
+statement ok
+INSERT INTO sp VALUES (1, 'a', 'x'), (2, 'b', NULL), (3, 'c', NULL)
+
+statement error duplicate
+INSERT INTO sp VALUES (4, 'a', 'y')
+
+statement error duplicate
+INSERT INTO sp VALUES (4, 'd', 'x')
+
+statement error duplicate
+UPDATE sp SET name = 'a' WHERE id = 2
+
+# The index has the name Postgres gives it, so creating it again is refused.
+statement error already exists
+CREATE UNIQUE INDEX sp_name_key ON sp (name)
+
+# A table with PRIMARY KEY UNIQUE on one column and IF NOT EXISTS on an existing table.
+statement ok
+CREATE TABLE IF NOT EXISTS sp (id INT PRIMARY KEY, name TEXT UNIQUE)
+
+# A taken index name leaves no table behind.
+statement ok
+CREATE TABLE u1 (id INT PRIMARY KEY, c INT)
+
+statement ok
+CREATE INDEX u2_c_key ON u1 (c)
+
+statement error already exists
+CREATE TABLE u2 (id INT PRIMARY KEY, c INT UNIQUE)
+
+statement error not found
+SELECT * FROM u2
+
+statement error UNIQUE is not supported
+CREATE TABLE u3 (id INT PRIMARY KEY, c INT UNIQUE DEFERRABLE)
+
+# --- REFERENCES (accepted, not enforced) ------------------------------------------
+# NOTE (owner decision 2026-12-15): not enforced; DOOMbench never violates one.
+statement ok
+CREATE TABLE ref1 (id INT REFERENCES sp(id), n INT NOT NULL, PRIMARY KEY (id, n))
+
+statement ok
+CREATE TABLE ref2 (id INT PRIMARY KEY, s INT REFERENCES sp)
+
+statement error table 'nothing' not found
+CREATE TABLE ref3 (id INT PRIMARY KEY, s INT REFERENCES nothing(id))
+
+statement error column 'zz' referenced
+CREATE TABLE ref4 (id INT PRIMARY KEY, s INT REFERENCES sp(zz))
+
+statement error ON DELETE / ON UPDATE on REFERENCES is not supported
+CREATE TABLE ref5 (id INT PRIMARY KEY, s INT REFERENCES sp(id) ON DELETE CASCADE)
+
+statement error ON DELETE / ON UPDATE on REFERENCES is not supported
+CREATE TABLE ref6 (id INT PRIMARY KEY, s INT REFERENCES sp(id) ON UPDATE SET NULL)
+
+statement error DEFERRABLE characteristic on REFERENCES is not supported
+CREATE TABLE ref7 (id INT PRIMARY KEY, s INT REFERENCES sp(id) DEFERRABLE)
+
+statement error a table constraint other than PRIMARY KEY is not supported
+CREATE TABLE ref8 (id INT PRIMARY KEY, s INT, FOREIGN KEY (s) REFERENCES sp(id))
+
+# Not enforced: a value with no parent row is accepted.
+statement ok
+INSERT INTO ref2 VALUES (1, 999)
+
+query I
+SELECT s FROM ref2
+----
+999
+
+# ---- stack: assignment counts characters too (DB-43 with DB-01b's assignment rule). Postgres 18:
+# 'ééé  ' into VARCHAR(3) is cut to 'ééé' (only spaces past the limit); 'éééé' is too long.
+
+statement ok
+CREATE TABLE chs (id INT PRIMARY KEY, v VARCHAR(3))
+
+statement ok
+INSERT INTO chs VALUES (1, 'éé')
+
+statement ok
+UPDATE chs SET v = 'ééé  ' WHERE id = 1
+
+query T
+SELECT v FROM chs
+----
+ééé
+
+statement error value too long for type character varying\(3\)
+UPDATE chs SET v = 'éééé' WHERE id = 1
+
+# ---- stack: DEFAULT on the number types of DB-01a and DB-04, converted with the assignment rule
+# at CREATE TABLE (Postgres 18: 0.3 0.5 1 2 0.30 3 1000 1.50).
+
+statement ok
+CREATE TABLE numdef (id INT PRIMARY KEY, a NUMERIC DEFAULT 0.3, b FLOAT DEFAULT 0.5, c DOUBLE PRECISION DEFAULT 1, d NUMERIC DEFAULT 2, e NUMERIC(10,2) DEFAULT 0.3, f INT DEFAULT 2.5, g FLOAT DEFAULT '1e3', h NUMERIC DEFAULT 1.50)
+
+statement ok
+INSERT INTO numdef (id) VALUES (1)
+
+query IRRRRRIRR
+SELECT * FROM numdef
+----
+1 0.3 0.5 1 2 0.30 3 1000 1.50
+
+# ---- stack: EXTRACT(EPOCH FROM x) is numeric with 6 fraction digits (Postgres 14+), so `::int`
+# rounds half away from zero (Postgres 18: 1767225600.500000, 1767225601, -1, 0.000000, 3).
+
+statement ok
+CREATE TABLE ept (id INT PRIMARY KEY, ts TIMESTAMP)
+
+statement ok
+INSERT INTO ept VALUES (1, '2026-01-01 00:00:00.5'), (2, '1969-12-31 23:59:59.5'), (3, '1970-01-01 00:00:00'), (4, '2026-01-01 00:00:10.5')
+
+query RI
+SELECT EXTRACT(EPOCH FROM ts), EXTRACT(EPOCH FROM ts)::int FROM ept WHERE id = 1
+----
+1767225600.500000 1767225601
+
+query IR
+SELECT EXTRACT(EPOCH FROM ts)::int, EXTRACT(EPOCH FROM ts) FROM ept WHERE id IN (2, 3) ORDER BY id
+----
+-1 -0.500000
+0 0.000000
+
+# The tick's ammo arithmetic: FLOOR((epoch - int) / int)::int.
+query I
+SELECT FLOOR((EXTRACT(EPOCH FROM ts) - 1767225600) / 3)::int FROM ept WHERE id = 4
+----
+3
+
+statement error argument 1 cannot be Date
+SELECT EXTRACT(EPOCH FROM DATE '2026-01-01')
+
+# ---- stack: DEFAULT EXTRACT(EPOCH FROM (now()))::int, the one DEFAULT expression DOOMbench
+# declares (players.last_ammo_refill); it is read at INSERT time, like DEFAULT now().
+
+statement ok
+CREATE TABLE epd (id INT PRIMARY KEY, last INT DEFAULT EXTRACT(EPOCH FROM (now()))::int, b INT)
+
+statement ok
+CREATE TABLE epd2 (id INT PRIMARY KEY, last INT DEFAULT EXTRACT(EPOCH FROM now())::int)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO epd (id, b) VALUES (1, 2)
+
+query ?I
+SELECT last = EXTRACT(EPOCH FROM now())::int, b FROM epd
+----
+true 2
+
+statement ok
+COMMIT
+
+statement error needs an INT column
+CREATE TABLE bad8 (id INT PRIMARY KEY, last BIGINT DEFAULT EXTRACT(EPOCH FROM now())::int)
+
+statement error a DEFAULT expression \(only literals\) is not supported
+CREATE TABLE bad9 (id INT PRIMARY KEY, last INT DEFAULT EXTRACT(EPOCH FROM now())::int + 1)

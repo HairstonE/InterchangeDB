@@ -1,0 +1,236 @@
+# DB-04: bare NUMERIC / DECIMAL (Postgres' unconstrained numeric). Each value keeps the scale it
+# was given (0.3 stays 0.3, 1.50 stays 1.50). Every expected value and error below was produced by
+# Postgres 18.6 on this machine (psql, TEMP tables), unless a comment says DEVIATION. The engine's
+# numeric holds at most 18 digits, at most 18 after the point; a value past that is an error, never
+# rounded.
+
+statement ok
+CREATE TABLE nb (id INT PRIMARY KEY, n NUMERIC, d DECIMAL, i INT, x DOUBLE PRECISION, c DECIMAL(10,2))
+
+statement ok
+INSERT INTO nb VALUES (1, 0.3, 1.50, 7, 1.5, 2.25), (2, 1.5, 2, -3, 0.5, 0.30), (3, 1.50, 0.125, 0, -2, -1.10), (4, NULL, NULL, NULL, NULL, NULL), (5, 100, -0.5, 2, 0.25, 1.50)
+
+# ---- Each value prints its own scale.
+
+query IRR
+SELECT id, n, d FROM nb ORDER BY id
+----
+1 0.3 1.50
+2 1.5 2
+3 1.50 0.125
+4 NULL NULL
+5 100 -0.5
+
+# ---- Order and comparison by value: 1.5 and 1.50 are equal.
+
+query I
+SELECT id FROM nb ORDER BY n, id
+----
+1
+2
+3
+5
+4
+
+query I
+SELECT id FROM nb ORDER BY n DESC, id
+----
+4
+5
+2
+3
+1
+
+query I
+SELECT id FROM nb WHERE n = 1.5 ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM nb WHERE n > 1 ORDER BY id
+----
+2
+3
+5
+
+query I
+SELECT id FROM nb WHERE n < d ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM nb WHERE n IN (0.30, 100.0) ORDER BY id
+----
+1
+5
+
+query I
+SELECT id FROM nb WHERE n IN (SELECT c FROM nb) ORDER BY id
+----
+1
+2
+3
+
+# A hash join key compares by value across scales.
+query II
+SELECT a.id, b.id FROM nb a JOIN nb b ON a.n = b.c ORDER BY a.id, b.id
+----
+1 2
+2 5
+3 5
+
+# ---- Arithmetic: + and - at the larger scale, * at the sum of the scales.
+
+query IRRRRRRR
+SELECT id, n + d, n - d, n * d, n + i, n * i, n + c, n - c FROM nb ORDER BY id
+----
+1 1.80 -1.20 0.450 7.3 2.1 2.55 -1.95
+2 3.5 -0.5 3.0 -1.5 -4.5 1.80 1.20
+3 1.625 1.375 0.18750 1.50 0.00 0.40 2.60
+4 NULL NULL NULL NULL NULL NULL NULL
+5 99.5 100.5 -50.0 102 200 101.50 98.50
+
+# A float beside a numeric makes float8 (the upstream `cos(dir) * (SELECT player_move_speed ...)`).
+query IRR
+SELECT id, n * x, x - n FROM nb ORDER BY id
+----
+1 0.44999999999999996 1.2
+2 0.75 -1
+3 -3 -3.5
+4 NULL NULL
+5 25 -99.75
+
+# NOTE: the upstream shape `x * (SELECT player_move_speed FROM config)` does not bind: a scalar
+# subquery inside arithmetic is refused today (expression shape unsupported) for every type. A
+# float compared with a numeric scalar subquery does (Postgres 18: 1, 2).
+query I
+SELECT id FROM nb WHERE x > (SELECT n FROM nb WHERE id = 1) ORDER BY id
+----
+1
+2
+
+# DEVIATION: division keeps this engine's rule (the larger operand scale, rounded half away from
+# zero). Postgres gives at least 16 fraction digits: 0.15000000000000000000 0.37500000000000000000,
+# 0.75000000000000000000 0.50000000000000000000, 0.75000000000000000000 0.03125000000000000000,
+# NULL NULL, 50.0000000000000000 -0.12500000000000000000.
+query IRR
+SELECT id, n / 2, d / 4 FROM nb ORDER BY id
+----
+1 0.2 0.38
+2 0.8 1
+3 0.75 0.031
+4 NULL NULL
+5 50 -0.1
+
+# The upstream health bar: ROUND(20 * hp::numeric / 100)::int.
+query II
+SELECT ROUND(20 * GREATEST(0, LEAST(57, 100))::numeric / 100)::int, ROUND(20 * GREATEST(0, LEAST(58, 100))::numeric / 100)::int
+----
+11 12
+
+# ---- Casts.
+
+query RRRRRRR
+SELECT '1.50'::numeric, ' -0.0100 '::numeric, 1::numeric, CAST(2.50 AS DECIMAL), 0.1::float8::numeric, 1.5::float8::numeric, 100::float8::numeric
+----
+1.50 -0.0100 1 2.50 0.1 1.5 100
+
+query IRRR
+SELECT CAST(n AS INT), CAST(n AS NUMERIC(10,0)), n::numeric(10,1), n::float8 FROM nb WHERE id IN (2, 3) ORDER BY id
+----
+2 2 1.5 1.5
+2 2 1.5 1.5
+
+# DEVIATION: Postgres' numeric holds NaN and any number of digits; this engine's does not.
+statement error
+SELECT 'NaN'::numeric
+
+statement error more digits than this engine's numeric holds
+SELECT '12345678901234567890'::numeric
+
+statement error more digits than this engine's numeric holds
+SELECT '0.1234567890123456789'::numeric
+
+# DEVIATION: Postgres gives NaN.
+statement error numeric
+SELECT 'NaN'::float8::numeric
+
+# ---- Aggregates and functions.
+
+query RRRIR
+SELECT SUM(n), MIN(n), MAX(n), COUNT(n), SUM(d) FROM nb
+----
+103.30 0.3 100 4 3.125
+
+query IRRRRR
+SELECT id, CASE WHEN id = 1 THEN n ELSE 0 END, COALESCE(n, 0), COALESCE(n, 0.25), GREATEST(n, d), LEAST(n, c) FROM nb ORDER BY id
+----
+1 0.3 0.3 0.3 1.50 0.3
+2 0 1.5 1.5 2 0.30
+3 0 1.50 1.50 1.50 -1.10
+4 0 0 0.25 NULL NULL
+5 0 100 100 100 1.50
+
+query IRRRRR
+SELECT id, abs(n - 2), round(n), floor(n), mod(n, 1), round(d) FROM nb ORDER BY id
+----
+1 1.7 0 0 0.3 2
+2 0.5 2 1 0.5 2
+3 0.50 2 1 0.50 0
+4 NULL NULL NULL NULL NULL
+5 98 100 100 0 -1
+
+# DEVIATION (refusals): grouping, DISTINCT and AVG over an unconstrained numeric, and one as a key.
+# Postgres allows all of them; DOOMbench uses none.
+statement error GROUP BY or DISTINCT over an unconstrained numeric is not supported
+SELECT n, COUNT(*) FROM nb GROUP BY n
+
+statement error GROUP BY or DISTINCT over an unconstrained numeric is not supported
+SELECT DISTINCT n FROM nb
+
+statement error COUNT\(DISTINCT \.\.\.\) over an unconstrained numeric is not supported
+SELECT COUNT(DISTINCT n) FROM nb
+
+statement error AVG of an unconstrained numeric is not supported
+SELECT AVG(n) FROM nb
+
+statement error unconstrained NUMERIC, which cannot be a key
+CREATE TABLE nk (k NUMERIC PRIMARY KEY)
+
+statement error unconstrained NUMERIC, which cannot be a key
+CREATE INDEX nb_n ON nb (n)
+
+# A cast to NUMERIC(p, s) makes it groupable.
+query RI
+SELECT CAST(n AS NUMERIC(10,2)) AS m, COUNT(*) FROM nb WHERE n IS NOT NULL GROUP BY CAST(n AS NUMERIC(10,2)) ORDER BY m
+----
+0.30 1
+1.50 2
+100.00 1
+
+# ---- Assignment into and out of an unconstrained numeric.
+
+statement ok
+UPDATE nb SET n = n * 2, i = n, c = n + 0.005 WHERE id = 3
+
+query IRIR
+SELECT id, n, i, c FROM nb WHERE id = 3
+----
+3 3.00 2 1.51
+
+statement ok
+UPDATE nb SET n = x WHERE id = 1
+
+statement ok
+UPDATE nb SET n = '2.50' WHERE id = 2
+
+query IR
+SELECT id, n FROM nb WHERE id IN (1, 2) ORDER BY id
+----
+1 1.5
+2 2.50
+
+statement error more digits than this engine's numeric holds
+UPDATE nb SET n = '12345678901234567890' WHERE id = 1

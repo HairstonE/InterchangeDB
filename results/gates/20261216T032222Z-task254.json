@@ -1,0 +1,203 @@
+{
+  "task": 254,
+  "message": "DB-45: schema load: column forms, generated keys, FLOAT8, bare NUMERIC",
+  "parent": "b17caafd302ff43d86c9c1e6dd582871f6d0b7c6",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-core/src/types/decimal.rs",
+    "crates/idb-core/src/types/keyenc.rs",
+    "crates/idb-core/src/types/mod.rs",
+    "crates/idb-core/src/types/tuple.rs",
+    "crates/idb-core/src/types/value.rs",
+    "crates/idb-sql/src/catalog/constraints.rs",
+    "crates/idb-sql/src/catalog/manager.rs",
+    "crates/idb-sql/src/catalog/schema.rs",
+    "crates/idb-sql/src/catalog/system_tables.rs",
+    "crates/idb-sql/src/execution/operators/hash_aggregate.rs",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/ir/cast.rs",
+    "crates/idb-sql/src/sql/ir/expr.rs",
+    "crates/idb-sql/src/sql/ir/function.rs",
+    "crates/idb-sql/src/sql/ir/logical.rs",
+    "crates/idb-sql/src/sql/planner.rs",
+    "crates/idb-sql/src/table/mod.rs",
+    "fuzz/src/lib.rs",
+    "pgserver/src/convert.rs",
+    "pgserver/tests/server.rs",
+    "src/bin/tpch.rs",
+    "src/session.rs",
+    "tests/it/cast_equivalence_test.rs",
+    "tests/it/decode_fuzz_test.rs",
+    "tests/it/float_test.rs",
+    "tests/it/generated_keys_test.rs",
+    "tests/it/main.rs",
+    "tests/it/now_default_test.rs",
+    "tests/it/number_types_differential_test.rs",
+    "tests/it/numeric_bare_test.rs",
+    "tests/it/schema_columns_reopen_test.rs",
+    "tests/it/slt.rs",
+    "tests/slt/boolean_expressions.slt",
+    "tests/slt/cast.slt",
+    "tests/slt/float.slt",
+    "tests/slt/generated_keys.slt",
+    "tests/slt/numeric_bare.slt",
+    "tests/slt/schema_columns.slt",
+    "tests/slt/unread_clauses.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 209.8,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 29.4,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.1,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 35.8,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1950.1,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1163.9,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 731.1,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 4121.3,
+  "started_at": "2026-12-16T03:22:22Z",
+  "finished_at": "2026-12-16T04:31:10Z",
+  "diff_stat": {
+    "files": 39,
+    "insertions": 4703,
+    "deletions": 263
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-16T04:31:10+00:00",
+      "to": "2026-12-16T04:31:10+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {},
+      "usd": 0.0
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.0,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "major",
+        "file": "crates/idb-sql/src/sql/binder.rs",
+        "line": 662,
+        "summary": "A column marked UNIQUE gets no unique index when the column is part of a multi-column PRIMARY KEY, so the UNIQUE rule is silently not enforced.",
+        "failure_scenario": "CREATE TABLE t (a INT UNIQUE, b INT, PRIMARY KEY (a, b)); INSERT INTO t VALUES (1, 1), (1, 2); both rows are accepted. The filter `!primary_key.contains(idx)` skips column a because it is in the key, but a two-column key does not make a unique by itself. Postgres refuses the second row with a duplicate key error on t_a_key. Afterwards `SELECT * FROM t WHERE a = 1` returns two rows where Postgres would hold one. The skip should apply only when the primary key is exactly that one column. The upstream schema does not use this form, which is why this is major and not a blocker."
+      },
+      {
+        "severity": "major",
+        "file": "crates/idb-sql/src/sql/ir/function.rs",
+        "line": 1085,
+        "summary": "EXTRACT(EPOCH ...) now returns a numeric with 6 fraction digits, but the engine's numeric division keeps only the larger operand scale and rounds half away from zero. So the upstream tick expression FLOOR((EXTRACT(EPOCH FROM now()) - last_ammo_refill) / ammo_refill_interval_seconds)::int can give one more step than Postgres.",
+        "failure_scenario": "tick.sql:141 with ammo_refill_interval_seconds = 2 (the upstream config). Take a transaction whose now() minus last_ammo_refill is 8.999999 seconds. The engine computes 8.999999 / 2 at scale 6: the exact 4.4999995 rounds to 4.500000. With an odd whole part, for example 9.999999 / 2 = 4.9999995, the result rounds to 5.000000, FLOOR gives 5, and the ammo step count is one too many. Postgres divides at 16 or more fraction digits and gives FLOOR(4.9999995) = 4. It happens whenever the elapsed time has an odd whole second and a .999999 fraction, about 1 evaluation in 2,000,000. Before the diff this statement was refused (EXTRACT EPOCH and bare numeric were not supported), so the wrong answer is new. Only numeric_bare.slt records the division rule as a DEVIATION; it is not in the ruling's list of accepted limits."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/catalog/schema.rs",
+        "line": 37,
+        "summary": "The marker values for 'next counter value' and 'always identity' are in-band literals in ColumnDef.default, so a BIGINT column with a literal default equal to i64::MIN or i64::MIN+1 is read as a counter or identity column.",
+        "failure_scenario": "CREATE TABLE t (id INT PRIMARY KEY, v BIGINT DEFAULT -9223372036854775807); then INSERT INTO t (id, v) VALUES (1, 5) fails with 'cannot insert a non-DEFAULT value', and INSERT INTO t (id) VALUES (2) stores a counter value instead of the default. These literals are extreme, and ruling 3 already accepts in-band markers as a design debt."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/table/mod.rs",
+        "line": 299,
+        "summary": "update_columns still does not re-check NOT NULL. Before the diff a NOT NULL column with a default let an explicit NULL through and filled in the default, so this path was unchecked already; this is an old defect.",
+        "failure_scenario": "CREATE TABLE nl (id INT PRIMARY KEY, g INT NOT NULL DEFAULT 3); INSERT INTO nl (id) VALUES (1); UPDATE nl SET g = NULL WHERE id = 1 may store NULL in a NOT NULL column if the UPDATE executor uses update_columns without its own nullability check. The code before the diff behaves the same way."
+      }
+    ],
+    "droid_file": "results/droid/20261216T032222Z-task254-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 2.3919287999999996,
+    "input_tokens": 42,
+    "output_tokens": 21819
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      226,
+      254
+    ],
+    "tested_tree": "e16d76ea70811a85265de688ef0139419de91033",
+    "position": 2
+  }
+}

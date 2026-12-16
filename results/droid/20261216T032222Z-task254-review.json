@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-16T03:22:22Z",
+  "finished_at": "2026-12-16T03:25:52Z",
+  "model": "claude-opus-5-5",
+  "task": 254,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 208388,
+    "stop_reason": "end_turn",
+    "session_id": "16dbfec4-c128-4220-896a-8293371e7aa5",
+    "total_cost_usd": 2.3919287999999996,
+    "usage": {
+      "input_tokens": 42,
+      "cache_creation_input_tokens": 168970,
+      "cache_read_input_tokens": 3018104,
+      "output_tokens": 21819,
+      "output_tokens_details": {
+        "thinking_tokens": 16517
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 168970,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 1415,
+          "cache_read_input_tokens": 171681,
+          "cache_creation_input_tokens": 599,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 599
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 42,
+        "outputTokens": 21819,
+        "cacheReadInputTokens": 3018104,
+        "cacheCreationInputTokens": 168970,
+        "webSearchRequests": 0,
+        "costUSD": 2.3919287999999996,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 16517,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 168970,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 25,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"major\", \"file\": \"crates/idb-sql/src/sql/binder.rs\", \"line\": 662, \"summary\": \"A column marked UNIQUE gets no unique index when the column is part of a multi-column PRIMARY KEY, so the UNIQUE rule is silently not enforced.\", \"failure_scenario\": \"CREATE TABLE t (a INT UNIQUE, b INT, PRIMARY KEY (a, b)); INSERT INTO t VALUES (1, 1), (1, 2); both rows are accepted. The filter `!primary_key.contains(idx)` skips column a because it is in the key, but a two-column key does not make a unique by itself. Postgres refuses the second row with a duplicate key error on t_a_key. Afterwards `SELECT * FROM t WHERE a = 1` returns two rows where Postgres would hold one. The skip should apply only when the primary key is exactly that one column. The upstream schema does not use this form, which is why this is major and not a blocker.\"}, {\"severity\": \"major\", \"file\": \"crates/idb-sql/src/sql/ir/function.rs\", \"line\": 1085, \"summary\": \"EXTRACT(EPOCH ...) now returns a numeric with 6 fraction digits, but the engine's numeric division keeps only the larger operand scale and rounds half away from zero. So the upstream tick expression FLOOR((EXTRACT(EPOCH FROM now()) - last_ammo_refill) / ammo_refill_interval_seconds)::int can give one more step than Postgres.\", \"failure_scenario\": \"tick.sql:141 with ammo_refill_interval_seconds = 2 (the upstream config). Take a transaction whose now() minus last_ammo_refill is 8.999999 seconds. The engine computes 8.999999 / 2 at scale 6: the exact 4.4999995 rounds to 4.500000. With an odd whole part, for example 9.999999 / 2 = 4.9999995, the result rounds to 5.000000, FLOOR gives 5, and the ammo step count is one too many. Postgres divides at 16 or more fraction digits and gives FLOOR(4.9999995) = 4. It happens whenever the elapsed time has an odd whole second and a .999999 fraction, about 1 evaluation in 2,000,000. Before the diff this statement was refused (EXTRACT EPOCH and bare numeric were not supported), so the wrong answer is new. Only numeric_bare.slt records the division rule as a DEVIATION; it is not in the ruling's list of accepted limits.\"}, {\"severity\": \"note\", \"file\": \"crates/idb-sql/src/catalog/schema.rs\", \"line\": 37, \"summary\": \"The marker values for 'next counter value' and 'always identity' are in-band literals in ColumnDef.default, so a BIGINT column with a literal default equal to i64::MIN or i64::MIN+1 is read as a counter or identity column.\", \"failure_scenario\": \"CREATE TABLE t (id INT PRIMARY KEY, v BIGINT DEFAULT -9223372036854775807); then INSERT INTO t (id, v) VALUES (1, 5) fails with 'cannot insert a non-DEFAULT value', and INSERT INTO t (id) VALUES (2) stores a counter value instead of the default. These literals are extreme, and ruling 3 already accepts in-band markers as a design debt.\"}, {\"severity\": \"note\", \"file\": \"crates/idb-sql/src/table/mod.rs\", \"line\": 299, \"summary\": \"update_columns still does not re-check NOT NULL. Before the diff a NOT NULL column with a default let an explicit NULL through and filled in the default, so this path was unchecked already; this is an old defect.\", \"failure_scenario\": \"CREATE TABLE nl (id INT PRIMARY KEY, g INT NOT NULL DEFAULT 3); INSERT INTO nl (id) VALUES (1); UPDATE nl SET g = NULL WHERE id = 1 may store NULL in a NOT NULL column if the UPDATE executor uses update_columns without its own nullability check. The code before the diff behaves the same way.\"}]}",
+    "ttft_ms": 39236,
+    "type": "result",
+    "duration_ms": 208949,
+    "uuid": "c68751dd-a10c-4613-ade5-b62286578c6e",
+    "ttft_stream_ms": 985,
+    "time_to_request_ms": 165,
+    "first_content_frame_ms": 986,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

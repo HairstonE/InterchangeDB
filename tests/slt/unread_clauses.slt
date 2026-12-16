@@ -176,22 +176,34 @@ REPLACE INTO a VALUES (1, 1)
 statement ok
 CREATE TABLE IF NOT EXISTS a (id INT PRIMARY KEY)
 
-statement error DEFAULT is not supported
+# DB-05: DEFAULT <literal>, UNIQUE and plain REFERENCES are read now (these
+# three rows were refusals); their nearest refused neighbors follow.
+statement ok
 CREATE TABLE d1 (id INT PRIMARY KEY, v INT DEFAULT 5)
 
-statement error UNIQUE is not supported
+statement error DEFAULT expression \(only literals\) is not supported
+CREATE TABLE d1b (id INT PRIMARY KEY, v INT DEFAULT 5 + 1)
+
+statement ok
 CREATE TABLE d2 (id INT PRIMARY KEY, v INT UNIQUE)
 
-statement error REFERENCES \(foreign key\) is not supported
+statement error DEFERRABLE characteristic on UNIQUE is not supported
+CREATE TABLE d2b (id INT PRIMARY KEY, v INT UNIQUE DEFERRABLE)
+
+statement ok
 CREATE TABLE d3 (id INT PRIMARY KEY, v INT REFERENCES a (id))
+
+statement error ON DELETE / ON UPDATE on REFERENCES is not supported
+CREATE TABLE d3b (id INT PRIMARY KEY, v INT REFERENCES a (id) ON DELETE CASCADE)
 
 statement error CHECK is not supported
 CREATE TABLE d4 (id INT PRIMARY KEY, v INT CHECK (v > 0))
 
-statement error GENERATED / IDENTITY is not supported
+# DB-07: GENERATED ALWAYS AS IDENTITY is read now (this row was a refusal).
+statement ok
 CREATE TABLE d5 (id INT PRIMARY KEY, v INT GENERATED ALWAYS AS IDENTITY)
 
-statement error GENERATED / IDENTITY is not supported
+statement error GENERATED \.\.\. AS \(expression\) is not supported
 CREATE TABLE d6 (id INT PRIMARY KEY, v INT GENERATED ALWAYS AS (id + 1) STORED)
 
 statement error a column COMMENT is not supported
@@ -310,21 +322,27 @@ CREATE TABLE ty10 (id INT PRIMARY KEY, s CHAR(3 CHARACTERS))
 statement error VARCHAR\(0\) is not supported
 CREATE TABLE ty11 (id INT PRIMARY KEY, s VARCHAR(0))
 
-statement error NUMERIC without a precision is not supported
+# DB-04: bare NUMERIC is the unconstrained numeric (Postgres 18: `SELECT CAST(1 AS DECIMAL)` is 1).
+statement ok
 CREATE TABLE ty12 (id INT PRIMARY KEY, n NUMERIC)
 
-statement error NUMERIC without a precision is not supported
-SELECT CAST(1 AS DECIMAL) FROM a
+query R
+SELECT CAST(1 AS DECIMAL) FROM a LIMIT 1
+----
+1
 
 # Forms that are honored still work.
 statement ok
 CREATE TABLE ty13 (id INT PRIMARY KEY, c CHAR(1), ts TIMESTAMP(6), t2 TIMESTAMP WITHOUT TIME ZONE, n NUMERIC(10), v VARCHAR(5))
 
-statement error CHAR without a length is not supported
+# DB-05: a bare CHAR is CHAR(1) (these two rows were refusals before).
+statement ok
 CREATE TABLE ty14 (id INT PRIMARY KEY, c CHAR)
 
-statement error CHAR without a length is not supported
-SELECT CAST('a' AS CHAR) FROM a
+query T
+SELECT CAST('a' AS CHAR) FROM a WHERE id = 1
+----
+a
 
 statement ok
 INSERT INTO ty13 (id, c) VALUES (1, 'a')

@@ -1,6 +1,8 @@
 //! Scalar function registry: `abs`, `mod` / `%`, `sign`, `power`, `greatest`,
 //! `least`, `coalesce`, `nullif`, `length`, `lower`, `upper`, `concat` / `||`,
-//! `repeat`, `substr`, `btrim` / `ltrim` / `rtrim`, `position`.
+//! `repeat`, `substr`, `btrim` / `ltrim` / `rtrim`, `position`, and the float
+//! ones DOOMbench calls: `pi`, `cos`, `sin`, `tan`, `floor`, `round`, and
+//! `EXTRACT(EPOCH FROM x)`.
 //!
 //! ONE table ([`FUNCTIONS`]) holds, per function: its names, how many
 //! arguments it takes, what kind of value each argument must be, its result
@@ -40,6 +42,7 @@ use crate::sql::binder::{adopt, align_target, read_quoted_numbers};
 use crate::sql::ir::cast::cast_value;
 use crate::sql::ir::cast::Context;
 use crate::sql::ir::expr::{expr_contains_correlated, BinaryOp, Expression};
+use crate::types::decimal::{align_scales, div_i128_round_half_away};
 use crate::types::{ColumnType, Decimal, Value};
 
 /// Longest string a function may return, in characters. Equals the longest
@@ -74,6 +77,17 @@ pub enum FunctionId {
     Rtrim,
     Position,
     Version,
+    Now,
+    NextValue,
+    // DB-02: the float functions DOOMbench calls.
+    Pi,
+    Cos,
+    Sin,
+    Tan,
+    Floor,
+    Round,
+    // DB-02: `EXTRACT(EPOCH FROM <timestamp>)`.
+    ExtractEpoch,
 }
 
 /// What an argument must be. A NULL literal or a parameter has no static
@@ -87,6 +101,9 @@ enum Kind {
     Text,
     Integer,
     Numeric,
+    /// An integer, a numeric or a float8.
+    Number,
+    Timestamp,
 }
 
 /// How the result type follows from the argument types.
@@ -95,10 +112,17 @@ enum Returns {
     Int32,
     Int64,
     Text,
+    Timestamp,
     /// The common type of all arguments (see [`unify`]).
     Unified,
     /// The first argument's type; the arguments must still unify.
     First,
+    Float8,
+    /// The unconstrained numeric.
+    Numeric,
+    /// numeric for a numeric argument, else float8: Postgres resolves
+    /// `floor(int)` / `round(int)` to the float8 version.
+    NumericOrFloat8,
 }
 
 type Evaluator = fn(&[Value]) -> Result<Value>;
@@ -139,7 +163,7 @@ const fn def(
 }
 
 use FunctionId as F;
-use Kind::{Any, Integer, Numeric, Printable, Text};
+use Kind::{Any, Integer, Number, Numeric, Printable, Text};
 
 static FUNCTIONS: &[FunctionDef] = &[
     def(
@@ -322,6 +346,95 @@ static FUNCTIONS: &[FunctionDef] = &[
         false,
         eval_version,
     ),
+    def(
+        F::Now,
+        &["now"],
+        (0, 0),
+        &[Any],
+        Returns::Timestamp,
+        false,
+        eval_now,
+    ),
+    // Not callable from SQL (no unquoted identifier is `?next_value`): the
+    // binder puts it into an INSERT for each counter column the INSERT omits.
+    // Arguments: table id, column index, column width in bytes (4 or 8).
+    def(
+        F::NextValue,
+        &["?next_value"],
+        (3, 3),
+        &[Integer],
+        Returns::Int64,
+        false,
+        eval_next_value,
+    ),
+    def(
+        F::Pi,
+        &["pi"],
+        (0, 0),
+        &[Any],
+        Returns::Float8,
+        false,
+        eval_pi,
+    ),
+    def(
+        F::Cos,
+        &["cos"],
+        (1, 1),
+        &[Number],
+        Returns::Float8,
+        true,
+        eval_cos,
+    ),
+    def(
+        F::Sin,
+        &["sin"],
+        (1, 1),
+        &[Number],
+        Returns::Float8,
+        true,
+        eval_sin,
+    ),
+    def(
+        F::Tan,
+        &["tan"],
+        (1, 1),
+        &[Number],
+        Returns::Float8,
+        true,
+        eval_tan,
+    ),
+    def(
+        F::Floor,
+        &["floor"],
+        (1, 1),
+        &[Number],
+        Returns::NumericOrFloat8,
+        true,
+        eval_floor,
+    ),
+    // NOTE: `round(x, n)` is not built (DOOMbench calls only `round(x)`); for
+    // a float8 it does not exist in Postgres either.
+    def(
+        F::Round,
+        &["round"],
+        (1, 1),
+        &[Number],
+        Returns::NumericOrFloat8,
+        true,
+        eval_round,
+    ),
+    // Not callable by name: the binder builds it from `EXTRACT(EPOCH FROM x)`.
+    // Postgres 14+ returns numeric with 6 fraction digits (micro-seconds), so
+    // `::int` rounds half away from zero and the arithmetic stays exact.
+    def(
+        F::ExtractEpoch,
+        &["?extract_epoch"],
+        (1, 1),
+        &[Kind::Timestamp],
+        Returns::Numeric,
+        true,
+        eval_extract_epoch,
+    ),
 ];
 
 /// The table entry for `id`. Every id has one (a unit test checks).
@@ -466,10 +579,22 @@ fn kind_accepts(kind: Kind, ty: &ColumnType) -> bool {
         Kind::Any => true,
         Kind::Printable => !matches!(ty, ColumnType::Bytes(_)),
         Kind::Text => matches!(ty, ColumnType::Varchar(_) | ColumnType::Char(_)),
+        Kind::Timestamp => matches!(ty, ColumnType::Timestamp),
         Kind::Integer => matches!(ty, ColumnType::Int32 | ColumnType::Int64),
         Kind::Numeric => matches!(
             ty,
-            ColumnType::Int32 | ColumnType::Int64 | ColumnType::Decimal { .. }
+            ColumnType::Int32
+                | ColumnType::Int64
+                | ColumnType::Decimal { .. }
+                | ColumnType::Numeric
+        ),
+        Kind::Number => matches!(
+            ty,
+            ColumnType::Int32
+                | ColumnType::Int64
+                | ColumnType::Decimal { .. }
+                | ColumnType::Float8
+                | ColumnType::Numeric
         ),
     }
 }
@@ -520,6 +645,7 @@ pub fn result_type(
         Returns::Int32 => Some(ColumnType::Int32),
         Returns::Int64 => Some(ColumnType::Int64),
         Returns::Text => Some(ColumnType::Varchar(u16::MAX)),
+        Returns::Timestamp => Some(ColumnType::Timestamp),
         // Text is the unbounded type, never one argument's declared length:
         // a cast to a shorter length would cut a longer value.
         Returns::Unified => match common {
@@ -529,6 +655,12 @@ pub fn result_type(
             other => other,
         },
         Returns::First => types[0],
+        Returns::Float8 => Some(ColumnType::Float8),
+        Returns::Numeric => Some(ColumnType::Numeric),
+        Returns::NumericOrFloat8 => types[0].map(|ty| match ty {
+            ColumnType::Decimal { .. } | ColumnType::Numeric => decimal_type(0),
+            _ => ColumnType::Float8,
+        }),
     })
 }
 
@@ -544,6 +676,13 @@ pub(crate) fn unify(a: ColumnType, b: ColumnType) -> Option<ColumnType> {
             Some(decimal_type(scale))
         }
         (Decimal { scale: s1, .. }, Decimal { scale: s2, .. }) => Some(decimal_type(s1.max(s2))),
+        // float8 tops the number order (DB-01a), then the unconstrained
+        // numeric (DB-04), whose values keep their scales.
+        (Float8, Int32 | Int64 | Decimal { .. } | Numeric)
+        | (Int32 | Int64 | Decimal { .. } | Numeric, Float8) => Some(Float8),
+        (Numeric, Int32 | Int64 | Decimal { .. }) | (Int32 | Int64 | Decimal { .. }, Numeric) => {
+            Some(Numeric)
+        }
         (Varchar(x) | Char(x), Varchar(y) | Char(y)) => Some(Varchar(x.max(y))),
         _ => None,
     }
@@ -661,7 +800,9 @@ fn eval_mod(args: &[Value]) -> Result<Value> {
             Ok(Value::Int64(a.checked_rem(*b).unwrap_or(0)))
         }
         (Value::Decimal(a), Value::Decimal(b)) if b.mantissa() != 0 => {
-            debug_assert_eq!(a.scale(), b.scale(), "the binder casts both to one type");
+            // One constrained type shares a scale (the binder casts both);
+            // an unconstrained numeric's values are aligned here (DB-04).
+            let (a, b) = align_scales(a, b)?;
             let m = a.mantissa().checked_rem(b.mantissa()).unwrap_or(0);
             Ok(Value::Decimal(Decimal::from_i64_with_scale(m, a.scale())))
         }
@@ -864,9 +1005,151 @@ fn eval_position(args: &[Value]) -> Result<Value> {
         .map_err(|_| out_of_range("integer"))
 }
 
+// ---- float (DB-02) -----------------------------------------------------------
+
+fn float_of(name: &str, value: &Value) -> Result<f64> {
+    match value {
+        Value::Float8(_) | Value::Int32(_) | Value::Int64(_) | Value::Decimal(_) => {
+            Ok(value.as_f64().expect("a number"))
+        }
+        other => Err(bad_argument(name, other)),
+    }
+}
+
+fn float_value(f: f64) -> Result<Value> {
+    Ok(Value::Float8(crate::types::Float8(f)))
+}
+
+fn eval_pi(_args: &[Value]) -> Result<Value> {
+    float_value(std::f64::consts::PI)
+}
+
+/// Postgres' `dcos` / `dsin` / `dtan`: NaN gives NaN, an infinite input is
+/// `input is out of range`.
+fn trigonometric(name: &str, value: &Value, f: fn(f64) -> f64) -> Result<Value> {
+    let x = float_of(name, value)?;
+    if x.is_infinite() {
+        return Err(Error::NumericOverflow("input is out of range".into()));
+    }
+    float_value(f(x))
+}
+
+fn eval_cos(args: &[Value]) -> Result<Value> {
+    trigonometric("cos", &args[0], f64::cos)
+}
+
+fn eval_sin(args: &[Value]) -> Result<Value> {
+    trigonometric("sin", &args[0], f64::sin)
+}
+
+fn eval_tan(args: &[Value]) -> Result<Value> {
+    trigonometric("tan", &args[0], f64::tan)
+}
+
+/// `floor`: a numeric keeps numeric (scale 0, toward minus infinity); any
+/// other number is float8.
+fn eval_floor(args: &[Value]) -> Result<Value> {
+    match &args[0] {
+        Value::Decimal(d) => {
+            let unit = 10i64.pow(u32::from(d.scale()));
+            Ok(Value::Decimal(Decimal::from_i64_with_scale(
+                d.mantissa().div_euclid(unit),
+                0,
+            )))
+        }
+        other => float_value(float_of("floor", other)?.floor()),
+    }
+}
+
+/// `round`: a numeric rounds half away from zero (Postgres `numeric_round`),
+/// a float8 half to even (`rint`).
+fn eval_round(args: &[Value]) -> Result<Value> {
+    match &args[0] {
+        Value::Decimal(d) => {
+            let unit = 10i128.pow(u32::from(d.scale()));
+            let whole = div_i128_round_half_away(i128::from(d.mantissa()), unit);
+            let whole = i64::try_from(whole).expect("|rounded| <= |mantissa| + 1 fits i64");
+            Ok(Value::Decimal(Decimal::from_i64_with_scale(whole, 0)))
+        }
+        other => float_value(float_of("round", other)?.round_ties_even()),
+    }
+}
+
 /// What a driver shows after connecting (`SELECT version()`).
 fn eval_version(_args: &[Value]) -> Result<Value> {
     text_value(concat!("InterchangeDB ", env!("CARGO_PKG_VERSION")).to_string())
+}
+
+thread_local! {
+    static TRANSACTION_START_MICROS: std::cell::Cell<Option<i64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The session sets the start time of the running statement's transaction
+/// (microseconds since the Unix epoch, UTC) before it runs the statement.
+pub fn set_transaction_start_micros(micros: i64) {
+    TRANSACTION_START_MICROS.with(|cell| cell.set(Some(micros)));
+}
+
+/// `now()`: the start time of the current transaction, the same value for
+/// every call in it (Postgres).
+// NOTE: Postgres returns timestamptz; this engine has only TIMESTAMP (UTC
+// microseconds), so `now()` returns TIMESTAMP.
+fn eval_extract_epoch(args: &[Value]) -> Result<Value> {
+    let Value::Timestamp(micros) = args[0] else {
+        return Err(Error::Internal(format!(
+            "?extract_epoch: bad argument {:?}",
+            args[0]
+        )));
+    };
+    Ok(Value::Decimal(Decimal::from_i64_with_scale(micros, 6)))
+}
+
+fn eval_now(_args: &[Value]) -> Result<Value> {
+    let micros = TRANSACTION_START_MICROS
+        .with(|cell| cell.get())
+        .ok_or_else(|| Error::Internal("now() ran outside a statement".into()))?;
+    Ok(Value::Timestamp(micros))
+}
+
+/// Where `?next_value` takes counter values from; the session sets it before
+/// each statement (it holds the catalog).
+pub type CounterSource = std::rc::Rc<dyn Fn(u32, usize) -> Result<i64>>;
+
+thread_local! {
+    static COUNTER_SOURCE: std::cell::RefCell<Option<CounterSource>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_counter_source(source: CounterSource) {
+    COUNTER_SOURCE.with(|cell| *cell.borrow_mut() = Some(source));
+}
+
+fn eval_next_value(args: &[Value]) -> Result<Value> {
+    let int = |v: &Value| match v {
+        Value::Int32(n) => Ok(i64::from(*n)),
+        Value::Int64(n) => Ok(*n),
+        other => Err(Error::Internal(format!(
+            "?next_value: bad argument {other:?}"
+        ))),
+    };
+    let [table_id, column, width] = args else {
+        return Err(Error::Internal("?next_value takes 3 arguments".into()));
+    };
+    let (table_id, column, width) = (int(table_id)?, int(column)?, int(width)?);
+    let source = COUNTER_SOURCE
+        .with(|cell| cell.borrow().clone())
+        .ok_or_else(|| Error::Internal("?next_value ran outside a statement".into()))?;
+    let value = source(
+        u32::try_from(table_id).map_err(|_| Error::Internal("bad table id".into()))?,
+        usize::try_from(column).map_err(|_| Error::Internal("bad column index".into()))?,
+    )?;
+    if width == 4 {
+        return i32::try_from(value)
+            .map(Value::Int32)
+            .map_err(|_| Error::NumericOverflow("integer out of range".into()));
+    }
+    Ok(Value::Int64(value))
 }
 
 #[cfg(test)]
@@ -912,5 +1195,46 @@ mod tests {
         assert_eq!(p(0, 0).unwrap(), Value::Int64(1));
         assert!(p(3, i64::MAX).is_err());
         assert!(p(2, -1).is_err());
+    }
+
+    /// Values read from Postgres 18: `round(float8)` rounds half to even,
+    /// `round(numeric)` half away from zero; `floor` of a numeric stays
+    /// numeric, of an integer is float8; cos of an infinity is an error.
+    #[test]
+    fn float_functions_match_postgres() {
+        let f = |x: f64| Value::Float8(crate::types::Float8(x));
+        let dec = |m: i64, s: u8| Value::Decimal(Decimal::from_i64_with_scale(m, s));
+        let run = |id, arg: Value| call(def_of(id), &[arg]);
+        for (x, rounded) in [
+            (2.5, 2.0),
+            (3.5, 4.0),
+            (-2.5, -2.0),
+            (0.5, 0.0),
+            (-0.4, -0.0),
+        ] {
+            let Value::Float8(got) = run(FunctionId::Round, f(x)).unwrap() else {
+                panic!()
+            };
+            assert_eq!(got.0.to_bits(), f64::to_bits(rounded), "round({x})");
+        }
+        assert_eq!(run(FunctionId::Round, dec(25, 1)).unwrap(), dec(3, 0));
+        assert_eq!(run(FunctionId::Round, dec(-25, 1)).unwrap(), dec(-3, 0));
+        assert_eq!(run(FunctionId::Floor, dec(-55, 1)).unwrap(), dec(-6, 0));
+        assert_eq!(run(FunctionId::Floor, Value::Int32(7)).unwrap(), f(7.0));
+        assert_eq!(run(FunctionId::Floor, f(-2.5)).unwrap(), f(-3.0));
+        assert_eq!(run(FunctionId::Cos, Value::Int32(0)).unwrap(), f(1.0));
+        assert!(run(FunctionId::Cos, f(f64::INFINITY)).is_err());
+        assert_eq!(run(FunctionId::Sin, f(f64::NAN)).unwrap(), f(f64::NAN));
+        assert_eq!(
+            call(def_of(FunctionId::Pi), &[]).unwrap(),
+            f(std::f64::consts::PI)
+        );
+        let types = [Some(ColumnType::Int32)];
+        assert_eq!(
+            result_type(def_of(FunctionId::Round), &types).unwrap(),
+            Some(ColumnType::Float8)
+        );
+        assert!(result_type(def_of(FunctionId::Round), &[types[0], types[0]]).is_err());
+        assert!(result_type(def_of(FunctionId::Abs), &[Some(ColumnType::Float8)]).is_err());
     }
 }

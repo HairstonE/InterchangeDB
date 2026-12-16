@@ -2,8 +2,9 @@
 //! (equivalence) against an oracle, with generated workloads (path 4).
 //!
 //! HOW: a proptest generates small statements over one fixed table
-//! `d (id INT, a INT, b BIGINT, c DECIMAL(10,2))`: operands drawn from the
-//! columns, int4, int8 and decimal literals, quoted numbers and NULL; the
+//! `d (id INT, a INT, b BIGINT, c DECIMAL(10,2), f DOUBLE PRECISION)`:
+//! operands drawn from the columns, int4, int8, decimal and float8 literals
+//! (DB-01a: `CAST('…' AS DOUBLE PRECISION)`), quoted numbers and NULL; the
 //! operators `+ - * /`, unary minus, comparisons, IN lists, BETWEEN and CASE;
 //! inside a SELECT list, a WHERE, an uncorrelated EXISTS, a correlated EXISTS
 //! over outer columns, an UPDATE SET and a DELETE WHERE. An oracle written
@@ -36,15 +37,29 @@
 //!   this engine cannot infer its type. That old gap is not number typing,
 //!   so the case is skipped.
 //! - `%` is not generated: the engine has no modulo operator (`mod()` only).
+//! - Column g is a bare `NUMERIC` (DB-04, Postgres' unconstrained numeric):
+//!   each value keeps its scale, so its cells compare mantissa AND scale
+//!   (`Cell::NumExact`), where a constrained numeric's compare by value. It
+//!   sits between numeric(p, s) and float8 in the promotion order. Division
+//!   is skipped as for every numeric (Postgres gives at least 16 fraction
+//!   digits), and so is a value past the engine's 18 digits.
+//! - float8 (DB-01a) follows Postgres' `float.c`: IEEE results; division by
+//!   zero, overflow to infinity from finite operands, and underflow to zero
+//!   from nonzero operands are errors; an integer or numeric beside a float
+//!   converts to float8 (the nearest double). A float NaN assigned to the
+//!   numeric column is skipped (a Postgres numeric holds NaN, this engine's
+//!   does not). A float constant SET into a column it does not fit is
+//!   skipped: Postgres folds it at plan time, this engine casts it lazily.
 //!
 //! The case count and the RNG are fixed, so a run is reproducible; a failure
 //! is shrunk by proptest to a minimal statement.
 
+use interchangedb::catalog::Schema;
 use interchangedb::common::Error;
 use interchangedb::doombench::exec_model_by_name;
 use interchangedb::preset::{open_scratch, AnySession, OpenDb, Preset};
 use interchangedb::session::QueryResult;
-use interchangedb::types::Value;
+use interchangedb::types::{ColumnType, Float8, Value};
 use interchangedb::wal::SyncMode;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
@@ -54,20 +69,40 @@ const CASES: u32 = 1200;
 
 /// The fixed rows: (id, a, b, c in hundredths). Row 2 holds the int4 maximum,
 /// row 6 the int4 minimum and the largest DECIMAL(10,2); row 4 holds zeros.
-/// One fixed row: id, a, b, and c in hundredths.
-type Fixed = (i32, Option<i32>, Option<i64>, Option<i64>);
+/// One fixed row: id, a, b, c in hundredths, and f.
+type Fixed = (i32, Option<i32>, Option<i64>, Option<i64>, Option<f64>);
+
+/// Column f: row 2 is near the float maximum (so `*` overflows), row 4
+/// is -0, row 6 is NaN.
+/// Column g, bare NUMERIC, as (mantissa, scale): 1.5, 1.50, -3, 0.000, NULL,
+/// 12345.6789: equal values at different scales, and scales 0 to 4.
+const G_ROWS: [Option<(i64, u32)>; 6] = [
+    Some((15, 1)),
+    Some((150, 2)),
+    Some((-3, 0)),
+    Some((0, 3)),
+    None,
+    Some((123_456_789, 4)),
+];
 
 const ROWS: [Fixed; 6] = [
-    (1, Some(7), Some(7), Some(750)),
-    (2, Some(2_147_483_647), Some(2_147_483_648), Some(-125)),
-    (3, Some(-5), Some(-5), Some(0)),
-    (4, Some(0), Some(0), Some(200)),
-    (5, None, None, None),
+    (1, Some(7), Some(7), Some(750), Some(1.5)),
+    (
+        2,
+        Some(2_147_483_647),
+        Some(2_147_483_648),
+        Some(-125),
+        Some(1e300),
+    ),
+    (3, Some(-5), Some(-5), Some(0), Some(-2.5)),
+    (4, Some(0), Some(0), Some(200), Some(-0.0)),
+    (5, None, None, None, None),
     (
         6,
         Some(-2_147_483_648),
         Some(999_999_999_999),
         Some(9_999_999_999),
+        Some(f64::NAN),
     ),
 ];
 
@@ -81,6 +116,8 @@ enum Col {
     A,
     B,
     C,
+    F,
+    G,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +126,8 @@ enum Atom {
     Int4(i32),
     Int8(i64),
     Dec(&'static str),
+    /// A float8 constant, written `CAST('text' AS DOUBLE PRECISION)`.
+    Float(&'static str),
     Quoted(&'static str),
     Null,
 }
@@ -148,7 +187,12 @@ enum Stmt {
 
 fn atom() -> impl Strategy<Value = Atom> {
     prop_oneof![
-        3 => prop::sample::select(vec![Col::A, Col::B, Col::C, Col::Id]).prop_map(Atom::Col),
+        3 => prop::sample::select(vec![Col::A, Col::B, Col::C, Col::Id, Col::F, Col::G])
+            .prop_map(Atom::Col),
+        2 => prop::sample::select(vec![
+            "1.5", "-0", "0", "0.1", "-2.5", "1e300", "1e-300", "NaN", "Infinity",
+        ])
+        .prop_map(Atom::Float),
         2 => prop::sample::select(vec![0, 1, -1, 2, 7, -5, 2_147_483_647, -2_147_483_648])
             .prop_map(Atom::Int4),
         1 => prop::sample::select(vec![2_147_483_648_i64, -2_147_483_649, 4_294_967_296, 9_223_372_036_854_775_807])
@@ -213,7 +257,7 @@ fn stmt() -> impl Strategy<Value = Stmt> {
         (expr(), pred(), any::<bool>()).prop_map(|(e, p, n)| Stmt::Exists(e, p, n)),
         pred().prop_map(Stmt::Correlated),
         (
-            prop::sample::select(vec![Col::A, Col::B, Col::C]),
+            prop::sample::select(vec![Col::A, Col::B, Col::C, Col::F, Col::G]),
             expr(),
             pred()
         )
@@ -232,6 +276,8 @@ fn col_name(c: Col) -> &'static str {
         Col::A => "a",
         Col::B => "b",
         Col::C => "c",
+        Col::F => "f",
+        Col::G => "g",
     }
 }
 
@@ -257,6 +303,7 @@ fn lifted_value(a: &Atom) -> Option<Value> {
                 frac.len() as u8,
             ))
         }
+        Atom::Float(s) => Value::Float8(Float8(s.parse().unwrap())),
         Atom::Quoted(s) => Value::Varchar(s.to_string()),
         Atom::Null => Value::Null,
     })
@@ -285,6 +332,7 @@ fn render_atom(a: &Atom, q: &str) -> String {
         Atom::Int4(v) => v.to_string(),
         Atom::Int8(v) => v.to_string(),
         Atom::Dec(s) => s.to_string(),
+        Atom::Float(s) => format!("CAST('{s}' AS DOUBLE PRECISION)"),
         Atom::Quoted(s) => format!("'{s}'"),
         Atom::Null => "NULL".into(),
     }
@@ -410,17 +458,21 @@ enum Ty {
     I4,
     I8,
     Num,
+    /// The unconstrained numeric (bare NUMERIC, DB-04).
+    NumU,
+    F8,
     Text,
     Unknown,
     Null,
 }
 
-/// A value: integers in i128, numerics as mantissa and scale.
+/// A value: integers in i128, numerics as mantissa and scale, floats as f64.
 #[derive(Clone, Debug, PartialEq)]
 enum V {
     Null,
     Int(i128),
     Num(i128, u32),
+    Float(f64),
     Text(String),
 }
 
@@ -462,17 +514,26 @@ fn col_ty(c: Col) -> Ty {
         Col::Id | Col::A => Ty::I4,
         Col::B => Ty::I8,
         Col::C => Ty::Num,
+        Col::F => Ty::F8,
+        Col::G => Ty::NumU,
     }
 }
 
 fn is_number(ty: Ty) -> bool {
-    matches!(ty, Ty::I4 | Ty::I8 | Ty::Num)
+    matches!(ty, Ty::I4 | Ty::I8 | Ty::Num | Ty::NumU | Ty::F8)
 }
 
+fn is_numeric(ty: Ty) -> bool {
+    matches!(ty, Ty::Num | Ty::NumU)
+}
+
+/// The promotion order int4 < int8 < numeric(p, s) < numeric < float8.
 fn rank(ty: Ty) -> u8 {
     match ty {
         Ty::I4 => 0,
         Ty::I8 => 1,
+        Ty::NumU => 3,
+        Ty::F8 => 4,
         _ => 2,
     }
 }
@@ -505,6 +566,9 @@ impl Resolver {
             Atom::Int4(v) => R::Const(V::Int(i128::from(*v)), Ty::I4),
             Atom::Int8(v) => R::Const(V::Int(i128::from(*v)), Ty::I8),
             Atom::Dec(s) => R::Const(parse_numeric(s).expect("generated decimals parse"), Ty::Num),
+            Atom::Float(s) => {
+                R::Const(V::Float(s.parse().expect("generated floats parse")), Ty::F8)
+            }
             Atom::Quoted(s) => R::Const(V::Text(s.to_string()), Ty::Unknown),
             Atom::Null => R::Const(V::Null, Ty::Null),
         }
@@ -519,7 +583,8 @@ impl Resolver {
                 let value = match to {
                     Ty::I4 => parse_int(s, i128::from(i32::MIN), i128::from(i32::MAX)),
                     Ty::I8 => parse_int(s, i128::from(i64::MIN), i128::from(i64::MAX)),
-                    Ty::Num => parse_numeric(s),
+                    Ty::Num | Ty::NumU => parse_numeric(s),
+                    Ty::F8 => parse_float(s),
                     Ty::Text | Ty::Unknown | Ty::Null => Ok(V::Text(s.clone())),
                 };
                 match value {
@@ -582,7 +647,7 @@ impl Resolver {
                 if !is_number(lt) || !is_number(rt) {
                     return self.fail(Class::Invalid);
                 }
-                if max_number(lt, rt) == Ty::Num && (wide_constant(&l) || wide_constant(&r)) {
+                if is_numeric(max_number(lt, rt)) && (wide_constant(&l) || wide_constant(&r)) {
                     self.skip = true;
                 }
                 Ok(R::Bin(*op, Box::new(l), Box::new(r), max_number(lt, rt)))
@@ -608,7 +673,7 @@ impl Resolver {
                     [x, y] if x == y => *x,
                     _ => return self.fail(Class::Invalid),
                 };
-                if common == Ty::Num && (wide_constant(&t) || wide_constant(&f)) {
+                if is_numeric(common) && (wide_constant(&t) || wide_constant(&f)) {
                     self.skip = true;
                 }
                 let (t, f) = (self.adopt(t, common), self.adopt(f, common));
@@ -740,6 +805,63 @@ fn parse_numeric(text: &str) -> Result<V, Class> {
     Ok(V::Num(if negative { -m } else { m }, frac.len() as u32))
 }
 
+/// Postgres `float8in` over the generated quoted texts: trimmed, a decimal
+/// number (Rust's parser reads the same forms), a finite text that
+/// overflows to infinity is out of range.
+fn parse_float(text: &str) -> Result<V, Class> {
+    let value: f64 = text.trim().parse().map_err(|_| Class::Invalid)?;
+    if value.is_infinite() {
+        return Err(Class::Overflow);
+    }
+    Ok(V::Float(value))
+}
+
+/// A number as Postgres converts it to float8: the nearest double.
+fn to_f64(v: &V) -> f64 {
+    match v {
+        V::Int(i) => *i as f64,
+        V::Num(m, s) => format!("{m}e-{s}").parse().unwrap(),
+        V::Float(f) => *f,
+        other => unreachable!("not a number: {other:?}"),
+    }
+}
+
+/// `float.c`: `/` by zero (unless the dividend is NaN), overflow to infinity
+/// from finite operands, `*` or `/` underflow to zero from nonzero ones.
+fn float_arith(op: Op, a: f64, b: f64) -> Result<V, Fault> {
+    if op == Op::Div && b == 0.0 && !a.is_nan() {
+        return Err(Fault::Error(Class::DivZero));
+    }
+    let v = match op {
+        Op::Add => a + b,
+        Op::Sub => a - b,
+        Op::Mul => a * b,
+        Op::Div => a / b,
+    };
+    let overflow = v.is_infinite() && !a.is_infinite() && (op == Op::Div || !b.is_infinite());
+    let underflow = v == 0.0
+        && a != 0.0
+        && match op {
+            Op::Mul => b != 0.0,
+            Op::Div => !b.is_infinite(),
+            Op::Add | Op::Sub => false,
+        };
+    if overflow || underflow {
+        return Err(Fault::Error(Class::Overflow));
+    }
+    Ok(V::Float(v))
+}
+
+/// The float SQL order: NaN above everything and equal to itself.
+fn float_order(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.partial_cmp(&b).unwrap(),
+    }
+}
+
 fn pow10(n: u32) -> i128 {
     10_i128.pow(n)
 }
@@ -778,7 +900,10 @@ fn arith(op: Op, l: &V, r: &V, ty: Ty) -> Result<V, Fault> {
     if matches!(l, V::Null) || matches!(r, V::Null) {
         return Ok(V::Null);
     }
-    if ty != Ty::Num {
+    if ty == Ty::F8 {
+        return float_arith(op, to_f64(l), to_f64(r));
+    }
+    if !is_numeric(ty) {
         let (a, b) = match (l, r) {
             (V::Int(a), V::Int(b)) => (*a, *b),
             other => unreachable!("{other:?}"),
@@ -811,7 +936,8 @@ fn arith(op: Op, l: &V, r: &V, ty: Ty) -> Result<V, Fault> {
 /// of 19 digits does not fit this engine's numeric (DB-01c): skip.
 fn widen(v: V, ty: Ty) -> Result<V, Fault> {
     match (v, ty) {
-        (V::Int(i), Ty::Num) => checked_num(i, 0),
+        (V::Int(i), Ty::Num | Ty::NumU) => checked_num(i, 0),
+        (v @ (V::Int(_) | V::Num(..)), Ty::F8) => Ok(V::Float(to_f64(&v))),
         (v, _) => Ok(v),
     }
 }
@@ -828,6 +954,10 @@ fn compare(l: &V, r: &V) -> Option<std::cmp::Ordering> {
     match (l, r) {
         (V::Null, _) | (_, V::Null) => None,
         (V::Text(a), V::Text(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
+        // A float beside any number compares as float8.
+        (l, r) if matches!(l, V::Float(_)) || matches!(r, V::Float(_)) => {
+            Some(float_order(to_f64(l), to_f64(r)))
+        }
         (l, r) => {
             let ((m1, s1), (m2, s2)) = (as_num(l), as_num(r));
             Some((m1 * pow10(s2)).cmp(&(m2 * pow10(s1))))
@@ -835,7 +965,7 @@ fn compare(l: &V, r: &V) -> Option<std::cmp::Ordering> {
     }
 }
 
-type Row = [V; 4];
+type Row = [V; 6];
 
 fn row_values(row: &Fixed) -> Row {
     let int = |v: Option<i64>| v.map_or(V::Null, |v| V::Int(i128::from(v)));
@@ -844,6 +974,9 @@ fn row_values(row: &Fixed) -> Row {
         int(row.1.map(i64::from)),
         int(row.2),
         row.3.map_or(V::Null, |c| V::Num(i128::from(c), 2)),
+        row.4.map_or(V::Null, V::Float),
+        G_ROWS[usize::try_from(row.0 - 1).unwrap()]
+            .map_or(V::Null, |(m, s)| V::Num(i128::from(m), s)),
     ]
 }
 
@@ -853,6 +986,8 @@ fn col_index(c: Col) -> usize {
         Col::A => 1,
         Col::B => 2,
         Col::C => 3,
+        Col::F => 4,
+        Col::G => 5,
     }
 }
 
@@ -901,6 +1036,10 @@ fn eval(r: &R, row: &Row) -> Result<V, Fault> {
         R::Col(c) => Ok(row[col_index(*c)].clone()),
         R::Neg(x, ty) => {
             let v = eval(x, row)?;
+            // Postgres negates a float (`-0` of `0`), not `0 - x`.
+            if let V::Float(f) = v {
+                return Ok(V::Float(-f));
+            }
             arith(Op::Sub, &widen(V::Int(0), *ty)?, &widen(v, *ty)?, *ty)
         }
         R::Bin(op, l, r, ty) => {
@@ -972,7 +1111,20 @@ enum Cell {
     I8(i128),
     /// Mantissa and scale, trailing zeros removed.
     Num(i128, u32),
+    /// An unconstrained numeric: mantissa and scale as they are (1.50 is
+    /// not 1.5).
+    NumExact(i128, u32),
+    /// The IEEE bits (-0 kept), every NaN as one pattern.
+    F8(u64),
     Text(String),
+}
+
+fn float_cell(f: f64) -> Cell {
+    Cell::F8(if f.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        f.to_bits()
+    })
 }
 
 fn reduce(mut m: i128, mut s: u32) -> Cell {
@@ -988,8 +1140,11 @@ fn cell(v: &V, ty: Ty) -> Cell {
         (V::Null, _) => Cell::Null,
         (V::Int(i), Ty::I4) => Cell::I4(*i),
         (V::Int(i), Ty::I8) => Cell::I8(*i),
+        (V::Int(i), Ty::NumU) => Cell::NumExact(*i, 0),
+        (V::Num(m, s), Ty::NumU) => Cell::NumExact(*m, *s),
         (V::Int(i), _) => reduce(*i, 0),
         (V::Num(m, s), _) => reduce(*m, *s),
+        (V::Float(f), _) => float_cell(*f),
         (V::Text(t), _) => Cell::Text(t.clone()),
     }
 }
@@ -1000,6 +1155,8 @@ fn row_cells(row: &Row) -> Vec<Cell> {
         cell(&row[1], Ty::I4),
         cell(&row[2], Ty::I8),
         cell(&row[3], Ty::Num),
+        cell(&row[4], Ty::F8),
+        cell(&row[5], Ty::NumU),
     ]
 }
 
@@ -1024,6 +1181,22 @@ fn assign(v: V, col: Col) -> Result<V, Fault> {
     if matches!(v, V::Null) {
         return Ok(V::Null);
     }
+    if col == Col::F {
+        return Ok(V::Float(to_f64(&v)));
+    }
+    // An unconstrained numeric keeps the value as it is (a float as its 15
+    // significant digits, trailing zeros dropped).
+    if col == Col::G {
+        let (m, s) = match v {
+            V::Float(f) => float_to_numeric(f)?,
+            other => as_num(&other),
+        };
+        return checked_num(m, s);
+    }
+    let v = match v {
+        V::Float(f) => float_to_exact(f, col)?,
+        other => other,
+    };
     let (m, s) = as_num(&v);
     let round_to = |target: u32| -> i128 {
         if s <= target {
@@ -1048,7 +1221,72 @@ fn assign(v: V, col: Col) -> Result<V, Fault> {
         }
         Col::A => int_in(round_to(0), Ty::I4),
         Col::B | Col::Id => int_in(round_to(0), Ty::I8),
+        Col::F | Col::G => unreachable!("assigned above"),
     }
+}
+
+/// A float on its way into an integer or numeric column, as an exact value
+/// `assign` then rounds: into an integer column it is rounded half to even
+/// (`rint`) first; into the numeric column it is the float's 15 significant
+/// digits (Postgres' `float8_numeric`).
+fn float_to_exact(f: f64, col: Col) -> Result<V, Fault> {
+    if f.is_nan() && col == Col::C {
+        return Err(Fault::Skip);
+    }
+    if !f.is_finite() || f.abs() >= 1e19 {
+        return Err(Fault::Error(Class::Overflow));
+    }
+    if col != Col::C {
+        return Ok(V::Int(f.round_ties_even() as i128));
+    }
+    if f.abs() < 1e-4 {
+        return Ok(V::Int(0));
+    }
+    let text = format!("{f:.14e}");
+    let (mantissa, exponent) = text.split_once('e').unwrap();
+    let exponent: i32 = exponent.parse().unwrap();
+    let digits: i128 = mantissa.replace(['.', '-'], "").parse().unwrap();
+    let digits = if f < 0.0 { -digits } else { digits };
+    // digits * 10^(exponent - 14)
+    let shift = exponent - 14;
+    Ok(if shift >= 0 {
+        V::Num(digits * pow10(shift as u32), 0)
+    } else {
+        V::Num(digits, (-shift) as u32)
+    })
+}
+
+/// Postgres' `float8_numeric` into an unconstrained numeric: 15 significant
+/// digits, trailing zeros dropped. NaN and the infinities are numerics in
+/// Postgres but not in this engine, and more than 18 digits do not fit it:
+/// all skipped.
+fn float_to_numeric(f: f64) -> Result<(i128, u32), Fault> {
+    if !f.is_finite() {
+        return Err(Fault::Skip);
+    }
+    if f == 0.0 {
+        return Ok((0, 0));
+    }
+    let text = format!("{f:.14e}");
+    let (mantissa, exponent) = text.split_once('e').unwrap();
+    let exponent: i32 = exponent.parse().unwrap();
+    let digits: i128 = mantissa.replace(['.', '-'], "").parse().unwrap();
+    let digits = if f < 0.0 { -digits } else { digits };
+    // digits * 10^(exponent - 14), as (mantissa, scale), trailing zeros dropped.
+    let (mut m, mut s) = match exponent - 14 {
+        shift if shift >= 0 => {
+            if shift > 18 {
+                return Err(Fault::Skip);
+            }
+            (digits * pow10(shift as u32), 0)
+        }
+        shift => ((digits), (-shift) as u32),
+    };
+    while s > 0 && m % 10 == 0 {
+        m /= 10;
+        s -= 1;
+    }
+    Ok((m, s))
 }
 
 fn oracle(stmt: &Stmt) -> Result<Expect, Skip> {
@@ -1164,7 +1402,10 @@ fn oracle(stmt: &Stmt) -> Result<Expect, Skip> {
                 },
                 _ => e,
             };
-            if !matches!(ty_of(&e), Ty::I4 | Ty::I8 | Ty::Num | Ty::Null) {
+            if !matches!(
+                ty_of(&e),
+                Ty::I4 | Ty::I8 | Ty::Num | Ty::NumU | Ty::F8 | Ty::Null
+            ) {
                 return Ok(Expect::Err(vec![Class::Invalid]));
             }
             if constant_fault(&e) || constant_fault_p(&p) {
@@ -1179,6 +1420,7 @@ fn oracle(stmt: &Stmt) -> Result<Expect, Skip> {
             if !has_column(&e) {
                 if let Err(f) = eval(&e, &rows[0]).and_then(|v| assign(v, *col)) {
                     return match e {
+                        R::Const(V::Float(_), _) => Err(Skip),
                         R::Const(..) => fault(f),
                         _ => Err(Skip),
                     };
@@ -1211,15 +1453,32 @@ fn oracle(stmt: &Stmt) -> Result<Expect, Skip> {
 // The engine side
 // ---------------------------------------------------------------------------
 
-fn engine_cell(v: &Value) -> Cell {
+/// One engine value as a cell; `ty` is its result column's type, which says
+/// whether a decimal's scale is part of the answer (bare NUMERIC).
+fn engine_cell(v: &Value, ty: ColumnType) -> Cell {
     match v {
         Value::Null => Cell::Null,
+        Value::Decimal(d) if ty == ColumnType::Numeric => {
+            Cell::NumExact(i128::from(d.mantissa()), u32::from(d.scale()))
+        }
         Value::Int32(i) => Cell::I4(i128::from(*i)),
         Value::Int64(i) => Cell::I8(i128::from(*i)),
         Value::Decimal(d) => reduce(i128::from(d.mantissa()), u32::from(d.scale())),
+        Value::Float8(f) => float_cell(f.0),
         Value::Varchar(s) | Value::Char(s) => Cell::Text(s.clone()),
         other => panic!("unexpected value {other:?}"),
     }
+}
+
+fn engine_cells(rows: &[Vec<Value>], schema: &Schema) -> Vec<Vec<Cell>> {
+    rows.iter()
+        .map(|r| {
+            r.iter()
+                .zip(&schema.columns)
+                .map(|(v, column)| engine_cell(v, column.ty))
+                .collect()
+        })
+        .collect()
 }
 
 fn classify(err: &Error) -> Class {
@@ -1241,11 +1500,11 @@ fn classify(err: &Error) -> Class {
 }
 
 fn read_table(s: &mut AnySession) -> Vec<Vec<Cell>> {
-    match s.execute("SELECT id, a, b, c FROM d ORDER BY id").unwrap() {
-        QueryResult::Rows { rows, .. } => rows
-            .iter()
-            .map(|r| r.iter().map(engine_cell).collect())
-            .collect(),
+    match s
+        .execute("SELECT id, a, b, c, f, g FROM d ORDER BY id")
+        .unwrap()
+    {
+        QueryResult::Rows { rows, schema } => engine_cells(&rows, &schema),
         other => panic!("expected rows, got {other:?}"),
     }
 }
@@ -1274,11 +1533,9 @@ fn run_engine(
     let dml = matches!(stmt, Stmt::Update(..) | Stmt::Delete(..));
     if !dml {
         return match run(s) {
-            Ok(QueryResult::Rows { rows, .. }) => Ok(Outcome::Rows(
-                rows.iter()
-                    .map(|r| r.iter().map(engine_cell).collect())
-                    .collect(),
-            )),
+            Ok(QueryResult::Rows { rows, schema }) => {
+                Ok(Outcome::Rows(engine_cells(&rows, &schema)))
+            }
             Ok(other) => panic!("{sql}: expected rows, got {other:?}"),
             Err(e) => Err((classify(&e), e.to_string())),
         };
@@ -1311,15 +1568,26 @@ fn session(preset: &'static Preset, model: &str) -> (AnySession, OpenDb) {
     let db = open_scratch(preset, SyncMode::NoSync).unwrap();
     let mut s = db.session();
     s.set_execution_model(exec_model_by_name(model).unwrap());
-    s.execute("CREATE TABLE d (id INT PRIMARY KEY, a INT, b BIGINT, c DECIMAL(10,2))")
-        .unwrap();
-    for (id, a, b, c) in ROWS {
+    s.execute(
+        "CREATE TABLE d (id INT PRIMARY KEY, a INT, b BIGINT, c DECIMAL(10,2), f DOUBLE PRECISION, g NUMERIC)",
+    )
+    .unwrap();
+    for (id, a, b, c, f) in ROWS {
         let text = |v: Option<i64>| v.map_or("NULL".to_string(), |v| v.to_string());
         let c = c.map_or("NULL".to_string(), |c| {
             format!("{}.{:02}", c / 100, c.abs() % 100)
         });
+        let f = f.map_or("NULL".to_string(), |f| format!("'{f:?}'"));
+        // The exact text, so the scale is the one written: `1.50`, `0.000`.
+        let g = G_ROWS[usize::try_from(id - 1).unwrap()].map_or("NULL".to_string(), |(m, s)| {
+            let digits = format!("{:0>width$}", m.unsigned_abs(), width = s as usize + 1);
+            let (whole, fraction) = digits.split_at(digits.len() - s as usize);
+            let sign = if m < 0 { "-" } else { "" };
+            let point = if s == 0 { "" } else { "." };
+            format!("{sign}{whole}{point}{fraction}")
+        });
         s.execute(&format!(
-            "INSERT INTO d VALUES ({id}, {}, {}, {c})",
+            "INSERT INTO d VALUES ({id}, {}, {}, {c}, {f}, {g})",
             text(a.map(i64::from)),
             text(b)
         ))
@@ -1340,6 +1608,10 @@ struct Coverage {
     /// determine data type of parameter), which are not compared.
     prepared_agreed: u32,
     prepare_refused: u32,
+    /// Checked statements with a float8 operand or target (DB-01a).
+    float_statements: u32,
+    /// Checked statements reading or writing the bare NUMERIC column (DB-04).
+    numeric_statements: u32,
 }
 
 fn kind_index(stmt: &Stmt) -> usize {
@@ -1430,6 +1702,13 @@ fn differential(cases: u32) -> Coverage {
             }
         }
         coverage.borrow_mut().kinds[kind_index(&stmt)] += 1;
+        let debug = format!("{stmt:?}");
+        if debug.contains("Float(") || debug.contains("Col(F)") || debug.contains("Update(F") {
+            coverage.borrow_mut().float_statements += 1;
+        }
+        if debug.contains("Col(G)") || debug.contains("Update(G") {
+            coverage.borrow_mut().numeric_statements += 1;
+        }
         Ok(())
     });
     if let Err(failure) = result {
@@ -1462,4 +1741,6 @@ fn number_types_match_the_postgres_rules() {
     // Every statement kind ran, and every error class came back agreed.
     assert!(coverage.kinds.iter().all(|&n| n > 0), "{coverage:?}");
     assert!(coverage.classes.iter().all(|&n| n > 0), "{coverage:?}");
+    assert!(coverage.float_statements > 0, "{coverage:?}");
+    assert!(coverage.numeric_statements > 0, "{coverage:?}");
 }

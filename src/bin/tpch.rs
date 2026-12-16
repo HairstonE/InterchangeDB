@@ -829,6 +829,7 @@ fn plain_text(v: &Value) -> String {
             format!("{y:04}-{m:02}-{d:02}")
         }
         Value::Decimal(d) => decimal_text(d),
+        Value::Float8(f) => interchangedb::types::float8_text(f.0),
     }
 }
 
@@ -1046,8 +1047,8 @@ fn cell_upper_bytes(ty: &ColumnType, v: &Value) -> usize {
             other => unreachable!("varlen column holds a non-varlen value: {other:?}"),
         },
         ColumnType::Int32 | ColumnType::Date => 9,
-        ColumnType::Int64 | ColumnType::Timestamp => 9,
-        ColumnType::Decimal { .. } => 12,
+        ColumnType::Int64 | ColumnType::Timestamp | ColumnType::Float8 => 9,
+        ColumnType::Decimal { .. } | ColumnType::Numeric => 12,
         ColumnType::Boolean => 1,
     }
 }

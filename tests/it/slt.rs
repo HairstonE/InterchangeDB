@@ -98,6 +98,7 @@ fn value_text(v: &Value) -> String {
             format!("{y:04}-{m:02}-{d:02}")
         }
         // mantissa * 10^(-scale), rendered with an explicit decimal point.
+        Value::Float8(f) => interchangedb::types::float8_text(f.0),
         Value::Decimal(d) => {
             let digits = d.mantissa().abs().to_string();
             let scale = d.scale() as usize;
@@ -176,6 +177,16 @@ where
 fn run_slt(name: &str) {
     let path = format!("{}/tests/slt/{}", env!("CARGO_MANIFEST_DIR"), name);
     run_slt_file(std::path::Path::new(&path), slt_db).unwrap();
+}
+
+#[test]
+fn slt_float() {
+    run_slt("float.slt");
+}
+
+#[test]
+fn slt_numeric_bare() {
+    run_slt("numeric_bare.slt");
 }
 
 #[test]
@@ -321,6 +332,21 @@ fn slt_tpch_q15() {
 #[test]
 fn slt_select_shapes() {
     run_slt("select_shapes.slt");
+}
+
+#[test]
+fn slt_unread_clauses() {
+    run_slt("unread_clauses.slt");
+}
+
+#[test]
+fn slt_generated_keys() {
+    run_slt("generated_keys.slt");
+}
+
+#[test]
+fn slt_schema_columns() {
+    run_slt("schema_columns.slt");
 }
 
 #[test]

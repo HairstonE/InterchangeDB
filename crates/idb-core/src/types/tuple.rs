@@ -20,12 +20,15 @@
 //!   - `Int32`: 4 bytes LE
 //!   - `Int64` / `Timestamp` / `Decimal` (mantissa): 8 bytes LE
 //!   - `Boolean`: 1 byte (0x00 or 0x01)
+//!   - `Float8`: the 8 IEEE bytes LE, exactly as written (`-0` and NaN kept)
+//!   - `Numeric` (unconstrained, DB-04): 1 byte scale, then the mantissa, 8 bytes LE
 //!   - `Char(n)`: exactly `n` bytes, right-padded with `0x00`
 //!   - `Varchar(n)` / `Bytes(n)`: `u16 length || bytes`
 //! - NULL values contribute nothing to the value bytes; the bitmap bit is
 //!   the entire signal.
 
 use crate::common::{Error, Result};
+use crate::types::value::Float8;
 use crate::types::{ColumnType, Decimal, Value};
 
 /// Encode a row of values into the tuple bytes.
@@ -185,6 +188,18 @@ fn encode_value(ty: &ColumnType, value: &Value, out: &mut Vec<u8>) -> Result<()>
             out.extend_from_slice(&d.mantissa().to_le_bytes());
             Ok(())
         }
+        (ColumnType::Float8, Value::Float8(f)) => {
+            out.extend_from_slice(&f.0.to_bits().to_le_bytes());
+            Ok(())
+        }
+        // An unconstrained numeric has no column scale: each value stores its
+        // own, one byte before the mantissa.
+        (ColumnType::Numeric, Value::Decimal(d)) => {
+            assert!(d.scale() <= Decimal::MAX_SCALE);
+            out.push(d.scale());
+            out.extend_from_slice(&d.mantissa().to_le_bytes());
+            Ok(())
+        }
         (ColumnType::Char(n), Value::Char(s)) => {
             if s.as_bytes().contains(&0x00) {
                 return Err(Error::StorageCorrupted(
@@ -203,12 +218,14 @@ fn encode_value(ty: &ColumnType, value: &Value, out: &mut Vec<u8>) -> Result<()>
             out.resize(out.len() + pad, 0x00);
             Ok(())
         }
-        (ColumnType::Varchar(n), Value::Varchar(s)) => {
-            if s.len() > *n as usize {
+        // The declared length counts characters (checked by the SQL layer); the
+        // physical limit is the u16 byte prefix.
+        (ColumnType::Varchar(_), Value::Varchar(s)) => {
+            if s.len() > usize::from(u16::MAX) {
                 return Err(Error::StorageCorrupted(format!(
                     "tuple::encode Varchar: value length {} exceeds Varchar({})",
                     s.len(),
-                    n
+                    u16::MAX
                 )));
             }
             out.extend_from_slice(&(s.len() as u16).to_le_bytes());
@@ -299,6 +316,34 @@ fn decode_value(ty: &ColumnType, bytes: &[u8]) -> Result<(Value, usize)> {
                 8,
             ))
         }
+        ColumnType::Numeric => {
+            if bytes.len() < 9 {
+                return Err(Error::StorageCorrupted(
+                    "tuple::decode Numeric: need 9 bytes".into(),
+                ));
+            }
+            let scale = bytes[0];
+            if scale > Decimal::MAX_SCALE {
+                return Err(Error::StorageCorrupted(format!(
+                    "tuple::decode Numeric: scale {scale} exceeds {}",
+                    Decimal::MAX_SCALE
+                )));
+            }
+            let mantissa = i64::from_le_bytes(bytes[1..9].try_into().unwrap());
+            Ok((
+                Value::Decimal(Decimal::from_i64_with_scale(mantissa, scale)),
+                9,
+            ))
+        }
+        ColumnType::Float8 => {
+            if bytes.len() < 8 {
+                return Err(Error::StorageCorrupted(
+                    "tuple::decode Float8: need 8 bytes".into(),
+                ));
+            }
+            let bits = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            Ok((Value::Float8(Float8(f64::from_bits(bits))), 8))
+        }
         ColumnType::Char(n) => {
             let len = *n as usize;
             if bytes.len() < len {
@@ -362,7 +407,11 @@ fn decode_value(ty: &ColumnType, bytes: &[u8]) -> Result<(Value, usize)> {
 fn value_byte_size(ty: &ColumnType, bytes: &[u8]) -> Result<usize> {
     match ty {
         ColumnType::Int32 | ColumnType::Date => Ok(4),
-        ColumnType::Int64 | ColumnType::Timestamp | ColumnType::Decimal { .. } => Ok(8),
+        ColumnType::Int64
+        | ColumnType::Timestamp
+        | ColumnType::Decimal { .. }
+        | ColumnType::Float8 => Ok(8),
+        ColumnType::Numeric => Ok(9),
         ColumnType::Boolean => Ok(1),
         ColumnType::Char(n) => Ok(*n as usize),
         ColumnType::Varchar(_) | ColumnType::Bytes(_) => {
@@ -610,7 +659,7 @@ mod tests {
 
     #[test]
     fn encode_varchar_overlength_errors() {
-        let huge = "x".repeat(100);
+        let huge = "x".repeat(usize::from(u16::MAX) + 1);
         let err = encode(&[ColumnType::Varchar(10)], &[Value::Varchar(huge)])
             .expect_err("oversize Varchar should error");
         assert!(matches!(err, Error::StorageCorrupted(ref m) if m.contains("exceeds Varchar")));
@@ -640,5 +689,50 @@ mod tests {
         let bytes = vec![0x00, 0x42];
         let err = decode(&types, &bytes).expect_err("invalid Boolean byte should error");
         assert!(matches!(err, Error::StorageCorrupted(ref m) if m.contains("0x42")));
+    }
+
+    /// Float8 stores its exact bits: -0 and a NaN payload survive the row codec,
+    /// and a column after it is still found.
+    #[test]
+    fn float8_column_roundtrips_bits() {
+        let schema = vec![ColumnType::Float8, ColumnType::Float8, ColumnType::Int32];
+        let nan = f64::from_bits(0xfff0_0000_0000_0001);
+        let row = vec![
+            Value::Float8(Float8(-0.0)),
+            Value::Float8(Float8(nan)),
+            Value::Int32(9),
+        ];
+        let bytes = encode(&schema, &row).unwrap();
+        let back = decode(&schema, &bytes).unwrap();
+        for (a, b) in row.iter().zip(&back) {
+            match (a, b) {
+                (Value::Float8(x), Value::Float8(y)) => assert_eq!(x.0.to_bits(), y.0.to_bits()),
+                _ => assert_eq!(a, b),
+            }
+        }
+        assert_eq!(decode_column(&schema, &bytes, 2).unwrap(), Value::Int32(9));
+    }
+
+    /// An unconstrained numeric keeps each value's own scale through the row
+    /// codec (1.50 stays 1.50 beside 1.5), a later column is still found, and
+    /// a stored scale past `MAX_SCALE` is corruption, not a panic.
+    #[test]
+    fn numeric_column_keeps_each_scale() {
+        let schema = vec![ColumnType::Numeric, ColumnType::Numeric, ColumnType::Int32];
+        let row = vec![
+            Value::Decimal(Decimal::from_i64_with_scale(150, 2)),
+            Value::Decimal(Decimal::from_i64_with_scale(-15, 1)),
+            Value::Int32(9),
+        ];
+        let bytes = encode(&schema, &row).unwrap();
+        assert_eq!(decode(&schema, &bytes).unwrap(), row);
+        assert_eq!(decode_column(&schema, &bytes, 2).unwrap(), Value::Int32(9));
+        let mut corrupt = bytes.clone();
+        // The first value starts right after the one-byte null bitmap.
+        corrupt[bitmap_byte_count(schema.len())] = Decimal::MAX_SCALE + 1;
+        assert!(matches!(
+            decode(&schema, &corrupt),
+            Err(Error::StorageCorrupted(_))
+        ));
     }
 }

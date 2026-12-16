@@ -11,6 +11,53 @@ use crate::common::ids::IndexBackend;
 use crate::common::{Error, Result};
 use crate::types::{ColumnType, Value};
 
+/// Stored as the `default` of a TIMESTAMP column declared `DEFAULT now()`: the
+/// binder turns it into a `now()` call for each INSERT that omits the column
+/// (the default is read when the row is inserted, not when the table is made).
+/// `i64::MIN` is not a timestamp any statement can produce.
+pub const DEFAULT_NOW_MICROS: i64 = i64::MIN;
+
+/// Stored, as `Value::Timestamp`, as the `default` of an INT column declared
+/// `DEFAULT EXTRACT(EPOCH FROM now())::int`: the binder turns it into that
+/// expression for each INSERT that omits the column. A literal default of an
+/// INT column is an `Int32`, so it cannot be this value.
+pub const DEFAULT_EPOCH_NOW: i64 = i64::MIN + 1;
+
+/// Name of the hidden row-number key of a table that declares no PRIMARY KEY.
+/// The `?` makes it a name no unquoted identifier can have, and CREATE TABLE
+/// refuses a user column of this name. The column is always the LAST one, so
+/// every visible column keeps its position.
+pub const HIDDEN_ROW_ID: &str = "?row_id";
+
+// NOTE: like `DEFAULT_NOW_MICROS`, these are in-band markers in
+// `ColumnDef.default` (a real "default kind" field would touch the 160
+// `ColumnDef` literals). `Value::Int64(NEXT_VALUE_DEFAULT)` means "the next
+// value of this column's counter" (SERIAL, IDENTITY BY DEFAULT, the hidden
+// key); `ALWAYS_IDENTITY_DEFAULT` is the same for GENERATED ALWAYS, where a
+// user-supplied value is an error. The column type decides Int32 or Int64.
+pub const NEXT_VALUE_DEFAULT: i64 = i64::MIN;
+pub const ALWAYS_IDENTITY_DEFAULT: i64 = i64::MIN + 1;
+
+impl ColumnDef {
+    /// True for the hidden row-number key.
+    pub fn is_hidden(&self) -> bool {
+        self.name == HIDDEN_ROW_ID
+    }
+
+    /// True for a column whose default is a counter value.
+    pub fn is_counter(&self) -> bool {
+        matches!(
+            self.default,
+            Some(Value::Int64(NEXT_VALUE_DEFAULT | ALWAYS_IDENTITY_DEFAULT))
+        )
+    }
+
+    /// True for `GENERATED ALWAYS AS IDENTITY`.
+    pub fn is_always_identity(&self) -> bool {
+        self.default == Some(Value::Int64(ALWAYS_IDENTITY_DEFAULT))
+    }
+}
+
 /// A single column's declared metadata.
 ///
 /// Persisted into `__sys_columns` (one row per column per table) — see

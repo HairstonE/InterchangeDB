@@ -17,7 +17,7 @@ pub mod tuple;
 pub mod value;
 
 pub use decimal::Decimal;
-pub use value::{ColumnType, Value};
+pub use value::{float8_text, ColumnType, Float8, Value};
 
 /// A materialized row flowing between operators: one `Value` per column.
 /// Lives in the vocabulary crate — both the IR (`sql`) and the executors

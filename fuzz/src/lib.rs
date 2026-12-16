@@ -28,6 +28,8 @@ pub enum FuzzColumnType {
     Timestamp,
     Boolean,
     Date,
+    Float8,
+    Numeric,
 }
 
 impl From<&FuzzColumnType> for ColumnType {
@@ -53,6 +55,8 @@ impl From<&FuzzColumnType> for ColumnType {
             FuzzColumnType::Timestamp => ColumnType::Timestamp,
             FuzzColumnType::Boolean => ColumnType::Boolean,
             FuzzColumnType::Date => ColumnType::Date,
+            FuzzColumnType::Float8 => ColumnType::Float8,
+            FuzzColumnType::Numeric => ColumnType::Numeric,
         }
     }
 }

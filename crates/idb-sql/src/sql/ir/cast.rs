@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::{Error, Result};
 use crate::sql::binder::parse_date_literal;
 use crate::types::decimal::div_i128_round_half_away;
-use crate::types::{ColumnType, Decimal, Value};
+use crate::types::{float8_text, ColumnType, Decimal, Float8, Value};
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
@@ -110,7 +110,11 @@ pub(crate) fn type_untyped(value: Value, other: ColumnType, context: Context) ->
     let is_number = |ty: &ColumnType| {
         matches!(
             ty,
-            ColumnType::Int32 | ColumnType::Int64 | ColumnType::Decimal { .. }
+            ColumnType::Int32
+                | ColumnType::Int64
+                | ColumnType::Decimal { .. }
+                | ColumnType::Float8
+                | ColumnType::Numeric
         )
     };
     match (value, context) {
@@ -129,7 +133,9 @@ pub(crate) fn type_untyped(value: Value, other: ColumnType, context: Context) ->
                 return assign_text(text_of(&value)?, other);
             }
             let same_family = match &value {
-                Value::Int32(_) | Value::Int64(_) | Value::Decimal(_) => is_number(&other),
+                Value::Int32(_) | Value::Int64(_) | Value::Decimal(_) | Value::Float8(_) => {
+                    is_number(&other)
+                }
                 Value::Date(_) | Value::Timestamp(_) => {
                     matches!(other, ColumnType::Date | ColumnType::Timestamp)
                 }
@@ -146,14 +152,16 @@ pub(crate) fn type_untyped(value: Value, other: ColumnType, context: Context) ->
             cast_value(value, &other)
         }
         (Value::Varchar(text) | Value::Char(text), _) => match other {
-            ColumnType::Decimal { .. } => decimal_from_text_exact(&text),
+            ColumnType::Decimal { .. } | ColumnType::Numeric => decimal_from_text_exact(&text),
             ColumnType::Varchar(_) | ColumnType::Char(_) | ColumnType::Bytes(_) => {
                 Ok(Value::Varchar(text))
             }
             to => cast_value(Value::Varchar(text), &to),
         },
-        (value @ (Value::Int32(_) | Value::Int64(_) | Value::Decimal(_)), context) => match context
-        {
+        (
+            value @ (Value::Int32(_) | Value::Int64(_) | Value::Decimal(_) | Value::Float8(_)),
+            context,
+        ) => match context {
             Context::Compare => Ok(value.coerce_exact(&other).unwrap_or(value)),
             Context::Arithmetic => Ok(value),
             Context::Unify => value.coerce_exact(&other).ok_or_else(|| {
@@ -170,7 +178,7 @@ pub(crate) fn type_untyped(value: Value, other: ColumnType, context: Context) ->
 }
 
 /// Text assigned to a `VARCHAR(n)` / `CHAR(n)` column: kept whole when it fits
-/// (lengths in bytes, as `check_value_bounds`), else cut only if everything
+/// (lengths in characters, as `check_value_bounds`), else cut only if everything
 /// past the limit is spaces, else an error (Postgres: value too long for type
 /// character varying(n)). Never the silent cut of an explicit cast.
 fn assign_text(text: String, to: ColumnType) -> Result<Value> {
@@ -179,17 +187,16 @@ fn assign_text(text: String, to: ColumnType) -> Result<Value> {
         ColumnType::Char(max) => (max, "character"),
         other => unreachable!("assign_text given {other:?}"),
     };
-    let limit = usize::from(max);
-    let fits = text.len() <= limit;
-    let spaces_past_limit = text.is_char_boundary(limit.min(text.len()))
-        && text[limit.min(text.len())..].bytes().all(|b| b == b' ');
-    if !fits && !spaces_past_limit {
-        return Err(Error::SqlParse(format!(
-            "value too long for type {name}({max})"
-        )));
-    }
+    // Lengths count characters (DB-43); the table checks the byte limit.
     let mut text = text;
-    text.truncate(limit.min(text.len()));
+    if let Some((end, _)) = text.char_indices().nth(usize::from(max)) {
+        if !text[end..].bytes().all(|b| b == b' ') {
+            return Err(Error::SqlParse(format!(
+                "value too long for type {name}({max})"
+            )));
+        }
+        text.truncate(end);
+    }
     Ok(match to {
         ColumnType::Char(_) => Value::Char(text),
         _ => Value::Varchar(text),
@@ -246,7 +253,10 @@ pub(crate) fn cast_supported(from: &ColumnType, to: &ColumnType) -> bool {
         (Bytes(_), _) | (_, Bytes(_)) => false,
         // Everything has a text form, and text parses to everything.
         (_, Varchar(_) | Char(_)) | (Varchar(_) | Char(_), _) => true,
-        (Int32 | Int64 | Decimal { .. }, Int32 | Int64 | Decimal { .. }) => true,
+        (
+            Int32 | Int64 | Decimal { .. } | Float8 | Numeric,
+            Int32 | Int64 | Decimal { .. } | Float8 | Numeric,
+        ) => true,
         (Boolean, Boolean | Int32) | (Int32, Boolean) => true,
         (Date | Timestamp, Date | Timestamp) => true,
         _ => false,
@@ -295,7 +305,11 @@ pub(crate) fn cast_value(value: Value, to: &ColumnType) -> Result<Value> {
             text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b'),
             to,
         ),
+        (Value::Int32(_) | Value::Int64(_) | Value::Decimal(_), ColumnType::Float8) => {
+            Ok(Value::Float8(Float8(value.as_f64().expect("a number"))))
+        }
         (Value::Int32(_) | Value::Int64(_) | Value::Decimal(_), _) => cast_from_numeric(&value, to),
+        (Value::Float8(f), _) => cast_from_float8(f.0, to),
         (Value::Boolean(b), ColumnType::Boolean) => Ok(Value::Boolean(*b)),
         (Value::Boolean(b), ColumnType::Int32) => Ok(Value::Int32(i32::from(*b))),
         (Value::Date(days), ColumnType::Date) => Ok(Value::Date(*days)),
@@ -318,29 +332,23 @@ pub(crate) fn cast_value(value: Value, to: &ColumnType) -> Result<Value> {
     }
 }
 
-/// Fit `text` to a declared length of `max` BYTES, the unit `check_value_bounds`
-/// uses for the column check, cutting at a character boundary so the result
-/// always passes that check.
-/// NOTE: Postgres counts characters, so `CAST('éz' AS VARCHAR(1))` is `é` there
-/// and the empty string here; staying byte-consistent keeps a cast result storable.
-/// `u16::MAX` is what TEXT and bare VARCHAR map to (no length written), so it is
-/// an error, never a silent cut (an explicit `VARCHAR(65535)` is refused alike).
+/// Fit `text` to a declared length of `max` CHARACTERS (Postgres): an explicit
+/// cast cuts silently. `u16::MAX` is what TEXT and bare VARCHAR map to (no
+/// length written), so it never cuts: a value past the 65535-byte storage
+/// limit is an error (an explicit `VARCHAR(65535)` is refused alike).
 fn fit_text(mut text: String, max: u16) -> Result<String> {
-    let limit = usize::from(max);
-    if text.len() <= limit {
+    if max == u16::MAX {
+        if text.len() > usize::from(max) {
+            return Err(Error::SqlParse(format!(
+                "value too long for type character varying({max}): {} bytes",
+                text.len()
+            )));
+        }
         return Ok(text);
     }
-    if max == u16::MAX {
-        return Err(Error::SqlParse(format!(
-            "value too long for type character varying({max}): {} bytes",
-            text.len()
-        )));
+    if let Some((end, _)) = text.char_indices().nth(usize::from(max)) {
+        text.truncate(end);
     }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
     Ok(text)
 }
 
@@ -354,6 +362,7 @@ fn text_of(value: &Value) -> Result<String> {
         Value::Boolean(b) => b.to_string(),
         Value::Date(days) => date_text(*days),
         Value::Timestamp(micros) => timestamp_text(*micros),
+        Value::Float8(f) => float8_text(f.0),
         other => {
             return Err(Error::SqlParse(format!(
                 "cannot cast {:?} to text",
@@ -430,11 +439,127 @@ fn cast_from_text(text: &str, to: &ColumnType) -> Result<Value> {
             let (mantissa, scale) = parse_decimal_text(text)?;
             integer_or_decimal(mantissa, scale, to)
         }
+        // An unconstrained numeric keeps the digits written (`'1.50'` is
+        // 1.50); more than this engine's numeric holds is an error.
+        ColumnType::Numeric => decimal_from_text_exact(text),
         ColumnType::Boolean => parse_boolean(text).map(Value::Boolean),
         ColumnType::Date => parse_date_literal(text).map(Value::Date),
         ColumnType::Timestamp => parse_timestamp(text),
+        ColumnType::Float8 => parse_float8(text).map(|f| Value::Float8(Float8(f))),
         other => Err(Error::SqlParse(format!("cannot cast text to {other:?}"))),
     }
+}
+
+/// Postgres `float8in` over already-trimmed text: a decimal number with an
+/// optional exponent, or `Infinity` / `inf` / `NaN` in any case with an
+/// optional sign. A finite text whose value overflows to infinity, or a
+/// nonzero one that underflows to zero, is out of range (denormals are kept).
+/// NOTE: Postgres' `strtod` also reads hex (`'0x10'` is 16); that is refused
+/// here as invalid input.
+pub(crate) fn parse_float8(text: &str) -> Result<f64> {
+    let digits_only = text
+        .trim_start_matches(['+', '-'])
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'));
+    let unsigned = text.trim_start_matches(['+', '-']).to_ascii_lowercase();
+    let special = matches!(unsigned.as_str(), "inf" | "infinity" | "nan");
+    if (!digits_only && !special) || text.len() - unsigned.len() > 1 {
+        return Err(syntax_error("double precision", text));
+    }
+    let value: f64 = text
+        .parse()
+        .map_err(|_| syntax_error("double precision", text))?;
+    let mantissa = unsigned.split(['e', 'E']).next().unwrap_or("");
+    let nonzero = mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b));
+    if !special && (value.is_infinite() || (value == 0.0 && nonzero)) {
+        return Err(Error::NumericOverflow(format!(
+            "\"{text}\" is out of range for type double precision"
+        )));
+    }
+    Ok(value)
+}
+
+/// float8 to another type (Postgres explicit casts): to an integer it rounds
+/// half to even (`rint`) and errors out of range, NaN and infinities
+/// included; to numeric it goes through 15 significant digits (`%.15g`, as
+/// Postgres' `float8_numeric`), then the numeric rules; to float8 it is itself.
+fn cast_from_float8(f: f64, to: &ColumnType) -> Result<Value> {
+    match to {
+        ColumnType::Float8 => Ok(Value::Float8(Float8(f))),
+        ColumnType::Int32 | ColumnType::Int64 => {
+            let name = if *to == ColumnType::Int32 {
+                "integer"
+            } else {
+                "bigint"
+            };
+            let rounded = f.round_ties_even();
+            // [-2^63, 2^63) is exactly the i64 range, both ends exact in f64.
+            if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded) {
+                return Err(out_of_range(name));
+            }
+            integer_value(i128::from(rounded as i64), 0, to)
+        }
+        ColumnType::Decimal { .. } => {
+            // Postgres: an infinity does not fit a numeric(p, s) ("numeric
+            // field overflow"). NOTE: a Postgres numeric holds NaN (and an
+            // unconstrained one +-Infinity); this engine's numeric does not.
+            if f.is_infinite() {
+                return Err(Error::NumericOverflow("numeric field overflow".into()));
+            }
+            if f.is_nan() {
+                return Err(Error::SqlParse(
+                    "cannot convert NaN to numeric: this engine's numeric has no NaN".into(),
+                ));
+            }
+            let (mantissa, scale) = parse_decimal_text(&float8_fifteen_digits(f))?;
+            integer_or_decimal(mantissa, scale, to)
+        }
+        // NOTE (DB-04): Postgres' unconstrained numeric holds NaN and the
+        // infinities, and any 15-digit float; this engine's numeric holds
+        // neither, nor more than 18 digits: those are errors.
+        ColumnType::Numeric => {
+            if !f.is_finite() {
+                return Err(Error::SqlParse(format!(
+                    "cannot convert {} to numeric: this engine's numeric has no NaN or infinity",
+                    float8_text(f)
+                )));
+            }
+            decimal_from_text_exact(&float8_fifteen_digits(f))
+        }
+        other => Err(Error::SqlParse(format!("cannot cast Float8 to {other:?}"))),
+    }
+}
+
+/// `f` with 15 significant digits in plain notation (no exponent), trailing
+/// fraction zeros dropped: the text Postgres' `float8_numeric` parses.
+fn float8_fifteen_digits(f: f64) -> String {
+    debug_assert!(f.is_finite());
+    let scientific = format!("{:.14e}", f);
+    let (mantissa, exponent) = scientific.split_once('e').expect("{:e} writes an exponent");
+    let exponent: i32 = exponent.parse().expect("integer exponent");
+    let negative = mantissa.starts_with('-');
+    let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
+    let point = exponent + 1;
+    let plain = if point <= 0 {
+        format!("0.{}{digits}", "0".repeat(point.unsigned_abs() as usize))
+    } else if point as usize >= digits.len() {
+        format!("{digits}{}", "0".repeat(point as usize - digits.len()))
+    } else {
+        let (whole, fraction) = digits.split_at(point as usize);
+        format!("{whole}.{fraction}")
+    };
+    let plain = match plain.split_once('.') {
+        Some((whole, fraction)) => {
+            let fraction = fraction.trim_end_matches('0');
+            if fraction.is_empty() {
+                whole.to_string()
+            } else {
+                format!("{whole}.{fraction}")
+            }
+        }
+        None => plain,
+    };
+    format!("{}{plain}", if negative { "-" } else { "" })
 }
 
 fn out_of_range(type_name: &str) -> Error {
@@ -543,9 +668,10 @@ fn cast_from_numeric(value: &Value, to: &ColumnType) -> Result<Value> {
         other => unreachable!("cast_from_numeric given {other:?}"),
     };
     match to {
-        ColumnType::Int32 | ColumnType::Int64 | ColumnType::Decimal { .. } => {
-            integer_or_decimal(mantissa, scale, to)
-        }
+        ColumnType::Int32
+        | ColumnType::Int64
+        | ColumnType::Decimal { .. }
+        | ColumnType::Numeric => integer_or_decimal(mantissa, scale, to),
         ColumnType::Boolean => match value {
             Value::Int32(n) => Ok(Value::Boolean(*n != 0)),
             _ => Err(Error::SqlParse(format!(
@@ -586,6 +712,25 @@ fn integer_or_decimal(mantissa: i128, scale: u8, to: &ColumnType) -> Result<Valu
             let mantissa = i64::try_from(rescaled).map_err(|_| overflow())?;
             let decimal = Decimal::from_i64_with_scale(mantissa, *to_scale);
             if decimal.exceeds_precision(*precision) {
+                return Err(overflow());
+            }
+            Ok(Value::Decimal(decimal))
+        }
+        // An unconstrained numeric keeps the value's own scale; only a value
+        // past the engine's digit limit fails (never rounded).
+        ColumnType::Numeric => {
+            let overflow = || {
+                Error::NumericOverflow(format!(
+                    "numeric value has more than the {} digits this engine's numeric holds",
+                    Decimal::MAX_PRECISION
+                ))
+            };
+            let mantissa = i64::try_from(mantissa).map_err(|_| overflow())?;
+            if scale > Decimal::MAX_SCALE {
+                return Err(overflow());
+            }
+            let decimal = Decimal::from_i64_with_scale(mantissa, scale);
+            if decimal.exceeds_precision(Decimal::MAX_PRECISION) {
                 return Err(overflow());
             }
             Ok(Value::Decimal(decimal))
@@ -845,13 +990,12 @@ mod tests {
         assert!(cast_supported(&Varchar(3), &Timestamp));
     }
 
-    /// Finding 1: the cut is in bytes at a character boundary, so a cast result
-    /// always passes the column's own length check.
+    /// DB-43: the cut counts characters, as Postgres does.
     #[test]
-    fn varchar_cut_is_bytes_at_a_char_boundary() {
+    fn varchar_cut_counts_characters() {
         let cut = |s: &str, n: u16| cast_value(text(s), &ColumnType::Varchar(n)).unwrap();
-        assert_eq!(cut("\u{e9}z", 1), text(""));
-        assert_eq!(cut("\u{e9}z", 2), text("\u{e9}"));
+        assert_eq!(cut("\u{e9}z", 1), text("\u{e9}"));
+        assert_eq!(cut("\u{e9}z", 2), text("\u{e9}z"));
         assert_eq!(cut("\u{e9}z", 3), text("\u{e9}z"));
         assert_eq!(cut("ab", 1), text("a"));
     }
@@ -876,5 +1020,82 @@ mod tests {
             dec(-126, 2)
         );
         assert!(cast_value(text(&"9".repeat(37)), &DEC_10_2).is_err());
+    }
+
+    fn fl(x: f64) -> Value {
+        Value::Float8(Float8(x))
+    }
+
+    /// Postgres 18 (psql) for every case: float8 input syntax and range.
+    #[test]
+    fn float8_text_input() {
+        let parse = |t: &str| cast_value(text(t), &ColumnType::Float8);
+        for (t, x) in [
+            (" -1.5E+2 ", -150.0),
+            ("inf", f64::INFINITY),
+            ("-INFINITY", f64::NEG_INFINITY),
+            (".5", 0.5),
+            ("5.", 5.0),
+            ("1e3", 1000.0),
+            ("4e-320", 4e-320),
+        ] {
+            assert_eq!(parse(t).unwrap(), fl(x), "{t:?}");
+        }
+        assert_eq!(parse("-0").unwrap(), fl(-0.0));
+        assert_eq!(parse("nan").unwrap(), fl(f64::NAN));
+        for bad in ["1e", "", "abc", "1.5 x", "1_000", "infinit", "--1", "0x10"] {
+            let err = parse(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid input syntax for type double precision"),
+                "{bad:?}: {err}"
+            );
+        }
+        for far in ["1e400", "1e-400", "-1e400"] {
+            let err = parse(far).unwrap_err().to_string();
+            assert!(
+                err.contains("is out of range for type double precision"),
+                "{far}: {err}"
+            );
+        }
+    }
+
+    /// Postgres 18: float8 to integer rounds half to even and range-checks;
+    /// to numeric goes through 15 significant digits, then rounds half away.
+    #[test]
+    fn float8_casts_to_numbers() {
+        let int = ColumnType::Int32;
+        for (x, n) in [
+            (2.5, 2),
+            (3.5, 4),
+            (-2.5, -2),
+            (0.5, 0),
+            (2147483647.4, i32::MAX),
+        ] {
+            assert_eq!(cast_value(fl(x), &int).unwrap(), Value::Int32(n), "{x}");
+        }
+        for bad in [2147483647.5, f64::NAN, f64::INFINITY] {
+            assert!(cast_value(fl(bad), &int).is_err(), "{bad}");
+        }
+        assert!(cast_value(fl(9_223_372_036_854_775_808.0), &ColumnType::Int64).is_err());
+        assert_eq!(cast_value(fl(1.005), &DEC_10_2).unwrap(), dec(101, 2));
+        assert_eq!(cast_value(fl(0.125), &DEC_10_2).unwrap(), dec(13, 2));
+        let wide = ColumnType::Decimal {
+            precision: 17,
+            scale: 14,
+        };
+        assert_eq!(
+            cast_value(fl(1.234_567_890_123_456_7), &wide).unwrap(),
+            dec(123_456_789_012_346, 14)
+        );
+        assert!(cast_value(fl(1e9), &DEC_10_2).is_err());
+        assert_eq!(cast_value(dec(1, 1), &ColumnType::Float8).unwrap(), fl(0.1));
+        assert_eq!(
+            cast_value(Value::Int64(9_007_199_254_740_993), &ColumnType::Float8).unwrap(),
+            fl(9_007_199_254_740_992.0)
+        );
+        assert_eq!(
+            cast_value(fl(1e20), &ColumnType::Varchar(10)).unwrap(),
+            text("1e+20")
+        );
     }
 }

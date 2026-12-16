@@ -1,0 +1,587 @@
+# DB-01a/b/c, DB-02: the float8 type (DOUBLE PRECISION). Every expected value and error below was
+# produced by Postgres 18.6 on this machine (psql, TEMP tables), unless a comment says DEVIATION.
+# Output is Postgres' float8out with extra_float_digits = 1 (shortest round-trip form).
+
+statement ok
+CREATE TABLE fl (id INT PRIMARY KEY, x DOUBLE PRECISION, i INT, b BIGINT, c DECIMAL(10,2))
+
+statement ok
+INSERT INTO fl VALUES (1, 1.5, 2, 3, 0.25), (2, '-0', -1, -2, -0.50), (3, 'NaN', 0, 0, 0.00), (4, 'Infinity', 5, 5, 2.50), (5, '-Infinity', 7, 7, 1.00), (6, NULL, NULL, NULL, NULL), (7, 0, 3, 3, 3.00), (8, -2.5, 4, 4, 0.10)
+
+# ---- Order: -Infinity < negatives < -0 = 0 < positives < Infinity < NaN; NULL last ascending.
+
+query IR
+SELECT id, x FROM fl ORDER BY x, id
+----
+5 -Infinity
+8 -2.5
+2 -0
+7 0
+1 1.5
+4 Infinity
+3 NaN
+6 NULL
+
+query IR
+SELECT id, x FROM fl ORDER BY x DESC, id
+----
+6 NULL
+3 NaN
+4 Infinity
+1 1.5
+2 -0
+7 0
+8 -2.5
+5 -Infinity
+
+query I
+SELECT id FROM fl WHERE x > 0 ORDER BY id
+----
+1
+3
+4
+
+query I
+SELECT id FROM fl WHERE x = 0 ORDER BY id
+----
+2
+7
+
+query I
+SELECT id FROM fl WHERE x = 'NaN' ORDER BY id
+----
+3
+
+query I
+SELECT id FROM fl WHERE x < 'Infinity' ORDER BY id
+----
+1
+2
+5
+7
+8
+
+query I
+SELECT id FROM fl WHERE x <> x ORDER BY id
+----
+
+query I
+SELECT id FROM fl WHERE x >= 1 AND x <= 'NaN' ORDER BY id
+----
+1
+3
+4
+
+# ---- GROUP BY, DISTINCT, MIN/MAX: -0 and 0 are one group, NaN is one value.
+
+query RI
+SELECT x, count(*) FROM fl GROUP BY x ORDER BY x
+----
+-Infinity 1
+-2.5 1
+-0 2
+1.5 1
+Infinity 1
+NaN 1
+NULL 1
+
+query R
+SELECT DISTINCT x FROM fl ORDER BY x
+----
+-Infinity
+-2.5
+-0
+1.5
+Infinity
+NaN
+NULL
+
+query RRI
+SELECT min(x), max(x), count(x) FROM fl
+----
+-Infinity NaN 7
+
+query RR
+SELECT min(x), max(x) FROM fl WHERE id IN (1, 2, 7, 8)
+----
+-2.5 1.5
+
+# DEVIATION (refused on purpose, DOOMbench needs only MIN/MAX/COUNT): Postgres gives sum NaN.
+statement error SUM of double precision is not supported
+SELECT sum(x) FROM fl
+
+statement error AVG of double precision is not supported
+SELECT avg(x) FROM fl
+
+# ---- Arithmetic: int4, int8 and numeric promote to float8.
+
+query IRRRR
+SELECT id, x + i, x - b, x * c, x / 2 FROM fl WHERE id IN (1, 8) ORDER BY id
+----
+1 3.5 -1.5 0.375 0.75
+8 1.5 -6.5 -0.25 -1.25
+
+query IRRRR
+SELECT id, i + x, b * x, c - x, c / x FROM fl WHERE id IN (1, 8) ORDER BY id
+----
+1 3.5 4.5 -1.25 0.16666666666666666
+8 1.5 -10 2.6 -0.04
+
+query IR
+SELECT id, -x FROM fl WHERE id IN (1, 2, 4, 7) ORDER BY id
+----
+1 -1.5
+2 0
+4 -Infinity
+7 -0
+
+query R
+SELECT x / i FROM fl WHERE id = 3
+----
+NaN
+
+# A quoted literal beside a float reads as float8, with Postgres' input syntax.
+query IR
+SELECT id, x + '1e3' FROM fl WHERE id = 1
+----
+1 1001.5
+
+query IR
+SELECT id, x FROM fl WHERE x = ' 1.5 '
+----
+1 1.5
+
+statement error invalid input syntax for type double precision: "abc"
+SELECT x + 'abc' FROM fl WHERE id = 1
+
+statement error division by zero
+SELECT x / 0 FROM fl WHERE id = 1
+
+statement error division by zero
+SELECT x / 0.0 FROM fl WHERE id = 1
+
+statement error division by zero
+SELECT CAST(0 AS DOUBLE PRECISION) / 0
+
+query R
+SELECT CAST('NaN' AS DOUBLE PRECISION) / 0
+----
+NaN
+
+statement error value out of range: overflow
+SELECT CAST('1e308' AS DOUBLE PRECISION) * 10
+
+statement error value out of range: overflow
+SELECT '1e308'::float8 + '1e308'::float8
+
+statement error value out of range: underflow
+SELECT CAST('1e-300' AS DOUBLE PRECISION) * '1e-300'::float8
+
+statement error value out of range: underflow
+SELECT '1e-300'::float8 / '1e300'::float8
+
+statement error value out of range: underflow
+SELECT '5e-324'::float8 / 2
+
+query RRR
+SELECT 'Infinity'::float8 * 2, 'Infinity'::float8 - 'Infinity'::float8, 0::float8 * 'Infinity'::float8
+----
+Infinity NaN NaN
+
+# ---- Text input.
+
+statement error "1e400" is out of range for type double precision
+SELECT '1e400'::float8
+
+statement error "1e-400" is out of range for type double precision
+SELECT '1e-400'::float8
+
+statement error invalid input syntax for type double precision: "1e"
+SELECT '1e'::float8
+
+query RRRRRR
+SELECT ' -1.5E+2 '::float8, 'inf'::float8, '-INFINITY'::float8, 'nan'::float8, '.5'::float8, '5.'::float8
+----
+-150 Infinity -Infinity NaN 0.5 5
+
+query R
+SELECT '4e-320'::float8
+----
+4e-320
+
+# ---- Casts.
+
+query IIIII
+SELECT 2.5::float8::int, 3.5::float8::int, (-2.5)::float8::int, 0.5::float8::int, 1.5::float8::int
+----
+2 4 -2 0 2
+
+query I
+SELECT 2147483647.4::float8::int
+----
+2147483647
+
+statement error integer out of range
+SELECT 2147483647.5::float8::int
+
+query I
+SELECT (-2147483648.5)::float8::int
+----
+-2147483648
+
+statement error integer out of range
+SELECT 'NaN'::float8::int
+
+statement error bigint out of range
+SELECT 'Infinity'::float8::bigint
+
+statement error bigint out of range
+SELECT 9223372036854775807::float8::bigint
+
+query II
+SELECT 4.5::float8::bigint, (-9007199254740993)::float8::bigint
+----
+4 -9007199254740992
+
+query RRRR
+SELECT 0.1::float8::numeric(10,1), 1.23456789012345678::float8::numeric(17,14), 2.5::float8::numeric(10,0), 0.125::float8::numeric(10,2)
+----
+0.1 1.23456789012346 3 0.13
+
+# DEVIATION: Postgres numeric holds NaN; this engine's numeric does not.
+statement error cannot convert NaN to numeric
+SELECT 'NaN'::float8::numeric(10,2)
+
+statement error numeric field overflow
+SELECT 'Infinity'::float8::numeric(10,2)
+
+query RRRR
+SELECT 0.1::numeric(3,1)::float8, 123456789012345678::numeric(18,0)::float8, 7::int::float8, 9007199254740993::bigint::float8
+----
+0.1 1.2345678901234568e+17 7 9.007199254740992e+15
+
+query TTTTTTTTT
+SELECT 0.1::float8::text, '1e20'::float8::text, 1e-5::float8::text, 'Infinity'::float8::text, '-Infinity'::float8::text, 'NaN'::float8::text, '-0'::float8::text, 100::float8::text, 123456789012345678::float8::text
+----
+0.1 1e+20 1e-05 Infinity -Infinity NaN -0 100 1.2345678901234568e+17
+
+statement error cannot cast
+SELECT x::boolean FROM fl WHERE id = 1
+
+# ---- Number literals: an exponent or a point makes a numeric, never a float.
+
+query RRRRR
+SELECT 1e9, .5, 5., 1.5e-3, 1e9 + 1
+----
+1000000000 0.5 5 0.0015 1000000001
+
+query T
+SELECT 1.5e1 || ''
+----
+15
+
+# ---- Comparisons across types are float8 comparisons.
+
+query TTTT
+SELECT 1.5::float8 = 1.5, 0.1::float8 = 0.1, 3::float8 > 2, 9007199254740993 = 9007199254740992::float8
+----
+true true true true
+
+# ---- PRIMARY KEY on a float: -0 is a duplicate of 0, NaN of NaN.
+
+statement ok
+CREATE TABLE fk (k DOUBLE PRECISION PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO fk VALUES (1.5, 1), ('-Infinity', 2), ('NaN', 3), (0, 4), (-2.5, 5), ('Infinity', 6)
+
+statement error
+INSERT INTO fk VALUES ('-0', 9)
+
+statement error
+INSERT INTO fk VALUES ('nan', 9)
+
+query RI
+SELECT k, v FROM fk ORDER BY k
+----
+-Infinity 2
+-2.5 5
+0 4
+1.5 1
+Infinity 6
+NaN 3
+
+query I
+SELECT v FROM fk WHERE k = 1.5
+----
+1
+
+query I
+SELECT v FROM fk WHERE k = '-0'
+----
+4
+
+query I
+SELECT v FROM fk WHERE k > -3 AND k < 2 ORDER BY v
+----
+1
+4
+5
+
+query I
+SELECT v FROM fk WHERE k >= 'Infinity' ORDER BY v
+----
+3
+6
+
+query I
+SELECT v FROM fk WHERE k BETWEEN -2.5 AND 1.5 ORDER BY v
+----
+1
+4
+5
+
+query I
+SELECT v FROM fk WHERE k = 2
+----
+
+# ---- A secondary index on a float column: range scans and equality.
+
+statement ok
+CREATE TABLE fi (id INT PRIMARY KEY, x DOUBLE PRECISION)
+
+statement ok
+CREATE INDEX fi_x ON fi (x)
+
+statement ok
+INSERT INTO fi VALUES (1, 3.25), (2, -1), (3, 'NaN'), (4, NULL), (5, '-0'), (6, 0), (7, 0.00001), (8, '-Infinity')
+
+query I
+SELECT id FROM fi WHERE x > -1 AND x < 4 ORDER BY id
+----
+1
+5
+6
+7
+
+query I
+SELECT id FROM fi WHERE x = 0 ORDER BY id
+----
+5
+6
+
+query I
+SELECT id FROM fi WHERE x >= 0.00001 ORDER BY id
+----
+1
+3
+7
+
+query I
+SELECT id FROM fi WHERE x < 0 ORDER BY id
+----
+2
+8
+
+# ---- Joins on float keys: -0 meets 0, NaN meets NaN.
+
+query II
+SELECT fi.id, fk.v FROM fi JOIN fk ON fi.x = fk.k ORDER BY fi.id
+----
+3 3
+5 4
+6 4
+8 2
+
+query II
+SELECT fi.id, fk.v FROM fi, fk WHERE fi.x = fk.k AND fk.v > 2 ORDER BY fi.id
+----
+3 3
+5 4
+6 4
+
+# ---- Assignment: numbers into a float column, a float into int / bigint / numeric columns.
+
+statement ok
+CREATE TABLE asg (id INT PRIMARY KEY, x DOUBLE PRECISION, i INT, b BIGINT, c DECIMAL(10,2))
+
+statement ok
+INSERT INTO asg VALUES (1, 7, 2.5::float8, 3.5::float8, 1.005::float8)
+
+statement ok
+INSERT INTO asg VALUES (2, 0.1, 1, 1, 0.125::float8)
+
+statement ok
+INSERT INTO asg VALUES (3, 123456789012, -2.5::float8, -0.5::float8, -0.125::float8)
+
+statement ok
+INSERT INTO asg VALUES (4, '1e3', 0, 0, 0)
+
+query IRIIR
+SELECT * FROM asg ORDER BY id
+----
+1 7 2 4 1.01
+2 0.1 1 1 0.13
+3 123456789012 -2 0 -0.13
+4 1000 0 0 0.00
+
+statement error invalid input syntax for type double precision: "abc"
+INSERT INTO asg VALUES (5, 'abc', 0, 0, 0)
+
+statement error integer out of range
+INSERT INTO asg VALUES (5, 1, 3e9::float8, 0, 0)
+
+statement error bigint out of range
+INSERT INTO asg VALUES (5, 1, 0, 'NaN'::float8, 0)
+
+statement error numeric field overflow
+INSERT INTO asg VALUES (5, 1, 0, 0, 1e9::float8)
+
+statement ok
+INSERT INTO asg (id, x) VALUES (6, pi() / 3)
+
+query R
+SELECT x FROM asg WHERE id = 6
+----
+1.0471975511965976
+
+statement ok
+UPDATE asg SET x = x * 2, i = x WHERE id = 1
+
+query IRI
+SELECT id, x, i FROM asg WHERE id = 1
+----
+1 14 7
+
+statement ok
+UPDATE asg SET x = i + 0.5 WHERE id = 2
+
+query IR
+SELECT id, x FROM asg WHERE id = 2
+----
+2 1.5
+
+# ---- CASE / COALESCE / GREATEST / LEAST / IN unify to float8.
+
+query IR
+SELECT id, CASE WHEN id = 1 THEN x ELSE 1 END FROM asg WHERE id IN (1, 2) ORDER BY id
+----
+1 14
+2 1
+
+query IRRR
+SELECT id, COALESCE(x, 2), greatest(x, 1), least(x, 0.5) FROM asg WHERE id IN (1, 2) ORDER BY id
+----
+1 14 14 0.5
+2 1.5 1.5 0.5
+
+query R
+SELECT x FROM asg WHERE x IN (14, 0.1, '1000') ORDER BY x
+----
+14
+1000
+
+query II
+SELECT x::bigint, c::int FROM asg WHERE id = 3
+----
+123456789012 0
+
+statement error integer out of range
+SELECT x::int FROM asg WHERE id = 3
+
+statement error numeric field overflow
+SELECT x::numeric(10,2) FROM asg WHERE id = 3
+
+query T
+SELECT x::varchar(3) FROM asg WHERE id = 3
+----
+123
+
+query T
+SELECT x || 'a' FROM asg WHERE id = 2
+----
+1.5a
+
+# ---- Functions (DB-02): pi, cos, sin, tan, floor, round.
+
+query RRRRRRRRRRRRRRRR
+SELECT pi(), cos(0), sin(0), tan(0), cos(pi()), floor(2.5::float8), floor(-2.5::float8), round(2.5::float8), round(3.5::float8), round(-2.5::float8), round(2.5), round(-2.5), round(5), floor(5.5), floor(-5.5), floor(7)
+----
+3.141592653589793 1 0 0 -1 2 -3 2 4 -2 3 -3 5 5 -6 7
+
+query RRRR
+SELECT floor('NaN'::float8), round('-Infinity'::float8), floor(-0.5::float8), round(-0.4::float8)
+----
+NaN -Infinity -1 -0
+
+statement error input is out of range
+SELECT cos('Infinity'::float8)
+
+statement error round
+SELECT round(2.5::float8, 1)
+
+query R
+SELECT cos(x) FROM asg WHERE id = 1
+----
+0.1367372182078336
+
+query RR
+SELECT floor(x), round(x) FROM asg WHERE id = 6
+----
+1 1
+
+query RR
+SELECT sin(x), tan(x) FROM asg WHERE id = 6
+----
+0.8660254037844386 1.7320508075688767
+
+query RR
+SELECT floor(i), round(b) FROM asg WHERE id = 1
+----
+7 4
+
+query RR
+SELECT floor(c), round(c) FROM asg WHERE id = 1
+----
+1 1
+
+# floor in a join key, as the upstream renderer writes it (`ON FLOOR(m.x)::int = t.tile_x`).
+query II
+SELECT s.id, b.id FROM (SELECT id, x FROM asg WHERE id IN (2, 6)) s JOIN asg b ON floor(s.x)::int = b.id ORDER BY s.id
+----
+2 1
+6 1
+
+# Not a float function in Postgres for float8 arguments here: abs is refused on float8 (DEVIATION:
+# Postgres has abs(float8); DOOMbench does not call it).
+statement error abs
+SELECT abs(x) FROM asg
+
+# ---- DDL names.
+
+statement ok
+CREATE TABLE names (id INT PRIMARY KEY, a FLOAT8, b FLOAT, c FLOAT(53), d FLOAT(25), e DOUBLE PRECISION)
+
+statement ok
+INSERT INTO names VALUES (1, 1, 2, 3, 4, 5)
+
+query RRRRR
+SELECT a / 2, b / 2, c / 2, d / 2, e / 2 FROM names
+----
+0.5 1 1.5 2 2.5
+
+# DEVIATION: REAL is a 4-byte float in Postgres; refused here.
+statement error REAL .* is not supported
+CREATE TABLE r1 (id INT PRIMARY KEY, a REAL)
+
+statement error FLOAT4 .* is not supported|REAL .* is not supported
+CREATE TABLE r2 (id INT PRIMARY KEY, a FLOAT4)
+
+statement error FLOAT\(24\) .* is not supported
+CREATE TABLE r3 (id INT PRIMARY KEY, a FLOAT(24))
+
+statement error precision for type float must be less than 54 bits
+CREATE TABLE r4 (id INT PRIMARY KEY, a FLOAT(54))
+
+statement error precision for type float must be at least 1 bit
+CREATE TABLE r5 (id INT PRIMARY KEY, a FLOAT(0))

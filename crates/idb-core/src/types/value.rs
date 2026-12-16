@@ -20,13 +20,25 @@ pub enum ColumnType {
     Varchar(u16),
     Char(u16),
     Bytes(u16),
-    Decimal { precision: u8, scale: u8 },
+    Decimal {
+        precision: u8,
+        scale: u8,
+    },
     Timestamp,
     Boolean,
     // NOTE (serde): `Date` is appended so bincode's variant discriminants for
     // the pre-existing variants stay stable — old persisted catalogs still
     // decode. Every new variant here MUST go last for the same reason.
     Date,
+    /// IEEE 754 binary64, Postgres `double precision` (DB-01a). Appended last
+    /// for the serde rule above.
+    Float8,
+    /// Postgres' unconstrained `numeric` (a bare `NUMERIC`, DB-04): a
+    /// `Value::Decimal` of any scale, each value keeping the scale it was
+    /// given (1.50 stays 1.50). The digit limit is `Decimal`'s (an i64
+    /// mantissa, scale at most `Decimal::MAX_SCALE`). Appended last for the
+    /// serde rule above.
+    Numeric,
 }
 
 /// A runtime value, tagged with its type. `Null` is its own variant rather
@@ -51,6 +63,102 @@ pub enum Value {
     // bincode discriminant is unchanged — old persisted rows still decode.
     // New variants MUST go last here for the same reason.
     Date(i32),
+    /// A Postgres `double precision`. Appended last for the serde rule above.
+    Float8(Float8),
+}
+
+/// An `f64` whose equality and hash follow SQL, as Postgres does for float8:
+/// `-0.0` equals `0.0`, and every NaN equals every other NaN. The derived
+/// `Eq`/`Hash` of `Value` (GROUP BY, DISTINCT, hash join, IN sets) then agree
+/// with `compare_sql`, so no float key needs special handling there.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Float8(pub f64);
+
+impl Float8 {
+    /// The one bit pattern for each class of SQL-equal values: `+0.0` for
+    /// both zeros, the quiet positive NaN for every NaN.
+    pub fn canonical_bits(self) -> u64 {
+        if self.0.is_nan() {
+            f64::NAN.to_bits() & !(1 << 63)
+        } else if self.0 == 0.0 {
+            0
+        } else {
+            self.0.to_bits()
+        }
+    }
+
+    /// SQL order: numeric order, with NaN above every other value
+    /// (including `Infinity`) and equal to itself, as Postgres.
+    pub fn sql_cmp(self, other: Float8) -> std::cmp::Ordering {
+        match (self.0.is_nan(), other.0.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => self
+                .0
+                .partial_cmp(&other.0)
+                .expect("non-NaN floats are ordered"),
+        }
+    }
+}
+
+impl PartialEq for Float8 {
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical_bits() == other.canonical_bits()
+    }
+}
+
+impl Eq for Float8 {}
+
+impl std::hash::Hash for Float8 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.canonical_bits().hash(state);
+    }
+}
+
+/// Postgres' text form of a float8 (`float8out` with the default
+/// `extra_float_digits = 1`): the shortest digits that read back to the same
+/// value, in plain notation when the decimal exponent is in -4..15, else as
+/// `d.ddde+XX` with at least two exponent digits. `Infinity`, `-Infinity`,
+/// `NaN` and `-0` as Postgres spells them.
+pub fn float8_text(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    if x == 0.0 {
+        return if x.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    // Rust's `{:e}` is the shortest round-trip form: `1.2345e17`, `5e-324`.
+    let scientific = format!("{:e}", x.abs());
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("{:e} always writes an exponent");
+    let exponent: i32 = exponent.parse().expect("{:e} exponent is an integer");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    debug_assert!(!digits.is_empty() && !digits.starts_with('0'));
+    let sign = if x < 0.0 { "-" } else { "" };
+    if !(-4..15).contains(&exponent) {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() { "" } else { "." };
+        let exponent_sign = if exponent < 0 { '-' } else { '+' };
+        return format!(
+            "{sign}{first}{point}{rest}e{exponent_sign}{:02}",
+            exponent.unsigned_abs()
+        );
+    }
+    let count = digits.len() as i32;
+    let body = if exponent < 0 {
+        format!("0.{}{digits}", "0".repeat((-exponent - 1) as usize))
+    } else if exponent + 1 >= count {
+        format!("{digits}{}", "0".repeat((exponent + 1 - count) as usize))
+    } else {
+        let (whole, fraction) = digits.split_at((exponent + 1) as usize);
+        format!("{whole}.{fraction}")
+    };
+    format!("{sign}{body}")
 }
 
 impl Value {
@@ -60,7 +168,8 @@ impl Value {
     /// `nullable` flag, checked separately by the constraint layer. `matches`
     /// is purely about runtime variant agreement.
     ///
-    /// For `Decimal`, scale must agree (cross-scale values are not comparable).
+    /// For `Decimal`, scale must agree (cross-scale values are not comparable);
+    /// `Numeric` holds a decimal of any scale.
     /// For `Varchar` / `Char` / `Bytes`, length is *not* checked here — that's
     /// `check_value_bounds`' job.
     pub fn matches(&self, ty: &ColumnType) -> bool {
@@ -72,9 +181,11 @@ impl Value {
             (Value::Char(_), ColumnType::Char(_)) => true,
             (Value::Bytes(_), ColumnType::Bytes(_)) => true,
             (Value::Decimal(d), ColumnType::Decimal { scale, .. }) => d.scale() == *scale,
+            (Value::Decimal(_), ColumnType::Numeric) => true,
             (Value::Timestamp(_), ColumnType::Timestamp) => true,
             (Value::Boolean(_), ColumnType::Boolean) => true,
             (Value::Date(_), ColumnType::Date) => true,
+            (Value::Float8(_), ColumnType::Float8) => true,
             _ => false,
         }
     }
@@ -104,6 +215,7 @@ impl Value {
             Value::Timestamp(_) => Some(ColumnType::Timestamp),
             Value::Boolean(_) => Some(ColumnType::Boolean),
             Value::Date(_) => Some(ColumnType::Date),
+            Value::Float8(_) => Some(ColumnType::Float8),
         }
     }
 }
@@ -153,6 +265,27 @@ impl Value {
                 Some(compare_int_decimal(*b as i64, d).reverse())
             }
             (Value::Decimal(d), Value::Int64(b)) => Some(compare_int_decimal(*b, d).reverse()),
+            (Value::Float8(a), Value::Float8(b)) => Some(a.sql_cmp(*b)),
+            // Postgres compares a float8 with an integer or numeric by
+            // converting that side to float8 (`int48` / `numeric` -> float8),
+            // so a bigint past 2^53 may equal a float it does not equal
+            // exactly. The binder casts the non-float side for every compare
+            // it types; these arms serve operands typed only at run time (a
+            // subquery result).
+            (Value::Float8(a), other) => Some(a.sql_cmp(Float8(other.as_f64()?))),
+            (other, Value::Float8(b)) => Some(Float8(other.as_f64()?).sql_cmp(*b)),
+            _ => None,
+        }
+    }
+
+    /// The value as a float8 when it is a number (Postgres' implicit cast of
+    /// an integer or numeric to float8: the nearest double), else `None`.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int32(n) => Some(f64::from(*n)),
+            Value::Int64(n) => Some(*n as f64),
+            Value::Decimal(d) => Some(decimal_to_f64(d)),
+            Value::Float8(f) => Some(f.0),
             _ => None,
         }
     }
@@ -185,6 +318,11 @@ impl Value {
                     Value::Decimal(Decimal::from_i64_with_scale(mantissa, scale))
                 }
             }
+            // NOTE: a float key stays a float: its `Eq`/`Hash` already make
+            // -0 = 0 and NaN = NaN. A float never equals an int or numeric
+            // key here, so the binder casts the other side of a mixed
+            // float comparison to float8 before any hash join sees it.
+            Value::Float8(_) => self.clone(),
             other => other.clone(),
         }
     }
@@ -209,9 +347,23 @@ impl Value {
                 decimal_to_int_exact(d).and_then(|n| i32::try_from(n).ok().map(Value::Int32))
             }
             (Value::Decimal(d), ColumnType::Int64) => decimal_to_int_exact(d).map(Value::Int64),
+            // An unconstrained numeric holds an integer at scale 0 (DB-04).
+            (Value::Int32(n), ColumnType::Numeric) => int_to_decimal_exact(i64::from(*n), 0),
+            (Value::Int64(n), ColumnType::Numeric) => int_to_decimal_exact(*n, 0),
             (Value::Decimal(d), ColumnType::Decimal { scale, .. }) if d.scale() != *scale => {
                 rescale_decimal_exact(d, *scale)
             }
+            // Postgres compares an integer or numeric with a float8 by
+            // converting it to float8, so that conversion is the probe key.
+            (Value::Int32(_) | Value::Int64(_) | Value::Decimal(_), ColumnType::Float8) => {
+                self.as_f64().map(|f| Value::Float8(Float8(f)))
+            }
+            (Value::Float8(f), ColumnType::Int32 | ColumnType::Int64) => {
+                float_to_int_exact(f.0, ty)
+            }
+            // NOTE: float8 to numeric is never needed exactly: a float beside
+            // a numeric makes the comparison a float8 one (the binder casts).
+            (Value::Float8(_), ColumnType::Decimal { .. }) => None,
             // One string domain, two storage variants (both unpadded).
             (Value::Varchar(s), ColumnType::Char(_)) => Some(Value::Char(s.clone())),
             (Value::Char(s), ColumnType::Varchar(_)) => Some(Value::Varchar(s.clone())),
@@ -221,6 +373,15 @@ impl Value {
             _ => None,
         }
     }
+}
+
+/// The double nearest the decimal's exact value: its digits parsed as text,
+/// which Rust rounds correctly (an i64 mantissa divided by a power of ten in
+/// f64 would round twice).
+pub fn decimal_to_f64(d: &Decimal) -> f64 {
+    format!("{}e-{}", d.mantissa(), d.scale())
+        .parse()
+        .expect("an integer with an exponent parses as f64")
 }
 
 /// Exact cross-scale Decimal compare: m_a/10^s_a vs m_b/10^s_b ⟺
@@ -253,6 +414,21 @@ fn int_to_decimal_exact(i: i64, scale: u8) -> Option<Value> {
     Some(Value::Decimal(Decimal::from_i64_with_scale(
         mantissa, scale,
     )))
+}
+
+/// `f` as an Int32 / Int64 when it is a whole number in range, else None.
+fn float_to_int_exact(f: f64, ty: &ColumnType) -> Option<Value> {
+    // 2^63 is exact in f64; every whole float in [-2^63, 2^63) fits i64.
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if f.fract() != 0.0 || !(-TWO_POW_63..TWO_POW_63).contains(&f) {
+        return None;
+    }
+    let n = f as i64;
+    match ty {
+        ColumnType::Int32 => i32::try_from(n).ok().map(Value::Int32),
+        ColumnType::Int64 => Some(Value::Int64(n)),
+        other => unreachable!("float_to_int_exact given {other:?}"),
+    }
 }
 
 /// The Decimal's integer value when it has no fractional part, else None.
@@ -717,5 +893,171 @@ mod tests {
         // No Date↔Int / Date↔Timestamp coercion — UNKNOWN, never a silent match.
         assert_eq!(Value::Date(0).compare_sql(&Value::Int32(0)), None);
         assert_eq!(Value::Date(0).compare_sql(&Value::Timestamp(0)), None);
+    }
+
+    // ---- Float8 (DB-01a) ----
+
+    fn f(x: f64) -> Value {
+        Value::Float8(Float8(x))
+    }
+
+    /// The SQL order Postgres gives float8: -Infinity < negatives < zero <
+    /// positives < Infinity < NaN; -0 equals 0; NaN equals every NaN (also one
+    /// with another payload or sign). Cross-type compares convert the int or
+    /// numeric to float8 first.
+    #[test]
+    fn float8_compare_sql_is_the_postgres_order() {
+        use std::cmp::Ordering::*;
+        let other_nan = f64::from_bits(0xfff0_0000_0000_0001);
+        let ascending = [
+            f64::NEG_INFINITY,
+            -1e300,
+            -1.0,
+            0.0,
+            5e-324,
+            1.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for (i, a) in ascending.iter().enumerate() {
+            for (j, b) in ascending.iter().enumerate() {
+                assert_eq!(f(*a).compare_sql(&f(*b)), Some(i.cmp(&j)), "{a} vs {b}");
+            }
+        }
+        assert_eq!(f(-0.0).compare_sql(&f(0.0)), Some(Equal));
+        assert_eq!(f(other_nan).compare_sql(&f(f64::NAN)), Some(Equal));
+        assert_eq!(f(f64::NAN).compare_sql(&f(f64::INFINITY)), Some(Greater));
+        assert_eq!(f(5.0).compare_sql(&Value::Int32(5)), Some(Equal));
+        assert_eq!(Value::Int64(5).compare_sql(&f(5.5)), Some(Less));
+        assert_eq!(dec(1, 1).compare_sql(&f(0.1)), Some(Equal));
+        assert_eq!(
+            f(f64::NAN).compare_sql(&Value::Int64(i64::MAX)),
+            Some(Greater)
+        );
+        assert_eq!(f(1.0).compare_sql(&Value::Varchar("1".into())), None);
+        assert_eq!(f(1.0).compare_sql(&Value::Null), None);
+    }
+
+    /// Equality and hash agree with `compare_sql` for floats, so GROUP BY,
+    /// DISTINCT and hash join put -0 with 0 and every NaN together.
+    #[test]
+    fn float8_eq_and_hash_follow_sql_equality() {
+        use std::collections::HashSet;
+        let other_nan = f64::from_bits(0x7ff0_0000_0000_0001);
+        let values = [
+            0.0,
+            -0.0,
+            f64::NAN,
+            -f64::NAN,
+            other_nan,
+            1.0,
+            -1.0,
+            f64::INFINITY,
+        ];
+        for a in values {
+            for b in values {
+                let cmp_equal = f(a).compare_sql(&f(b)) == Some(std::cmp::Ordering::Equal);
+                assert_eq!(cmp_equal, f(a) == f(b), "{a:?} vs {b:?}");
+                assert_eq!(
+                    cmp_equal,
+                    f(a).join_key_normalized() == f(b).join_key_normalized()
+                );
+            }
+        }
+        let set: HashSet<Value> = values.iter().map(|x| f(*x)).collect();
+        assert_eq!(set.len(), 5, "0, NaN, 1, -1, Infinity");
+    }
+
+    /// Text output equals Postgres 18 `float8out` (extra_float_digits = 1),
+    /// each pair read from psql.
+    #[test]
+    fn float8_text_matches_postgres() {
+        for (x, text) in [
+            (1e20, "1e+20"),
+            (1e15, "1e+15"),
+            (1e14, "100000000000000"),
+            (123456789012345.6, "123456789012345.6"),
+            (1e-5, "1e-05"),
+            (0.0001, "0.0001"),
+            (0.1, "0.1"),
+            (-0.0, "-0"),
+            (0.0, "0"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+            (1.5e300, "1.5e+300"),
+            (2.2250738585072014e-308, "2.2250738585072014e-308"),
+            (5e-324, "5e-324"),
+            (123456789012345678.0, "1.2345678901234568e+17"),
+            (0.30000000000000004, "0.30000000000000004"),
+            (100.0, "100"),
+            (-1.25e-7, "-1.25e-07"),
+        ] {
+            assert_eq!(float8_text(x), text, "{x:e}");
+        }
+    }
+
+    /// Float8 joins the serde-additivity rule: it takes the next free tags
+    /// (Value 10, ColumnType 9) and round-trips with -0 and NaN intact.
+    #[test]
+    fn float8_serde_tags_are_appended() {
+        assert_eq!(
+            bincode::serialize(&f(1.0)).unwrap()[0..4],
+            10u32.to_le_bytes()
+        );
+        assert_eq!(
+            bincode::serialize(&ColumnType::Float8).unwrap()[0..4],
+            9u32.to_le_bytes()
+        );
+        for x in [-0.0, f64::NAN, 1.5] {
+            let back: Value = bincode::deserialize(&bincode::serialize(&f(x)).unwrap()).unwrap();
+            let Value::Float8(Float8(y)) = back else {
+                panic!("{back:?}")
+            };
+            assert_eq!(y.to_bits(), x.to_bits());
+        }
+        let ty: ColumnType =
+            bincode::deserialize(&bincode::serialize(&ColumnType::Float8).unwrap()).unwrap();
+        assert_eq!(ty, ColumnType::Float8);
+    }
+
+    /// DB-04: the unconstrained numeric type is appended after Float8, so
+    /// every older catalog still decodes; it holds a decimal of any scale.
+    #[test]
+    fn numeric_serde_tag_is_appended_and_matches_any_scale() {
+        assert_eq!(
+            bincode::serialize(&ColumnType::Numeric).unwrap()[0..4],
+            10u32.to_le_bytes()
+        );
+        for scale in [0, 2, Decimal::MAX_SCALE] {
+            assert!(Value::Decimal(Decimal::from_i64_with_scale(1, scale))
+                .matches(&ColumnType::Numeric));
+        }
+        assert!(!Value::Int32(1).matches(&ColumnType::Numeric));
+        assert!(!f(1.0).matches(&ColumnType::Numeric));
+    }
+
+    /// Probe-key conversion: ints and numerics become the float8 Postgres
+    /// compares them as; a float reaches an integer type only when whole.
+    #[test]
+    fn float8_coerce_exact() {
+        assert_eq!(
+            Value::Int32(3).coerce_exact(&ColumnType::Float8),
+            Some(f(3.0))
+        );
+        assert_eq!(dec(5, 1).coerce_exact(&ColumnType::Float8), Some(f(0.5)));
+        assert_eq!(
+            f(3.0).coerce_exact(&ColumnType::Int32),
+            Some(Value::Int32(3))
+        );
+        assert_eq!(f(3.5).coerce_exact(&ColumnType::Int64), None);
+        assert_eq!(f(3e9).coerce_exact(&ColumnType::Int32), None);
+        assert_eq!(f(9.3e18).coerce_exact(&ColumnType::Int64), None);
+        assert_eq!(f(f64::NAN).coerce_exact(&ColumnType::Int64), None);
+        assert_eq!(f(f64::INFINITY).coerce_exact(&ColumnType::Int64), None);
+        assert_eq!(f(0.5).coerce_exact(&ColumnType::Float8), Some(f(0.5)));
+        assert!(f(0.5).matches(&ColumnType::Float8));
+        assert!(!f(0.5).matches(&ColumnType::Int64));
+        assert_eq!(f(0.5).type_of(), Some(ColumnType::Float8));
     }
 }

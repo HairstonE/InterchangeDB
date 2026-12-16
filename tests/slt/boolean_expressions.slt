@@ -453,9 +453,19 @@ SELECT g, i > 1 FROM b GROUP BY g
 statement error shape unsupported
 SELECT g, MAX(i) BETWEEN 1 AND 3 FROM b GROUP BY g
 
-# INSERT VALUES takes literals only (an expression of any kind is refused)
-statement error
+# DB-01a: INSERT VALUES takes a column-free expression, converted to the
+# column type as an assignment (Postgres 18: 9|t|1). The row is removed again
+# so the rest of the file sees the table it did before.
+statement ok
 INSERT INTO u VALUES (9, 1 > 0, 1)
+
+query IBI
+SELECT id, f, k FROM u WHERE id = 9
+----
+9 true 1
+
+statement ok
+DELETE FROM u WHERE id = 9
 
 # Gate review round 1: a predicate over an aggregate, grouped by an
 # expression (the grouping rewrite must look inside the predicate).

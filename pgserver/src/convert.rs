@@ -1,7 +1,7 @@
 //! Pure mappings from engine results and errors to wire values: column type to
 //! type OID, value to text, error to SQLSTATE, statement to command tag.
 
-use interchangedb::types::{civil, ColumnType, Value};
+use interchangedb::types::{civil, float8_text, ColumnType, Value};
 use interchangedb::Error;
 use pgwire::api::Type;
 use sqlparser::ast::Statement;
@@ -10,8 +10,8 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 /// The Postgres type for an engine column type. The OIDs are int4 23, int8 20,
-/// varchar 1043, bpchar 1042, bool 16, numeric 1700, timestamp 1114, date 1082
-/// and bytea 17.
+/// varchar 1043, bpchar 1042, bool 16, numeric 1700, timestamp 1114, date 1082,
+/// bytea 17 and float8 701.
 pub fn wire_type(column_type: &ColumnType) -> Type {
     match column_type {
         ColumnType::Int32 => Type::INT4,
@@ -19,10 +19,11 @@ pub fn wire_type(column_type: &ColumnType) -> Type {
         ColumnType::Varchar(_) => Type::VARCHAR,
         ColumnType::Char(_) => Type::BPCHAR,
         ColumnType::Boolean => Type::BOOL,
-        ColumnType::Decimal { .. } => Type::NUMERIC,
+        ColumnType::Decimal { .. } | ColumnType::Numeric => Type::NUMERIC,
         ColumnType::Timestamp => Type::TIMESTAMP,
         ColumnType::Date => Type::DATE,
         ColumnType::Bytes(_) => Type::BYTEA,
+        ColumnType::Float8 => Type::FLOAT8,
     }
 }
 
@@ -32,11 +33,12 @@ pub fn type_size(column_type: &ColumnType) -> i16 {
     match column_type {
         ColumnType::Boolean => 1,
         ColumnType::Int32 | ColumnType::Date => 4,
-        ColumnType::Int64 | ColumnType::Timestamp => 8,
+        ColumnType::Int64 | ColumnType::Timestamp | ColumnType::Float8 => 8,
         ColumnType::Varchar(_)
         | ColumnType::Char(_)
         | ColumnType::Bytes(_)
-        | ColumnType::Decimal { .. } => -1,
+        | ColumnType::Decimal { .. }
+        | ColumnType::Numeric => -1,
     }
 }
 
@@ -60,6 +62,7 @@ pub fn value_text(value: &Value) -> Option<String> {
             let (year, month, day) = civil::ymd_from_days(*days);
             format!("{year:04}-{month:02}-{day:02}")
         }
+        Value::Float8(float) => float8_text(float.0),
         Value::Decimal(decimal) => {
             let sign = if decimal.mantissa() < 0 { "-" } else { "" };
             let digits = decimal.mantissa().unsigned_abs().to_string();

@@ -22,8 +22,8 @@
 use std::sync::Arc;
 
 use crate::catalog::constraints::{
-    apply_defaults, check_arity, check_nullability, check_pk_not_null, check_type_compat,
-    check_type_compat_one, check_value_bounds, check_value_bounds_one,
+    check_arity, check_nullability, check_pk_not_null, check_type_compat, check_type_compat_one,
+    check_value_bounds, check_value_bounds_one, cut_excess_spaces,
 };
 use crate::catalog::Schema;
 use crate::common::{Error, Result};
@@ -299,7 +299,16 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
     /// validation runs first; nullability is *not* re-checked (the existing
     /// row already passed it; partial update doesn't reset that invariant).
     pub fn update_columns(&self, pk_values: &[Value], changes: &[(usize, Value)]) -> Result<()> {
-        self.check_columns(changes)?;
+        let changes: Vec<(usize, Value)> = changes
+            .iter()
+            .map(|(col_idx, val)| {
+                (
+                    *col_idx,
+                    cut_excess_spaces(&self.schema.columns[*col_idx], val),
+                )
+            })
+            .collect();
+        self.check_columns(&changes)?;
         let pk_encoded = self.encode_pk_components(pk_values)?;
         self.engine
             .lock_for_write(&self.row_lock_key(&pk_encoded))?;
@@ -320,7 +329,7 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
         // enforcement can veto the write while nothing has changed.
         let new_row = prev.as_ref().map(|prev| {
             let mut row = prev.clone();
-            for (col_idx, new_val) in changes {
+            for (col_idx, new_val) in &changes {
                 row[*col_idx] = new_val.clone();
             }
             row
@@ -329,7 +338,7 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
             self.check_unique_indexes(new_row)?;
         }
         self.layout
-            .update_columns(&*self.engine, ctx, &pk_encoded, changes)?;
+            .update_columns(&*self.engine, ctx, &pk_encoded, &changes)?;
         if let (Some(prev), Some(new_row)) = (prev, new_row) {
             self.delete_index_entries(&prev)?;
             self.put_index_entries(&new_row)?;
@@ -418,8 +427,10 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
     /// runs them on every staged row before its first write (DB-01b D3).
     pub fn check_columns(&self, changes: &[(usize, Value)]) -> Result<()> {
         for (col_idx, new_val) in changes {
-            check_type_compat_one(&self.schema, *col_idx, new_val)?;
-            check_value_bounds_one(&self.schema, *col_idx, new_val)?;
+            // The value as it will be written: excess trailing spaces cut.
+            let new_val = cut_excess_spaces(&self.schema.columns[*col_idx], new_val);
+            check_type_compat_one(&self.schema, *col_idx, &new_val)?;
+            check_value_bounds_one(&self.schema, *col_idx, &new_val)?;
         }
         Ok(())
     }
@@ -427,10 +438,16 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
     // ---- private helpers --------------------------------------------------
 
     /// Run the constraint pipeline that's shared between insert / upsert /
-    /// update_by_pk: defaults, then nullability + types + bounds + PK-not-null.
+    /// update_by_pk: excess-space cut, then nullability + types + bounds + PK-not-null.
     fn validate_and_default(&self, values: &[Value]) -> Result<Vec<Value>> {
         check_arity(&self.schema, values)?;
-        let values = apply_defaults(&self.schema, values);
+        let values: Vec<Value> = self
+            .schema
+            .columns
+            .iter()
+            .zip(values)
+            .map(|(col, val)| cut_excess_spaces(col, val))
+            .collect();
         check_nullability(&self.schema, &values)?;
         check_type_compat(&self.schema, &values)?;
         check_value_bounds(&self.schema, &values)?;
@@ -586,15 +603,20 @@ mod tests {
     }
 
     #[test]
-    fn insert_applies_defaults() {
+    fn insert_explicit_null_into_not_null_default_column_errors() {
         let (table, _dir) = account_table();
-        // balance is NULL but has a default of 0.00.
-        table
+        // balance is NOT NULL with a default of 0.00; an explicit NULL does not
+        // become the default (the binder fills omitted columns, as Postgres does).
+        let err = table
             .insert(&[Value::Int32(1), Value::Varchar("bob".into()), Value::Null])
-            .unwrap();
-        let back = table.get_by_pk(&[Value::Int32(1)]).unwrap().unwrap();
-        // Default substituted: Decimal mantissa=0 scale=2.
-        assert_eq!(back[2], Value::Decimal(Decimal::from_i64_with_scale(0, 2)));
+            .expect_err("explicit NULL in a NOT NULL column");
+        assert!(matches!(
+            err,
+            Error::ConstraintViolation {
+                rule: ConstraintRule::NotNull,
+                ..
+            }
+        ));
     }
 
     #[test]

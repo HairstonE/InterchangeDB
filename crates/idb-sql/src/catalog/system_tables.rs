@@ -618,6 +618,78 @@ pub fn read_table_stats<E: StorageEngine>(
     Ok(Some(TableStats { row_count }))
 }
 
+/// Key of a counter's row in `__sys_table_stats`: negative, so it never meets
+/// a real table id (1 and up) or the id marks (key 0, `ID_MARKS_KEY`). Reusing this
+/// table avoids a new system table, which older catalogs would fail to load
+/// (drift check).
+fn counter_key(table_id: crate::catalog::TableId, column: usize) -> i64 {
+    // 16 bits for the column keep two counters' keys apart.
+    assert!(column < 1 << 16, "counter column {column} out of range");
+    -(1 + ((i64::from(table_id.0) << 16) | column as i64))
+}
+
+/// The persisted high-water mark of the counter of `(table_id, column)`:
+/// no value above it has been handed out. `None` if the counter never ran.
+pub fn read_counter_mark<E: StorageEngine>(
+    engine: &E,
+    table_id: crate::catalog::TableId,
+    column: usize,
+) -> Result<Option<i64>> {
+    let schema = sys_table_stats_schema();
+    let column_types = schema.column_types();
+    let ctx = LayoutCtx {
+        column_types: &column_types,
+        table_id: SYS_TABLE_STATS_ID,
+    };
+    let pk = encode_int64_pk(counter_key(table_id, column))?;
+    match RowLayout.get_row(engine, ctx, &pk)? {
+        None => Ok(None),
+        Some(row) => match row[1] {
+            Value::Int64(mark) => Ok(Some(mark)),
+            _ => Err(Error::StorageCorrupted(
+                "__sys_table_stats counter mark: expected Int64".into(),
+            )),
+        },
+    }
+}
+
+/// Upsert the high-water mark of a counter.
+pub fn write_counter_mark<E: StorageEngine>(
+    engine: &E,
+    table_id: crate::catalog::TableId,
+    column: usize,
+    mark: i64,
+) -> Result<()> {
+    let schema = sys_table_stats_schema();
+    let column_types = schema.column_types();
+    let ctx = LayoutCtx {
+        column_types: &column_types,
+        table_id: SYS_TABLE_STATS_ID,
+    };
+    let key = counter_key(table_id, column);
+    let pk = encode_int64_pk(key)?;
+    RowLayout.put_row(engine, ctx, &pk, &[Value::Int64(key), Value::Int64(mark)])
+}
+
+/// Remove the counter rows of every column of a dropped table.
+pub fn delete_counter_marks<E: StorageEngine>(
+    engine: &E,
+    table_id: crate::catalog::TableId,
+    column_count: usize,
+) -> Result<()> {
+    let schema = sys_table_stats_schema();
+    let column_types = schema.column_types();
+    let ctx = LayoutCtx {
+        column_types: &column_types,
+        table_id: SYS_TABLE_STATS_ID,
+    };
+    for column in 0..column_count {
+        let pk = encode_int64_pk(counter_key(table_id, column))?;
+        RowLayout.delete_row(engine, ctx, &pk)?;
+    }
+    Ok(())
+}
+
 /// Pseudo table id under which `__sys_table_stats` keeps the id high-water
 /// marks. Real ids start at `FIRST_USER_TABLE_ID` (1), so 0 never collides, and
 /// an older catalog simply has no such row. Reusing this table avoids a new

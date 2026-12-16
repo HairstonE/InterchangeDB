@@ -29,7 +29,7 @@ use proptest::prelude::*;
 
 use interchangedb::engines::lsm::sstable::SSTableReader;
 use interchangedb::engines::lsm::LsmTree;
-use interchangedb::types::{keyenc, tuple, ColumnType, Decimal, Value};
+use interchangedb::types::{keyenc, tuple, ColumnType, Decimal, Float8, Value};
 use interchangedb::wal::{LogPayload, LogRecord, Lsn};
 
 // ---------------------------------------------------------------------------
@@ -45,6 +45,11 @@ fn arb_column_type() -> impl Strategy<Value = ColumnType> {
         Just(ColumnType::Boolean),
         Just(ColumnType::Timestamp),
         Just(ColumnType::Date),
+        Just(ColumnType::Float8),
+        // DB-04: the tuple codec stores each value's scale; the key codec
+        // refuses the type (no key column has it), which `keyenc_roundtrip`
+        // skips through its `prop_assume`.
+        Just(ColumnType::Numeric),
         // scale <= precision <= 18 (Decimal is i64-backed, max scale 18).
         (0u8..=18).prop_flat_map(|scale| {
             (scale.max(1)..=18).prop_map(move |precision| ColumnType::Decimal { precision, scale })
@@ -69,8 +74,16 @@ fn arb_value(ty: ColumnType) -> BoxedStrategy<Value> {
         ColumnType::Boolean => any::<bool>().prop_map(Value::Boolean).boxed(),
         ColumnType::Timestamp => any::<i64>().prop_map(Value::Timestamp).boxed(),
         ColumnType::Date => any::<i32>().prop_map(Value::Date).boxed(),
+        // Any bit pattern: `Value` equality is SQL equality (-0 = 0, NaN =
+        // NaN), the round trip the key codec promises.
+        ColumnType::Float8 => any::<u64>()
+            .prop_map(|bits| Value::Float8(Float8(f64::from_bits(bits))))
+            .boxed(),
         ColumnType::Decimal { scale, .. } => any::<i64>()
             .prop_map(move |m| Value::Decimal(Decimal::from_i64_with_scale(m, scale)))
+            .boxed(),
+        ColumnType::Numeric => (any::<i64>(), 0..=Decimal::MAX_SCALE)
+            .prop_map(|(m, scale)| Value::Decimal(Decimal::from_i64_with_scale(m, scale)))
             .boxed(),
         ColumnType::Char(n) => proptest::string::string_regex(&format!("[a-zA-Z0-9]{{0,{}}}", n))
             .unwrap()
@@ -121,6 +134,11 @@ fn arb_ordered_pair() -> impl Strategy<Value = (ColumnType, Value, Value)> {
             Value::Date(a),
             Value::Date(b)
         )),
+        (any::<u64>(), any::<u64>()).prop_map(|(a, b)| (
+            ColumnType::Float8,
+            Value::Float8(Float8(f64::from_bits(a))),
+            Value::Float8(Float8(f64::from_bits(b)))
+        )),
     ]
 }
 
@@ -131,6 +149,7 @@ fn numeric_cmp(a: &Value, b: &Value) -> Ordering {
         (Value::Int64(x), Value::Int64(y)) => x.cmp(y),
         (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
         (Value::Date(x), Value::Date(y)) => x.cmp(y),
+        (Value::Float8(x), Value::Float8(y)) => x.sql_cmp(*y),
         _ => unreachable!("arb_ordered_pair only yields matching numeric variants"),
     }
 }

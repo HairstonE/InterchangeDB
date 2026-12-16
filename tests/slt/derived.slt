@@ -201,16 +201,32 @@ SELECT e_id FROM emp AS outer_e, (
   SELECT d_id FROM dept WHERE EXISTS (SELECT * FROM emp WHERE emp.dept = outer_e.e_id)
 ) AS sub
 
-# ---- runtime subqueries on BOTH sides of the derived boundary: reject -------
+# ---- runtime subqueries on BOTH sides of the derived boundary ---------------
 # The outer query filters on a correlated EXISTS AND the derived table filters
-# on its own correlated EXISTS — two runtime sources whose 0-based slots would
-# collide in the statement-global slice. Renumbering is a recorded lever, so
-# this is a loud rejection rather than a mis-indexed slice (never silent wrong
-# results).
-statement error correlated subqueries in BOTH a derived table and its enclosing
+# on its own correlated EXISTS — two runtime sources, each 0-based in its own
+# slice. The session shifts the derived plan's slots by the global slice's
+# length before appending (`renumber_subquery_slots`). Postgres 18: each of
+# e_id 1..5 three times (depts 10, 20, 30 have employees; 40 has none).
+query I
 SELECT e_id FROM emp,
   (SELECT d_id FROM dept d1 WHERE EXISTS (SELECT * FROM emp e2 WHERE e2.dept = d1.d_id)) AS sub
-WHERE EXISTS (SELECT * FROM dept d3 WHERE d3.d_id = emp.dept)
+WHERE EXISTS (SELECT * FROM dept d3 WHERE d3.d_id = emp.dept) ORDER BY e_id
+----
+1
+1
+1
+2
+2
+2
+3
+3
+3
+4
+4
+4
+5
+5
+5
 
 # ---- EXPLAIN of a Q22-shaped statement (subquery buried in the derived) ------
 # The outer SELECT carries NO subqueries of its own — the scalar AVG lives
@@ -249,15 +265,17 @@ SELECT x FROM (
 100
 200
 
-# ---- runtime subqueries at BOTH derived levels: reject ----------------------
+# ---- runtime subqueries at BOTH derived levels -------------------------------
 # The inner derived `d1` carries an IN AND its enclosing derived `d0` carries
-# its own IN — two runtime sources whose 0-based slots would collide in the
-# statement-global slice. Same recorded-lever rejection as the outer/derived
-# case above, one level deeper (never a mis-indexed slice).
-statement error IN/EXISTS subqueries in BOTH a derived table
+# its own IN — two runtime sources, renumbered into one statement-global slice
+# as in the outer/derived case above, one level deeper. Postgres 18: 100 200
+query I
 SELECT x FROM (
   SELECT hi AS x FROM (
     SELECT salary AS hi FROM emp WHERE dept IN (SELECT d_id FROM dept WHERE d_name = 'eng')
   ) AS d1
   WHERE hi IN (SELECT salary FROM emp WHERE dept = 10)
 ) AS d0 ORDER BY x
+----
+100
+200

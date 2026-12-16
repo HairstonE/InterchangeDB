@@ -41,7 +41,7 @@ use crate::execution::{ExecModel, Tuple};
 use crate::sql::binder::Binder;
 use crate::sql::binder::MAX_DERIVED_DEPTH;
 use crate::sql::frontend::parse;
-use crate::sql::ir::expr::{Expression, MORE_THAN_ONE_ROW};
+use crate::sql::ir::expr::{Expression, SubquerySlice, MORE_THAN_ONE_ROW};
 use crate::sql::ir::logical::{DerivedTable, LogicalPlan};
 use crate::sql::planner::{PhysicalPlan, Planner};
 use crate::sql::workload_log::WorkloadLog;
@@ -457,15 +457,10 @@ impl<E: StorageEngine + 'static> Session<E> {
     ///   outer plan ever sees a literal (`substitute_subquery_results` no longer
     ///   recurses into `derived` — the fix that keeps the namespaces apart).
     /// - IN/EXISTS sets and correlated evaluators are STATEMENT-GLOBAL slices;
-    ///   each derived table's are appended after the enclosing Select's own.
-    ///   A derived plan's slots are 0-based into its own lists, so they index
-    ///   the global slice correctly ONLY while that slice is still empty (a
-    ///   single runtime source). Two runtime sources across the derived boundary
-    ///   (the outer AND a derived, or two sibling derived tables, both filtering
-    ///   on an IN/EXISTS or a correlated form) would require renumbering the
-    ///   0-based slots; rather than risk a mis-indexed slice we reject that
-    ///   loudly — a recorded lever, never silent wrong results. No target query
-    ///   (Q22's outer carries no subqueries) needs it.
+    ///   each derived table's (and a recursive step's) are appended after the
+    ///   enclosing Select's own (or the start's). A derived plan's slots are
+    ///   0-based into its own slices, so `renumber_subquery_slots` shifts them
+    ///   by the global slices' lengths before the append.
     ///
     /// `returns_no_row` is true below a SELECT under LIMIT 0: then no subquery
     /// runs at any depth, derived tables and WITH queries included (DB-01b D4).
@@ -498,21 +493,9 @@ impl<E: StorageEngine + 'static> Session<E> {
         if let LogicalPlan::RecursiveUnion { start, step } = logical {
             let (start, mut in_sets, mut correlated) =
                 self.resolve_subqueries(*start, engine, returns_no_row)?;
-            let (step, step_in, step_corr) =
+            let (mut step, step_in, step_corr) =
                 self.resolve_subqueries(*step, engine, returns_no_row)?;
-            // Two runtime sources need their 0-based slots renumbered: the
-            // same loud refusal as across the derived-table boundary below.
-            if (!step_in.is_empty() && !in_sets.is_empty())
-                || (!step_corr.is_empty() && !correlated.is_empty())
-            {
-                return Err(Error::SqlParse(
-                    "session: IN/EXISTS or correlated subqueries in BOTH the start and the step \
-                     of a recursive query are not supported (recorded lever)"
-                        .into(),
-                ));
-            }
-            in_sets.extend(step_in);
-            correlated.extend(step_corr);
+            renumber_subquery_slots(&mut step, &mut in_sets, &mut correlated, step_in, step_corr);
             let logical = LogicalPlan::RecursiveUnion {
                 start: Box::new(start),
                 step: Box::new(step),
@@ -537,27 +520,9 @@ impl<E: StorageEngine + 'static> Session<E> {
         if !derived.is_empty() {
             let mut resolved_derived = Vec::with_capacity(derived.len());
             for d in derived {
-                let (dp, d_in, d_corr) =
+                let (mut dp, d_in, d_corr) =
                     self.resolve_subqueries(*d.plan, engine, returns_no_row)?;
-                // The derived's 0-based slots index the global slice correctly
-                // only while it is still empty — see the method doc. Both sides
-                // non-empty ⇒ renumbering required ⇒ loud rejection.
-                if !d_in.is_empty() && !in_sets.is_empty() {
-                    return Err(Error::SqlParse(
-                        "session: IN/EXISTS subqueries in BOTH a derived table and its enclosing \
-                         query (or a sibling derived table) are not supported (recorded lever)"
-                            .into(),
-                    ));
-                }
-                if !d_corr.is_empty() && !correlated.is_empty() {
-                    return Err(Error::SqlParse(
-                        "session: correlated subqueries in BOTH a derived table and its enclosing \
-                         query (or a sibling derived table) are not supported (recorded lever)"
-                            .into(),
-                    ));
-                }
-                in_sets.extend(d_in);
-                correlated.extend(d_corr);
+                renumber_subquery_slots(&mut dp, &mut in_sets, &mut correlated, d_in, d_corr);
                 resolved_derived.push(DerivedTable {
                     alias: d.alias,
                     plan: Box::new(dp),
@@ -1065,6 +1030,44 @@ fn is_write(plan: &LogicalPlan) -> bool {
         LogicalPlan::Explain(_) => false,
         _ => false,
     }
+}
+
+/// Append a derived (or recursive step) plan's resolved IN/EXISTS sets and
+/// correlated evaluators to the statement-global slices. The plan's slots are
+/// 0-based into its own slices, so each is first shifted by the global slice's
+/// length; afterwards every slot in the plan must index the global slices.
+fn renumber_subquery_slots(
+    plan: &mut LogicalPlan,
+    in_sets: &mut Vec<InSubquerySet>,
+    correlated: &mut Vec<CorrelatedEvaluator>,
+    plan_in_sets: Vec<InSubquerySet>,
+    plan_correlated: Vec<CorrelatedEvaluator>,
+) {
+    let (in_offset, correlated_offset) = (in_sets.len(), correlated.len());
+    plan.for_each_subquery_slot(&mut |slice, slot| match slice {
+        SubquerySlice::InSets => {
+            assert!(
+                *slot < plan_in_sets.len(),
+                "IN/EXISTS slot {slot} out of range"
+            );
+            *slot += in_offset;
+        }
+        SubquerySlice::Correlated => {
+            assert!(
+                *slot < plan_correlated.len(),
+                "correlated slot {slot} out of range"
+            );
+            *slot += correlated_offset;
+        }
+    });
+    in_sets.extend(plan_in_sets);
+    correlated.extend(plan_correlated);
+    plan.for_each_subquery_slot(&mut |slice, slot| match slice {
+        SubquerySlice::InSets => assert!(*slot >= in_offset && *slot < in_sets.len()),
+        SubquerySlice::Correlated => {
+            assert!(*slot >= correlated_offset && *slot < correlated.len())
+        }
+    });
 }
 
 /// Reduce a scalar subquery's output to a single `Value`: 0 rows → NULL

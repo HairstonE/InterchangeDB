@@ -1,0 +1,190 @@
+{
+  "task": 262,
+  "message": "DB-52: subquery slots are renumbered across derived tables and recursive parts",
+  "parent": "fc8bf843f26135f229765b1f95274fbee049df61",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/sql/ir/expr.rs",
+    "crates/idb-sql/src/sql/ir/logical.rs",
+    "src/session.rs",
+    "tests/slt/cte_recursive.slt",
+    "tests/slt/derived.slt",
+    "tests/slt/subquery_expr.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 42.8,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.7,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 34.3,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 2293.5,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1804.6,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 830.6,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 5008.5,
+  "started_at": "2026-12-16T13:22:03Z",
+  "finished_at": "2026-12-16T14:45:32Z",
+  "diff_stat": {
+    "files": 6,
+    "insertions": 309,
+    "deletions": 60
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-16T13:21:08+00:00",
+      "to": "2026-12-16T14:45:32+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 26,
+          "output": 7395,
+          "cache_write_5m": 0,
+          "cache_write_1h": 12057,
+          "cache_read": 2235424,
+          "responses": 10,
+          "usd": 0.9360048000000001
+        },
+        "claude-opus-5-5": {
+          "input": 230,
+          "output": 69824,
+          "cache_write_5m": 195456,
+          "cache_write_1h": 0,
+          "cache_read": 30446878,
+          "responses": 114,
+          "usd": 8.464055600000002
+        }
+      },
+      "usd": 9.400060400000001
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 32,
+          "output": 4258,
+          "cache_write_5m": 42614,
+          "cache_write_1h": 0,
+          "cache_read": 532449,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.4048478
+        }
+      },
+      "usd": 0.4048478,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 9.804908200000002,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [],
+    "droid_file": "results/droid/20261216T132203Z-task262-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.5326898000000001,
+    "input_tokens": 32,
+    "output_tokens": 4258
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      262
+    ],
+    "tested_tree": "ce542f2d1b0df574b6d3cb1f751a07ac48dd2640",
+    "position": 1
+  }
+}

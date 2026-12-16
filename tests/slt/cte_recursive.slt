@@ -400,10 +400,27 @@ WITH RECURSIVE c(n) AS (SELECT 1 WHERE EXISTS (SELECT 1 FROM nodes WHERE nodes.i
 2
 3
 
-# NOTE (DB-48 B): correlated subqueries in both the start and the step would
-# need their slots renumbered; refused. Postgres 18 runs it (rows 1 2 3).
-statement error BOTH the start and the step
+# Correlated subqueries in both the start and the step: the step's slots are
+# shifted past the start's in the statement-global slice.
+# Postgres 18: 1 2 3
+query I
 WITH RECURSIVE c(n) AS (SELECT n.id FROM nodes n WHERE n.id = 1 AND EXISTS (SELECT 1 FROM edges e WHERE e.src = n.id) UNION ALL SELECT n + 1 FROM c WHERE EXISTS (SELECT 1 FROM edges e WHERE e.src = c.n) AND n < 3) SELECT n FROM c
+----
+1
+2
+3
+
+# An uncorrelated IN and a correlated scalar in both the start and the step.
+# The two IN sets ({1} and {2, 3, 4}) and the two scalar templates (src = n
+# and src = n + 1) differ, so a step slot left unshifted reads the start's.
+# Postgres 18: 1|2 2|1 3|1 4|1
+query II
+WITH RECURSIVE c(n, k) AS (SELECT n.id, (SELECT count(*) FROM edges e WHERE e.src = n.id) FROM nodes n WHERE n.id IN (SELECT src FROM edges WHERE dst = 2) UNION ALL SELECT c.n + 1, (SELECT count(*) FROM edges e WHERE e.src = c.n + 1) FROM c WHERE c.n + 1 IN (SELECT dst FROM edges WHERE src < 4) AND c.n < 5) SELECT n, k FROM c ORDER BY n
+----
+1 2
+2 1
+3 1
+4 1
 
 # ---- refusals ----------------------------------------------------------------------
 

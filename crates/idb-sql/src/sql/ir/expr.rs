@@ -1268,6 +1268,84 @@ impl Predicate {
     }
 }
 
+/// The statement-global slice a runtime subquery slot indexes: the IN/EXISTS
+/// sets (`Predicate::InSubquery`) or the correlated evaluators
+/// (`Predicate::CorrelatedExists`, `Expression::CorrelatedScalar`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubquerySlice {
+    InSets,
+    Correlated,
+}
+
+impl Expression {
+    /// Call `f` on every runtime subquery slot in this expression, so the
+    /// session can renumber a derived plan's slots into the statement-global
+    /// slices. Scalar slots (`SubqueryResult`) are per-Select and baked to
+    /// literals before this runs, so they are not visited.
+    pub fn for_each_subquery_slot(&mut self, f: &mut dyn FnMut(SubquerySlice, &mut usize)) {
+        match self {
+            Expression::CorrelatedScalar { subquery, .. } => f(SubquerySlice::Correlated, subquery),
+            Expression::Literal(_)
+            | Expression::Column(_)
+            | Expression::Parameter(_)
+            | Expression::TypedParameter { .. }
+            | Expression::SubqueryResult(_)
+            | Expression::OuterRef { .. } => {}
+            Expression::BinaryOp { left, right, .. } => {
+                left.for_each_subquery_slot(f);
+                right.for_each_subquery_slot(f);
+            }
+            Expression::ExtractYear(input)
+            | Expression::Substring { input, .. }
+            | Expression::Cast { input, .. } => input.for_each_subquery_slot(f),
+            Expression::Function { args, .. } => {
+                args.iter_mut().for_each(|a| a.for_each_subquery_slot(f))
+            }
+            Expression::Predicate(p) => p.for_each_subquery_slot(f),
+            Expression::Case {
+                branches,
+                else_expr,
+            } => {
+                for (condition, result) in branches {
+                    condition.for_each_subquery_slot(f);
+                    result.for_each_subquery_slot(f);
+                }
+                if let Some(e) = else_expr {
+                    e.for_each_subquery_slot(f);
+                }
+            }
+        }
+    }
+}
+
+impl Predicate {
+    /// Call `f` on every runtime subquery slot in this predicate; see
+    /// `Expression::for_each_subquery_slot`.
+    pub fn for_each_subquery_slot(&mut self, f: &mut dyn FnMut(SubquerySlice, &mut usize)) {
+        match self {
+            Predicate::Compare { left, right, .. } => {
+                left.for_each_subquery_slot(f);
+                right.for_each_subquery_slot(f);
+            }
+            Predicate::And(a, b) | Predicate::Or(a, b) => {
+                a.for_each_subquery_slot(f);
+                b.for_each_subquery_slot(f);
+            }
+            Predicate::Not(p) => p.for_each_subquery_slot(f),
+            Predicate::Like { expr, .. } | Predicate::IsNull(expr) => {
+                expr.for_each_subquery_slot(f)
+            }
+            Predicate::InSubquery { expr, subquery, .. } => {
+                if let Some(e) = expr {
+                    e.for_each_subquery_slot(f);
+                }
+                f(SubquerySlice::InSets, subquery);
+            }
+            Predicate::CorrelatedExists { subquery, .. } => f(SubquerySlice::Correlated, subquery),
+        }
+    }
+}
+
 /// Does `predicate` carry a correlated form (H4c) — a `CorrelatedExists`, or a
 /// `CorrelatedScalar` operand nested anywhere within it (including inside a CASE
 /// arm of a compare operand)? Drives per-`Filter` compile routing in the

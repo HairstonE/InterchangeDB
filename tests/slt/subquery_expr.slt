@@ -374,6 +374,56 @@ SELECT id FROM mobs ORDER BY id
 ----
 2
 
+# ---- runtime subqueries in several plans of one statement ------------------------
+# IN sets and correlated evaluators are statement-global slices; each derived
+# table's (a CTE is one) are appended after its enclosing query's, with its
+# 0-based slots shifted by the slice's length. Each case below gives the plans
+# different subqueries, so a slot left unshifted reads another plan's set or
+# evaluator and changes the answer.
+#   ca: (1,10) (2,20) (3,30)      cb: (1,100) (1,101) (3,300)      (id, v|w)
+
+statement ok
+CREATE TABLE ca (id INT, v INT)
+
+statement ok
+CREATE TABLE cb (id INT, w INT)
+
+statement ok
+INSERT INTO ca VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+INSERT INTO cb VALUES (1, 100), (1, 101), (3, 300)
+
+# Two sibling CTEs, each with a correlated EXISTS and a correlated scalar.
+# Postgres: 1|101|2  3|300|1
+query III
+WITH x AS (SELECT id, (SELECT max(w) FROM cb WHERE cb.id = ca.id) AS mw FROM ca WHERE EXISTS (SELECT 1 FROM cb WHERE cb.id = ca.id)), y AS (SELECT id, (SELECT count(*) FROM cb WHERE cb.id = ca.id) AS c FROM ca WHERE NOT EXISTS (SELECT 1 FROM cb WHERE cb.id = ca.id AND cb.w > 300)) SELECT x.id, x.mw, y.c FROM x, y WHERE x.id = y.id ORDER BY x.id
+----
+1 101 2
+3 300 1
+
+# A derived table and its outer query, both with correlated subqueries.
+# Postgres: 1|101|2  3|300|1
+query III
+SELECT d.id, d.mw, (SELECT count(*) FROM cb WHERE cb.id = d.id) AS c FROM (SELECT id, (SELECT max(w) FROM cb WHERE cb.id = ca.id) AS mw FROM ca) AS d WHERE EXISTS (SELECT 1 FROM cb WHERE cb.id = d.id AND cb.w >= 101) ORDER BY d.id
+----
+1 101 2
+3 300 1
+
+# Two sibling CTEs, each with an uncorrelated IN. Postgres: 1|3
+query II
+WITH x AS (SELECT id FROM ca WHERE id IN (SELECT id FROM cb WHERE w < 200)), y AS (SELECT id FROM ca WHERE id IN (SELECT id FROM cb WHERE w > 200)) SELECT x.id, y.id FROM x, y ORDER BY 1, 2
+----
+1 3
+
+# A derived table and its outer query, both with uncorrelated IN sets (one in
+# the outer SELECT list). Postgres: 1|f  3|t
+query IT
+SELECT d.id, d.id IN (SELECT id FROM cb WHERE w > 200) AS big FROM (SELECT id FROM ca WHERE id IN (SELECT id FROM cb)) AS d WHERE d.id NOT IN (SELECT id FROM cb WHERE w > 300) ORDER BY d.id
+----
+1 false
+3 true
+
 # ---- nesting bound -------------------------------------------------------------
 # Postgres has no such bound; this engine refuses subqueries nested deeper
 # than 16 levels (MAX_DERIVED_DEPTH) at bind time, in expression position too.

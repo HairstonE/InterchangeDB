@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{ColumnDef, IndexBackend, Schema, ViewDef};
 use crate::common::{Error, Result};
-use crate::sql::ir::expr::{Expression, Predicate};
+use crate::sql::ir::expr::{Expression, Predicate, SubquerySlice};
 use crate::sql::ir::function::STRING_CHARS_MAX;
 use crate::types::{ColumnType, Value};
 
@@ -1038,6 +1038,63 @@ impl LogicalPlan {
             ))),
         }
     }
+
+    /// Call `f` on every runtime subquery slot of a query plan: a SELECT's
+    /// filter, join ONs, HAVING, select list and aggregate arguments, and the
+    /// same in every derived table, recursive start and step, and table
+    /// function input below it. The session renumbers a derived plan's slots
+    /// with this when it appends that plan's sets and evaluators to the
+    /// statement-global slices. The three subquery lists are separate
+    /// statements with their own slot spaces and are not visited. A table
+    /// function's arguments are bound without a subquery context, so they
+    /// hold no slot.
+    pub fn for_each_subquery_slot(&mut self, f: &mut dyn FnMut(SubquerySlice, &mut usize)) {
+        match self {
+            // Every field named, so a new expression-holding field fails to
+            // compile here instead of leaving its slots unshifted.
+            LogicalPlan::Select {
+                table: _,
+                joins,
+                derived,
+                scalar_subqueries: _,
+                in_subqueries: _,
+                correlated_subqueries: _,
+                projection: _,
+                aggregates,
+                select_list,
+                filter,
+                order_by: _,
+                having,
+                limit: _,
+            } => {
+                for p in joins.iter_mut().filter_map(|j| j.on.as_mut()) {
+                    p.for_each_subquery_slot(f);
+                }
+                for p in filter.iter_mut().chain(having.iter_mut()) {
+                    p.for_each_subquery_slot(f);
+                }
+                for e in select_list.iter_mut() {
+                    e.for_each_subquery_slot(f);
+                }
+                for a in aggregates.iter_mut() {
+                    a.for_each_subquery_slot(f);
+                }
+                for d in derived.iter_mut() {
+                    d.plan.for_each_subquery_slot(f);
+                }
+            }
+            LogicalPlan::RecursiveUnion { start, step } => {
+                start.for_each_subquery_slot(f);
+                step.for_each_subquery_slot(f);
+            }
+            LogicalPlan::TableFunction { input, .. } => input.for_each_subquery_slot(f),
+            LogicalPlan::WorkTable => {}
+            other => unreachable!(
+                "for_each_subquery_slot: not a query plan: {:?}",
+                std::mem::discriminant(other)
+            ),
+        }
+    }
 }
 
 impl AggregateSpec {
@@ -1068,6 +1125,32 @@ impl AggregateSpec {
                     .collect::<Result<Vec<_>>>()?,
             },
         })
+    }
+
+    /// Call `f` on every runtime subquery slot in this aggregate's
+    /// expressions; see `LogicalPlan::for_each_subquery_slot`.
+    fn for_each_subquery_slot(&mut self, f: &mut dyn FnMut(SubquerySlice, &mut usize)) {
+        match self {
+            AggregateSpec::CountStar => {}
+            AggregateSpec::Count { arg, .. }
+            | AggregateSpec::Sum(arg)
+            | AggregateSpec::Min(arg)
+            | AggregateSpec::Max(arg)
+            | AggregateSpec::Avg(arg)
+            | AggregateSpec::BoolAnd(arg)
+            | AggregateSpec::BoolOr(arg) => arg.for_each_subquery_slot(f),
+            AggregateSpec::StringAgg {
+                arg,
+                delimiter,
+                order_by,
+            } => {
+                arg.for_each_subquery_slot(f);
+                delimiter.for_each_subquery_slot(f);
+                for (key, _) in order_by.iter_mut() {
+                    key.for_each_subquery_slot(f);
+                }
+            }
+        }
     }
 
     /// Substitute `OuterRef` in this aggregate's argument (H4c). `COUNT(*)` has

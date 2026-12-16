@@ -1,0 +1,112 @@
+# DB-30: DELETE ... USING. The target is joined to the USING items under the
+# WHERE; each target row is deleted once. Every count, row and error below
+# was read from Postgres 18 with the same statements (TEMP tables there).
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, NULL), (5, 50), (6, 60)
+
+statement ok
+CREATE TABLE u (k INT PRIMARY KEY, w INT)
+
+statement ok
+INSERT INTO u VALUES (1, 100), (2, 200), (7, 700), (8, NULL)
+
+# z has no primary key (a hidden row key) and two rows with k = 3.
+statement ok
+CREATE TABLE z (k INT, n INT)
+
+statement ok
+INSERT INTO z VALUES (3, 1), (3, 2), (9, 3)
+
+# No match: nothing is deleted.
+statement count 0
+DELETE FROM t USING u WHERE t.id = u.k AND u.w > 1000
+
+# Row 3 matches two rows of z: it is deleted once.
+statement count 1
+DELETE FROM t USING z WHERE t.id = z.k
+
+query II
+SELECT * FROM t ORDER BY id
+----
+1 10
+2 20
+4 NULL
+5 50
+6 60
+
+# A target alias; the table is then reachable only by the alias.
+statement count 1
+DELETE FROM t AS x USING u WHERE x.id = u.k AND u.k = 1
+
+statement error invalid reference to FROM-clause entry for table "t"
+DELETE FROM t AS x USING u WHERE t.id = u.k
+
+# Several USING tables.
+statement count 1
+DELETE FROM t USING u, z WHERE t.id + 0 = u.k AND z.k = 9 AND u.w = 200
+
+query II
+SELECT * FROM t ORDER BY id
+----
+4 NULL
+5 50
+6 60
+
+# A self join reads the rows from before the statement: 4 and 5 each have a
+# next row, so both go, though 5 is the next row of 4.
+statement count 2
+DELETE FROM t USING t t2 WHERE t2.id = t.id + 1
+
+statement ok
+INSERT INTO t VALUES (7, NULL), (8, 80)
+
+# NULLs in the join condition never match (t.v NULL in row 7, u.w NULL in
+# row 8).
+statement count 0
+DELETE FROM t USING u WHERE t.v = u.w
+
+# A derived table in USING.
+statement count 1
+DELETE FROM t USING (SELECT k FROM u WHERE w = 700) d WHERE t.id = d.k
+
+query II
+SELECT * FROM t ORDER BY id
+----
+6 60
+8 80
+
+# Subqueries in WHERE together with USING.
+statement count 1
+DELETE FROM t USING (SELECT 8 AS k) c WHERE t.id = c.k AND t.v > (SELECT min(n) FROM z) AND t.id IN (SELECT k FROM u)
+
+query II
+SELECT * FROM t ORDER BY id
+----
+6 60
+
+# A target without a primary key; row (3, 1) matches all four rows of u.
+statement count 1
+DELETE FROM z USING u WHERE z.n = 1 OR u.k = 99
+
+query II
+SELECT * FROM z ORDER BY k, n
+----
+3 2
+9 3
+
+# Zero rows.
+statement count 0
+DELETE FROM t USING u WHERE 1 = 0
+
+# Not built: refused by name (Postgres runs it).
+statement error DELETE ... RETURNING is not supported
+DELETE FROM t USING u WHERE t.id = u.k RETURNING t.id
+
+# WITH in front of DELETE: Postgres runs it; sqlparser 0.55 does not parse it
+# (its query body has INSERT and UPDATE forms only), so it fails here.
+statement error Expected: SELECT, VALUES, or a subquery in the query body, found: delete
+WITH c AS (SELECT 6 AS k) DELETE FROM t USING c WHERE t.id = c.k

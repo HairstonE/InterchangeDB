@@ -292,6 +292,11 @@ where
         LogicalPlan::InsertSelect { .. } => Err(crate::common::Error::SqlParse(
             "EXPLAIN of INSERT ... SELECT is not supported".into(),
         )),
+        // The session runs the source and plans the write; the planner sees
+        // this node only under EXPLAIN.
+        LogicalPlan::JoinedWrite { .. } => Err(crate::common::Error::SqlParse(
+            "EXPLAIN of UPDATE ... FROM or DELETE ... USING is not supported".into(),
+        )),
         // The subquery lists are the session's, as for `Select`.
         LogicalPlan::Update {
             table,

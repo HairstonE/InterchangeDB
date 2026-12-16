@@ -191,6 +191,8 @@ pub fn command_name(statement: &Statement) -> &'static str {
         Statement::CreateIndex(_) => "CREATE INDEX",
         // `WITH ... INSERT` is a query around an INSERT.
         Statement::Query(query) if matches!(*query.body, SetExpr::Insert(_)) => "INSERT",
+        // `WITH ... UPDATE` likewise (DB-30).
+        Statement::Query(query) if matches!(*query.body, SetExpr::Update(_)) => "UPDATE",
         Statement::Query(_) => "SELECT",
         Statement::Insert(_) => "INSERT",
         Statement::Update { .. } => "UPDATE",

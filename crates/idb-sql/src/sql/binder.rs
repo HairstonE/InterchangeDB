@@ -69,6 +69,7 @@ type BoundSelectItems = (
 
 mod cte;
 mod insert_select;
+mod joined_write;
 mod table_function;
 mod union_all;
 mod view;
@@ -467,11 +468,22 @@ impl<E: StorageEngine> Binder<E> {
                 or,
             } => {
                 refuse_present(&[
-                    (from.is_some(), "UPDATE ... FROM"),
+                    (
+                        matches!(from, Some(ast::UpdateTableFromKind::BeforeSet(_))),
+                        "UPDATE ... FROM ... SET (FROM before SET)",
+                    ),
                     (returning.is_some(), "UPDATE ... RETURNING"),
                     (or.is_some(), "UPDATE OR ..."),
                 ])?;
-                self.bind_update(table, assignments, selection)
+                match from {
+                    Some(ast::UpdateTableFromKind::AfterSet(from)) => {
+                        self.bind_joined_write(table, from, assignments, selection, "UPDATE")
+                    }
+                    Some(ast::UpdateTableFromKind::BeforeSet(_)) => {
+                        unreachable!("refused above")
+                    }
+                    None => self.bind_update(table, assignments, selection),
+                }
             }
             Statement::Delete(del) => self.bind_delete(del),
             Statement::StartTransaction {
@@ -1841,42 +1853,8 @@ impl<E: StorageEngine> Binder<E> {
 
         let mut set_clauses: Vec<(usize, Expression)> = Vec::with_capacity(assignments.len());
         for a in assignments {
-            // sqlparser 0.55: `target: AssignmentTarget`. We only support
-            // single-column targets in Phase 11.
-            let col_name = match a.target {
-                ast::AssignmentTarget::ColumnName(ObjectName(parts)) => {
-                    if parts.len() != 1 {
-                        return Err(Error::SqlParse(
-                            "binder: qualified SET targets unsupported".into(),
-                        ));
-                    }
-                    name_part(&parts[0]).value.clone()
-                }
-                other => {
-                    return Err(Error::SqlParse(format!(
-                        "binder: SET target shape unsupported: {:?}",
-                        other
-                    )))
-                }
-            };
-            let idx = column_index(&scope, &col_name)?;
-            if schema.columns[idx].is_always_identity() {
-                return Err(Error::SqlParse(format!(
-                    "column \"{col_name}\" can only be updated to DEFAULT"
-                )));
-            }
-            // NOTE (Q-107): the row stays under its OLD storage key, so a later
-            // lookup by the new key finds nothing. Refused (even `SET id = id`,
-            // the simplest rule) until the row move lands; then remove this.
-            if schema.primary_key.contains(&idx) {
-                return Err(refused_q107());
-            }
-            // Postgres refuses a column assigned twice; the last would win silently.
-            if set_clauses.iter().any(|(seen, _)| *seen == idx) {
-                return Err(Error::SqlParse(format!(
-                    "binder: multiple assignments to the same column '{col_name}'"
-                )));
-            }
+            let assigned: Vec<usize> = set_clauses.iter().map(|(seen, _)| *seen).collect();
+            let idx = set_target_index(&scope, a.target, &assigned)?;
             // Single-table scope in UPDATE — table[0] is the target.
             let target_ty = scope.tables[0].schema.columns[idx].ty;
             let expr = bind_expression(&scope, a.value, &mut ctx)?;
@@ -1929,7 +1907,6 @@ impl<E: StorageEngine> Binder<E> {
         } = del;
         refuse_present(&[
             (!tables.is_empty(), "DELETE of several named tables"),
-            (using.is_some(), "DELETE ... USING"),
             (returning.is_some(), "DELETE ... RETURNING"),
             (!order_by.is_empty(), "DELETE ... ORDER BY"),
             (limit.is_some(), "DELETE ... LIMIT"),
@@ -1948,6 +1925,10 @@ impl<E: StorageEngine> Binder<E> {
             return Err(Error::SqlParse(
                 "binder: DELETE with JOIN is Phase 12".into(),
             ));
+        }
+        if let Some(using) = using {
+            let [target] = <[_; 1]>::try_from(tables).expect("one table, checked above");
+            return self.bind_joined_write(target, using, Vec::new(), selection, "DELETE");
         }
         let (table_name, alias) = dml_target_name(&twj.relation, "DELETE")?;
         self.refuse_view_target(&table_name, "DELETE")?;
@@ -2144,6 +2125,55 @@ fn refuse_numeric_key(column: &ColumnDef) -> Result<()> {
 
 fn multiple_primary_keys() -> Error {
     Error::SqlParse("binder: multiple primary keys for table are not allowed".into())
+}
+
+/// The target column of one SET assignment: a single unqualified column of
+/// `scope`'s one table, not an identity or key column, and not one of the
+/// columns `assigned` before it.
+fn set_target_index(
+    scope: &Scope,
+    target: ast::AssignmentTarget,
+    assigned: &[usize],
+) -> Result<usize> {
+    assert_eq!(scope.tables.len(), 1, "a SET target names the target table");
+    // sqlparser 0.55: `target: AssignmentTarget`. We only support
+    // single-column targets in Phase 11.
+    let col_name = match target {
+        ast::AssignmentTarget::ColumnName(ObjectName(parts)) => {
+            if parts.len() != 1 {
+                return Err(Error::SqlParse(
+                    "binder: qualified SET targets unsupported".into(),
+                ));
+            }
+            name_part(&parts[0]).value.clone()
+        }
+        other => {
+            return Err(Error::SqlParse(format!(
+                "binder: SET target shape unsupported: {:?}",
+                other
+            )))
+        }
+    };
+    let idx = column_index(scope, &col_name)?;
+    let schema = &scope.tables[0].schema;
+    if schema.columns[idx].is_always_identity() {
+        return Err(Error::SqlParse(format!(
+            "column \"{col_name}\" can only be updated to DEFAULT"
+        )));
+    }
+    // NOTE (Q-107): the row stays under its OLD storage key, so a later
+    // lookup by the new key finds nothing. Refused (even `SET id = id`,
+    // the simplest rule) until the row move lands; then remove this.
+    if schema.primary_key.contains(&idx) {
+        return Err(refused_q107());
+    }
+    // Postgres refuses a column assigned twice; the last would win silently.
+    if assigned.contains(&idx) {
+        return Err(Error::SqlParse(format!(
+            "binder: multiple assignments to the same column '{col_name}'"
+        )));
+    }
+    Ok(idx)
 }
 
 fn refused_q107() -> Error {

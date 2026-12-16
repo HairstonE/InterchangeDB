@@ -82,9 +82,16 @@ impl<E: StorageEngine> Binder<E> {
                 }
             }
         }
-        if matches!(*query.body, SetExpr::Insert(_) | SetExpr::Update(_)) {
+        // `WITH ... UPDATE` (DB-30): the names are visible in the UPDATE's
+        // FROM items and in its subqueries.
+        if let SetExpr::Update(update) = *query.body {
+            let result = self.declare_ctes(with).and_then(|()| self.bind(update));
+            *self.cte.borrow_mut() = CteState::default();
+            return result;
+        }
+        if matches!(*query.body, SetExpr::Insert(_)) {
             return Err(Error::SqlParse(
-                "binder: WITH in front of INSERT / UPDATE / DELETE is not supported".into(),
+                "binder: WITH in front of INSERT ... VALUES is not supported".into(),
             ));
         }
         let result = self
@@ -461,6 +468,12 @@ impl<E: StorageEngine> Binder<E> {
         };
         *self.cte.borrow_mut() = saved;
         result
+    }
+
+    /// True if `name` is a WITH name the query being bound can see.
+    pub(super) fn is_visible_cte(&self, name: &str) -> bool {
+        let state = self.cte.borrow();
+        state.defs[..state.visible].iter().any(|d| d.name == name)
     }
 
     /// True while the step of a recursive name is being bound, where a

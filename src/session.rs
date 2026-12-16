@@ -42,7 +42,8 @@ use crate::sql::binder::Binder;
 use crate::sql::binder::MAX_DERIVED_DEPTH;
 use crate::sql::frontend::parse;
 use crate::sql::ir::expr::{Expression, SubquerySlice, MORE_THAN_ONE_ROW};
-use crate::sql::ir::logical::{DerivedTable, LogicalPlan};
+use crate::sql::ir::logical::{DerivedTable, LogicalPlan, TableFunctionCall};
+use crate::sql::ir::physical::PhysOp;
 use crate::sql::planner::{PhysicalPlan, Planner};
 use crate::sql::workload_log::WorkloadLog;
 use crate::sql::{CorrelatedEvaluator, InSubquerySet};
@@ -354,6 +355,25 @@ impl<E: StorageEngine + 'static> Session<E> {
             },
             other => other,
         };
+        // UPDATE ... FROM and DELETE ... USING (DB-30): the write is planned
+        // here, over the rows of the source, not by the planner.
+        if let LogicalPlan::JoinedWrite {
+            table,
+            source,
+            set_columns,
+        } = logical
+        {
+            let result = self.joined_write(&table, *source, set_columns, &engine_handle);
+            if implicit {
+                match &result {
+                    Ok(_) => self.database.commit_txn(txn_id)?,
+                    Err(_) => {
+                        let _ = self.database.txn_abort(txn_id);
+                    }
+                }
+            }
+            return result;
+        }
         let carries_subqueries = matches!(
             &logical,
             LogicalPlan::Select { .. } | LogicalPlan::Update { .. } | LogicalPlan::Delete { .. }
@@ -678,6 +698,62 @@ impl<E: StorageEngine + 'static> Session<E> {
             }
         }
         Ok(literal_rows(kept))
+    }
+
+    /// Run the source of an UPDATE ... FROM or DELETE ... USING to completion
+    /// on `engine`, keep the first row per target row (its key), and write
+    /// those rows through the UPDATE or DELETE operator, which checks every
+    /// row before its first write. All reads end before the first write.
+    fn joined_write<H>(
+        &self,
+        table: &str,
+        source: LogicalPlan,
+        set_columns: Option<Vec<usize>>,
+        engine: &Arc<H>,
+    ) -> Result<QueryResult>
+    where
+        H: StorageEngine + 'static,
+    {
+        let schema = self.catalog.get_table(table)?;
+        let rows = self.run_subquery(source, engine)?;
+        // NOTE (DB-30): Postgres writes a target row at most once; when
+        // several joined rows match it, it uses one of them, which one is not
+        // defined. This keeps the first in the source's output order, which
+        // can differ from the row Postgres picks.
+        let mut seen: HashSet<Vec<Value>> = HashSet::new();
+        let rows: Vec<Tuple> = rows
+            .into_iter()
+            .filter(|row| {
+                assert_eq!(row.len(), schema.columns.len());
+                seen.insert(schema.primary_key.iter().map(|&i| row[i].clone()).collect())
+            })
+            .collect();
+        // The VALUES scan needs at least one row; none to write is a count of 0.
+        if rows.is_empty() {
+            return Ok(QueryResult::Affected(0));
+        }
+        let input = Box::new(PhysOp::TableFunctionScan {
+            alias: table.to_string(),
+            input: Box::new(PhysOp::OneRow),
+            call: TableFunctionCall::Values {
+                rows: literal_rows(rows),
+                types: schema.columns.iter().map(|c| c.ty).collect(),
+            },
+            schema: schema.columns.clone(),
+        });
+        let table = table.to_string();
+        let write = match set_columns {
+            Some(columns) => PhysOp::Update {
+                table,
+                input,
+                set: columns
+                    .into_iter()
+                    .map(|i| (i, Expression::Column(i)))
+                    .collect(),
+            },
+            None => PhysOp::Delete { table, input },
+        };
+        self.run_physical(PhysicalPlan::Query(write), false, engine, &[], &[])
     }
 
     /// Plan and run one subquery's inner query through the same engine handle,
@@ -1050,6 +1126,7 @@ fn is_write(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Insert { .. }
         | LogicalPlan::InsertSelect { .. }
+        | LogicalPlan::JoinedWrite { .. }
         | LogicalPlan::Update { .. }
         | LogicalPlan::Delete { .. } => true,
         // EXPLAIN is read-only at the storage level; it just builds the

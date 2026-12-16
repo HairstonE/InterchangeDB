@@ -80,6 +80,7 @@ mod index_persistence_test;
 mod index_scan_test;
 mod isolation_conformance;
 mod join_strategy_equivalence_test;
+mod joined_write_test;
 mod lock_manager_test;
 mod lsm_atomic_flush_test;
 mod lsm_engine_test;

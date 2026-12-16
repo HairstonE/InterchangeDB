@@ -490,6 +490,19 @@ async fn command_tags_by_statement_kind() {
             "with w as (select 20 as id) insert into t select id, 0 from w",
             "INSERT 0 1",
         ),
+        // UPDATE ... FROM, DELETE ... USING and `WITH ... UPDATE` (DB-30).
+        (
+            "update t set n = 5 from t t2 where t.id = t2.id + 1",
+            "UPDATE 2",
+        ),
+        (
+            "with w as (select 20 as id) update t set n = 6 from w where t.id = w.id",
+            "UPDATE 1",
+        ),
+        (
+            "delete from t using t t2 where t.id = t2.id + 10",
+            "DELETE 2",
+        ),
         (
             "/* c */ CREATE TABLE u (id INT PRIMARY KEY, n INT)",
             "CREATE TABLE",

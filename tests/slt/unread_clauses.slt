@@ -43,8 +43,9 @@ CREATE TABLE c (id INT NULL, k INT NOT NULL, PRIMARY KEY (k))
 statement ok
 EXPLAIN SELECT v FROM a
 
-# UPDATE: the joined table would be ignored, so v = 99 would hit every row.
-statement error UPDATE ... FROM is not supported
+# DB-30: UPDATE ... FROM runs; row 1 joins the one row of b (Postgres 18:
+# UPDATE 1).
+statement count 1
 UPDATE a SET v = 99 FROM b WHERE a.id = 1
 
 statement error UPDATE ... RETURNING is not supported
@@ -61,7 +62,7 @@ INSERT INTO a VALUES (7, 1), (8, 2) OFFSET 1
 statement error ORDER BY on an INSERT source is not supported
 INSERT INTO a VALUES (8, 2), (7, 1) ORDER BY 1
 
-statement error WITH in front of INSERT / UPDATE / DELETE is not supported
+statement error WITH in front of INSERT ... VALUES is not supported
 WITH x AS (SELECT 1) INSERT INTO a VALUES (7, 1)
 
 statement error FETCH on an INSERT source is not supported
@@ -125,8 +126,13 @@ statement ok
 UPDATE ck SET z = 9
 
 # DELETE
-statement error DELETE ... USING is not supported
+# DB-30: DELETE ... USING runs; row 1 matches b (Postgres 18: DELETE 1).
+statement count 1
 DELETE FROM a USING b WHERE a.id = b.id
+
+# Put row 1 back: the rows below read it.
+statement ok
+INSERT INTO a VALUES (1, 12)
 
 statement error DELETE ... RETURNING is not supported
 DELETE FROM a WHERE id = 1 RETURNING v

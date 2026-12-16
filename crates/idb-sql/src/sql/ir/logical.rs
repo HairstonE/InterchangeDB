@@ -211,6 +211,19 @@ pub enum LogicalPlan {
         conflict_key: Option<Vec<usize>>,
     },
 
+    /// `UPDATE table SET ... FROM items` and `DELETE FROM table USING items`
+    /// (DB-30). `source` is a SELECT over `table` joined to the items under
+    /// the WHERE; each output row is a full-width row of `table` as it is to
+    /// be written (the SET columns hold their new values; DELETE leaves the
+    /// row as read). The session runs it to completion before the first
+    /// write, keeps one row per target row, and writes the `set_columns` of
+    /// each (UPDATE) or deletes each (`None`: DELETE).
+    JoinedWrite {
+        table: String,
+        source: Box<LogicalPlan>,
+        set_columns: Option<Vec<usize>>,
+    },
+
     /// `UPDATE table SET col = expr, … [WHERE filter]`.
     Update {
         table: String,
@@ -784,6 +797,15 @@ impl LogicalPlan {
                 table,
                 source: Box::new(source.substitute_params(params)?),
                 conflict_key,
+            }),
+            LogicalPlan::JoinedWrite {
+                table,
+                source,
+                set_columns,
+            } => Ok(LogicalPlan::JoinedWrite {
+                table,
+                source: Box::new(source.substitute_params(params)?),
+                set_columns,
             }),
             LogicalPlan::Update {
                 table,

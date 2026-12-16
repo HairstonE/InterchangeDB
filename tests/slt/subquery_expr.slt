@@ -1,0 +1,387 @@
+# Subqueries in any expression position (item A, "the subquery collector").
+# Golden path 3, and path 2: `subquery_expr_test.rs` runs this file under
+# every planner and both execution models.
+#
+# One collector per statement level gathers every subquery an expression
+# binds: a SELECT item, arithmetic, a CASE condition or branch, an INSERT ...
+# SELECT list, an UPDATE SET value, an UPDATE or DELETE WHERE. An uncorrelated
+# subquery runs once per statement, before planning (and so before a DML
+# statement's first write); a correlated one runs per outer row.
+#
+# Every expected value below was produced by PostgreSQL 18.6 (`psql -At`) on
+# TEMP tables with the same rows; psql prints booleans as t/f and NULL as an
+# empty cell, rendered here as true/false and NULL.
+#
+# Data:
+#   config: move speed 0.5, turn speed 0.25
+#   mobs:   1 (1.25, 1, bullet)  2 (2.25, 2, player)  3 (3, 1, bullet)
+#           4 (9, 9, bullet)                                  (id, x, y, kind)
+#   map:    (1,1,'#') (2,2,'.') (3,1,'#') (5,5,'#')           (x, y, tile)
+#   n:      1, NULL          p: 1, 2, NULL          t: (1,10) (2,20) (3,30)
+
+statement ok
+CREATE TABLE config (player_move_speed DOUBLE PRECISION, player_turn_speed DOUBLE PRECISION)
+
+statement ok
+INSERT INTO config VALUES (0.5, 0.25)
+
+statement ok
+CREATE TABLE mobs (id INT PRIMARY KEY, x DOUBLE PRECISION, y DOUBLE PRECISION, dir DOUBLE PRECISION, kind VARCHAR(10))
+
+statement ok
+INSERT INTO mobs VALUES (1, 1.25, 1.0, 0.0, 'bullet'), (2, 2.25, 2.0, 0.0, 'player'), (3, 3.0, 1.0, 0.0, 'bullet'), (4, 9.0, 9.0, 0.0, 'bullet')
+
+statement ok
+CREATE TABLE map (x INT, y INT, tile VARCHAR(1))
+
+statement ok
+INSERT INTO map VALUES (1, 1, '#'), (2, 2, '.'), (3, 1, '#'), (5, 5, '#')
+
+statement ok
+CREATE TABLE n (v INT)
+
+statement ok
+INSERT INTO n VALUES (1), (NULL)
+
+statement ok
+CREATE TABLE p (a INT)
+
+statement ok
+INSERT INTO p VALUES (1), (2), (NULL)
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+CREATE TABLE log (id INT, speed DOUBLE PRECISION)
+
+# ---- SELECT list: uncorrelated scalar, one value for every row ----------------
+# Postgres: 1|5 2|5 3|5 4|5
+query II
+SELECT id, (SELECT max(x) FROM map) FROM mobs ORDER BY id
+----
+1 5
+2 5
+3 5
+4 5
+
+# ---- inside arithmetic and a function call ------------------------------------
+# Postgres: 1|1.75 2|2.75 3|3.5 4|9.5
+query IR
+SELECT id, x + cos(dir) * (SELECT player_move_speed FROM config) FROM mobs ORDER BY id
+----
+1 1.75
+2 2.75
+3 3.5
+4 9.5
+
+# ---- SELECT list: correlated scalar, per outer row; no row gives NULL --------
+# Postgres: 1|# 2|. 3|# 4|
+query IT
+SELECT id, (SELECT tile FROM map m WHERE m.x = CAST(mobs.x AS INT) AND m.y = CAST(mobs.y AS INT)) FROM mobs ORDER BY id
+----
+1 #
+2 .
+3 #
+4 NULL
+
+# ---- SELECT list: correlated EXISTS ------------------------------------------
+# Postgres: 1|t 2|t 3|t 4|f
+query IB
+SELECT id, EXISTS (SELECT 1 FROM map m WHERE m.x = CAST(mobs.x AS INT)) FROM mobs ORDER BY id
+----
+1 true
+2 true
+3 true
+4 false
+
+# ---- SELECT list: uncorrelated EXISTS and NOT EXISTS -------------------------
+# Postgres: 1|t|t 2|t|t 3|t|t 4|t|t
+query IBB
+SELECT id, EXISTS (SELECT 1 FROM map WHERE tile = '#'), NOT EXISTS (SELECT 1 FROM map WHERE x > 100) FROM mobs ORDER BY id
+----
+1 true true
+2 true true
+3 true true
+4 true true
+
+# ---- CASE WHEN EXISTS (correlated) -------------------------------------------
+# Postgres: 1|wall 2|open 3|wall 4|open
+query IT
+SELECT id, CASE WHEN EXISTS (SELECT 1 FROM map m WHERE m.x = CAST(mobs.x AS INT) AND m.tile = '#') THEN 'wall' ELSE 'open' END FROM mobs ORDER BY id
+----
+1 wall
+2 open
+3 wall
+4 open
+
+# ---- CASE branch holding an uncorrelated scalar ------------------------------
+# Postgres: 1|0 2|0.25 3|0 4|0
+query IR
+SELECT id, CASE WHEN kind = 'player' THEN (SELECT player_turn_speed FROM config) ELSE 0 END FROM mobs ORDER BY id
+----
+1 0
+2 0.25
+3 0
+4 0
+
+# ---- CASE condition comparing a correlated scalar ----------------------------
+# Postgres: 1|busy 2|quiet 3|busy 4|quiet
+query IT
+SELECT id, CASE WHEN (SELECT count(*) FROM map m WHERE m.y = CAST(mobs.y AS INT)) > 1 THEN 'busy' ELSE 'quiet' END FROM mobs ORDER BY id
+----
+1 busy
+2 quiet
+3 busy
+4 quiet
+
+# ---- [NOT] IN (subquery) in the SELECT list ----------------------------------
+# Postgres: 1|t|f 2|t|f 3|t|f 4|f|t
+query IBB
+SELECT id, CAST(x AS INT) IN (SELECT x FROM map), CAST(x AS INT) NOT IN (SELECT x FROM map) FROM mobs ORDER BY id
+----
+1 true false
+2 true false
+3 true false
+4 false true
+
+# ---- NOT IN with a NULL in the set: no match is UNKNOWN ----------------------
+# Postgres: 1|f|t 2|| ||
+query IBB
+SELECT a, a NOT IN (SELECT v FROM n), a IN (SELECT v FROM n) FROM p ORDER BY a
+----
+1 false true
+2 NULL NULL
+NULL NULL NULL
+
+# ---- NOT IN over the empty set is true, even for a NULL probe ----------------
+# Postgres: 1|t|f 2|t|f |t|f
+query IBB
+SELECT a, a NOT IN (SELECT v FROM n WHERE v > 100), a IN (SELECT v FROM n WHERE v > 100) FROM p ORDER BY a
+----
+1 true false
+2 true false
+NULL true false
+
+# ---- no row gives NULL (uncorrelated and correlated) -------------------------
+# Postgres: 1|
+query II
+SELECT id, (SELECT x FROM map WHERE x > 100) FROM mobs WHERE id = 1
+----
+1 NULL
+
+# Postgres: 1|
+query IT
+SELECT id, (SELECT tile FROM map m WHERE m.x = 100 + id) FROM mobs WHERE id = 1
+----
+1 NULL
+
+# ---- more than one row is a runtime error ------------------------------------
+# Postgres: ERROR:  more than one row returned by a subquery used as an expression
+statement error more than one row returned by a subquery used as an expression
+SELECT id, (SELECT x FROM map) FROM mobs
+
+# Postgres: ERROR:  more than one row returned by a subquery used as an expression
+statement error more than one row returned by a subquery used as an expression
+SELECT id, (SELECT tile FROM map m WHERE m.y = CAST(mobs.y AS INT)) FROM mobs
+
+# ---- more than one column is a bind error ------------------------------------
+# Postgres: ERROR:  subquery must return only one column
+statement error subquery must return only one column
+SELECT id, (SELECT x, y FROM map WHERE x = 1) FROM mobs
+
+# ---- WHERE: a subquery inside arithmetic -------------------------------------
+# Postgres: 2 3 4
+query I
+SELECT id FROM mobs WHERE x > (SELECT min(x) FROM map) + 1 ORDER BY id
+----
+2
+3
+4
+
+# ---- a correlated SELECT item over a join (a reordering planner remaps it) ---
+# Postgres: 1|2 2|1 3|2
+query II
+SELECT a.id, (SELECT count(*) FROM map m WHERE m.y = CAST(a.y AS INT)) FROM mobs a, map b WHERE CAST(a.x AS INT) = b.x ORDER BY a.id
+----
+1 2
+2 1
+3 2
+
+# ---- an aggregated SELECT list with an uncorrelated scalar -------------------
+# Postgres: bullet|7 player|5
+query TI
+SELECT kind, count(*) + (SELECT count(*) FROM map) FROM mobs GROUP BY kind ORDER BY kind
+----
+bullet 7
+player 5
+
+# ---- correlated and uncorrelated in one expression ---------------------------
+# Postgres: 1|25 2|15 3|25 4|5
+query II
+SELECT id, (SELECT count(*) FROM map m WHERE m.y = CAST(mobs.y AS INT)) * 10 + (SELECT max(x) FROM map) FROM mobs ORDER BY id
+----
+1 25
+2 15
+3 25
+4 5
+
+# ---- INSERT ... SELECT list ---------------------------------------------------
+# Postgres: INSERT 0 3, INSERT 0 1
+statement count 3
+INSERT INTO log SELECT id, x * (SELECT player_move_speed FROM config) FROM mobs WHERE kind = 'bullet'
+
+statement count 1
+INSERT INTO log SELECT id, (SELECT count(*) FROM map m WHERE m.y = CAST(mobs.y AS INT)) FROM mobs WHERE kind = 'player'
+
+# Postgres: 1|0.625 2|1 3|1.5 4|4.5
+query IR
+SELECT id, speed FROM log ORDER BY id, speed
+----
+1 0.625
+2 1
+3 1.5
+4 4.5
+
+# ---- UPDATE SET: an uncorrelated scalar in arithmetic ------------------------
+# Postgres: UPDATE 1
+statement count 1
+UPDATE mobs SET dir = dir - (SELECT player_turn_speed FROM config) WHERE kind = 'player'
+
+# Postgres: 1|0 2|-0.25 3|0 4|0
+query IR
+SELECT id, dir FROM mobs ORDER BY id
+----
+1 0
+2 -0.25
+3 0
+4 0
+
+# ---- UPDATE SET: correlated, through the target alias ------------------------
+# Postgres: UPDATE 3
+statement count 3
+UPDATE mobs AS u SET y = (SELECT max(y) FROM map m WHERE m.x = CAST(u.x AS INT)) WHERE u.kind = 'bullet'
+
+# Postgres: 1|1 2|2 3|1 4|
+query IR
+SELECT id, y FROM mobs ORDER BY id
+----
+1 1
+2 2
+3 1
+4 NULL
+
+# ---- UPDATE WHERE: IN (uncorrelated) and EXISTS (correlated) -----------------
+# Postgres: UPDATE 1, UPDATE 3
+statement count 1
+UPDATE mobs SET x = x + 1 WHERE id IN (SELECT id FROM mobs WHERE kind = 'player')
+
+statement count 3
+UPDATE mobs SET dir = 1 WHERE EXISTS (SELECT 1 FROM map m WHERE m.x = CAST(mobs.x AS INT) AND m.tile = '#')
+
+# Postgres: 1|1.25|1 2|3.25|1 3|3|1 4|9|0
+query IRR
+SELECT id, x, dir FROM mobs ORDER BY id
+----
+1 1.25 1
+2 3.25 1
+3 3 1
+4 9 0
+
+# ---- DML reads the state from before the statement ---------------------------
+# Every row gets max(v) + 1 of the rows as they were, not of rows already
+# written by this statement. Postgres: UPDATE 3; 1|31 2|31 3|31
+statement count 3
+UPDATE t SET v = (SELECT max(v) FROM t) + 1
+
+query II
+SELECT id, v FROM t ORDER BY id
+----
+1 31
+2 31
+3 31
+
+statement count 3
+UPDATE t SET v = id * 10
+
+# The correlated form too: each row's sum is over the other rows' OLD values.
+# The inner `t` has the alias t2, so its own name is hidden and `t.id` is the
+# outer row (Postgres: UPDATE 3; 1|50 2|40 3|30).
+statement count 3
+UPDATE t SET v = (SELECT sum(v) FROM t t2 WHERE t2.id <> t.id)
+
+query II
+SELECT id, v FROM t ORDER BY id
+----
+1 50
+2 40
+3 30
+
+# An aliased table is not reachable by its own name (Postgres: ERROR: invalid
+# reference to FROM-clause entry for table "t").
+statement error invalid reference to FROM-clause entry for table "t"
+SELECT t.id FROM t AS x
+
+# The same name in the outer and the inner scope, no alias: the inner wins
+# (Postgres: 1|50 2|50 3|50, the max over ids 1 and 2 of the inner t).
+query II
+SELECT id, (SELECT max(v) FROM t WHERE t.id < 3) FROM t ORDER BY id
+----
+1 50
+2 50
+3 50
+
+# The outer is aliased, so `t` is the inner table (Postgres: 1|1 2|1 3|1).
+query II
+SELECT id, (SELECT count(*) FROM t WHERE t.v > 40) FROM t AS o ORDER BY id
+----
+1 1
+2 1
+3 1
+
+# Postgres: DELETE 1; 1|50 2|40
+statement count 1
+DELETE FROM t WHERE v = (SELECT min(v) FROM t)
+
+query II
+SELECT id, v FROM t ORDER BY id
+----
+1 50
+2 40
+
+# ---- DELETE WHERE: uncorrelated scalar ----------------------------------------
+# Postgres: DELETE 1; 1 2 3
+statement count 1
+DELETE FROM mobs WHERE x >= (SELECT max(x) FROM map)
+
+query I
+SELECT id FROM mobs ORDER BY id
+----
+1
+2
+3
+
+# ---- DELETE WHERE: correlated EXISTS through the target alias ---------------
+# Postgres: DELETE 2; 2
+statement count 2
+DELETE FROM mobs b WHERE EXISTS (SELECT 1 FROM map m WHERE m.x = CAST(b.x AS INT)) AND kind = 'bullet'
+
+query I
+SELECT id FROM mobs ORDER BY id
+----
+2
+
+# ---- nesting bound -------------------------------------------------------------
+# Postgres has no such bound; this engine refuses subqueries nested deeper
+# than 16 levels (MAX_DERIVED_DEPTH) at bind time, in expression position too.
+statement error nested deeper than 16
+SELECT 1 + (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT 1)))))))))))))))))
+
+# Sixteen levels bind and run. Postgres: 2
+query I
+SELECT 1 + (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT 1))))))))))))))))
+----
+2

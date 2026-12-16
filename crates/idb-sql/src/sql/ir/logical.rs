@@ -218,12 +218,19 @@ pub enum LogicalPlan {
         /// target table's schema.
         set_clauses: Vec<(usize, Expression)>,
         filter: Option<Predicate>,
+        /// The subqueries of the SET values and the WHERE, slot-indexed as in
+        /// `Select`. The session resolves the uncorrelated ones and builds the
+        /// correlated evaluators before the statement's first write, so every
+        /// subquery reads the state from before the statement.
+        subqueries: SubqueryPlans,
     },
 
     /// `DELETE FROM table [WHERE filter]`.
     Delete {
         table: String,
         filter: Option<Predicate>,
+        /// The WHERE's subqueries; see `Update::subqueries`.
+        subqueries: SubqueryPlans,
     },
 
     // --- Catalog admin ----------------------------------------------------
@@ -593,7 +600,56 @@ pub enum OrderDir {
     Desc,
 }
 
+/// The subquery plans a DML statement carries: the same three slot-indexed
+/// lists as `LogicalPlan::Select` (scalar → `SubqueryResult`, IN/EXISTS →
+/// `InSubquery`, correlated → `CorrelatedScalar` / `CorrelatedExists`). Empty
+/// for a statement without a subquery.
+#[derive(Debug, Clone, Default)]
+pub struct SubqueryPlans {
+    pub scalar: Vec<LogicalPlan>,
+    pub in_sets: Vec<LogicalPlan>,
+    pub correlated: Vec<LogicalPlan>,
+}
+
+impl SubqueryPlans {
+    fn substitute_params(self, params: &[Value]) -> Result<SubqueryPlans> {
+        let each = |plans: Vec<LogicalPlan>| {
+            plans
+                .into_iter()
+                .map(|p| p.substitute_params(params))
+                .collect::<Result<Vec<_>>>()
+        };
+        Ok(SubqueryPlans {
+            scalar: each(self.scalar)?,
+            in_sets: each(self.in_sets)?,
+            correlated: each(self.correlated)?,
+        })
+    }
+}
+
 impl LogicalPlan {
+    /// The three subquery lists of a statement that carries them (`Select`,
+    /// `Update`, `Delete`) as `(scalar, in_sets, correlated)`; `None` for
+    /// every other shape.
+    pub fn subquery_lists(&self) -> Option<(&[LogicalPlan], &[LogicalPlan], &[LogicalPlan])> {
+        match self {
+            LogicalPlan::Select {
+                scalar_subqueries,
+                in_subqueries,
+                correlated_subqueries,
+                ..
+            } => Some((scalar_subqueries, in_subqueries, correlated_subqueries)),
+            LogicalPlan::Update { subqueries, .. } | LogicalPlan::Delete { subqueries, .. } => {
+                Some((
+                    &subqueries.scalar,
+                    &subqueries.in_sets,
+                    &subqueries.correlated,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// Walk the plan tree and substitute every `Expression::Parameter(i)`
     /// with `Expression::Literal(params[i])`. Used by
     /// `PreparedStatement::execute` to bind parameters before planning.
@@ -711,6 +767,7 @@ impl LogicalPlan {
                 table,
                 set_clauses,
                 filter,
+                subqueries,
             } => {
                 let set_clauses = set_clauses
                     .into_iter()
@@ -726,14 +783,23 @@ impl LogicalPlan {
                     table,
                     set_clauses,
                     filter,
+                    subqueries: subqueries.substitute_params(params)?,
                 })
             }
-            LogicalPlan::Delete { table, filter } => {
+            LogicalPlan::Delete {
+                table,
+                filter,
+                subqueries,
+            } => {
                 let filter = match filter {
                     Some(p) => Some(p.substitute_params(params)?),
                     None => None,
                 };
-                Ok(LogicalPlan::Delete { table, filter })
+                Ok(LogicalPlan::Delete {
+                    table,
+                    filter,
+                    subqueries: subqueries.substitute_params(params)?,
+                })
             }
             // Parameters may sit in the start and in the step.
             LogicalPlan::RecursiveUnion { start, step } => Ok(LogicalPlan::RecursiveUnion {
@@ -770,8 +836,8 @@ impl LogicalPlan {
     /// has run each uncorrelated scalar subquery, splicing each result in as a
     /// literal — a SEPARATE pass from `substitute_params` (user parameters), on
     /// a SEPARATE `Expression` namespace, so a prepared statement's `$N` values
-    /// and its scalar-subquery slots never collide. Only SELECT carries scalar
-    /// subqueries; every other shape passes through unchanged.
+    /// and its scalar-subquery slots never collide. SELECT, UPDATE and DELETE
+    /// carry scalar subqueries; every other shape passes through unchanged.
     pub fn substitute_subquery_results(
         self,
         values: &[Value],
@@ -847,7 +913,37 @@ impl LogicalPlan {
                     limit,
                 })
             }
-            // No scalar subqueries reach substitution outside a SELECT.
+            // A DML statement's own slots, in its SET values and WHERE.
+            LogicalPlan::Update {
+                table,
+                set_clauses,
+                filter,
+                subqueries,
+            } => Ok(LogicalPlan::Update {
+                table,
+                set_clauses: set_clauses
+                    .into_iter()
+                    .map(|(idx, e)| Ok((idx, e.substitute_subquery_results(values)?)))
+                    .collect::<crate::common::Result<Vec<_>>>()?,
+                filter: match filter {
+                    Some(p) => Some(p.substitute_subquery_results(values)?),
+                    None => None,
+                },
+                subqueries,
+            }),
+            LogicalPlan::Delete {
+                table,
+                filter,
+                subqueries,
+            } => Ok(LogicalPlan::Delete {
+                table,
+                filter: match filter {
+                    Some(p) => Some(p.substitute_subquery_results(values)?),
+                    None => None,
+                },
+                subqueries,
+            }),
+            // No scalar subqueries reach substitution in any other shape.
             other => Ok(other),
         }
     }

@@ -14,8 +14,8 @@ use std::sync::Arc;
 use sqlparser::ast::{self, Expr as AstExpr, SetExpr, TableAlias, TableFactor};
 
 use super::{
-    alias_column_names, bind_expression, bind_predicate, object_name_to_string, refuse_empty_name,
-    Binder, Scope, SubqueryCtx,
+    alias_column_names, bind_plain_expression, bind_predicate, object_name_to_string,
+    refuse_empty_name, Binder, Scope, SubqueryCtx,
 };
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
@@ -318,7 +318,8 @@ impl<E: StorageEngine> Binder<E> {
         let outer_refs_before = scope.outer_refs.borrow().len();
         let mut args = Vec::with_capacity(arguments.len());
         for arg in arguments {
-            let bound = bind_expression(scope, arg.clone(), self)?;
+            let bound =
+                bind_plain_expression(scope, arg.clone(), self, "a table function argument")?;
             if scope.outer_refs.borrow().len() != outer_refs_before {
                 return Err(Error::SqlParse(
                     "binder: a table function argument that names a column of an enclosing \

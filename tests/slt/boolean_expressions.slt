@@ -430,11 +430,30 @@ SELECT f AND i > 1 FROM b
 statement error predicate shape unsupported
 SELECT NOT f FROM b
 
-statement error subqueries in a boolean-valued expression
-SELECT id, i IN (SELECT id FROM b) FROM b
+# ---- subqueries in a boolean value (item A: these were refusals) -----------
+# Postgres 18: 1|t 2|t 3|t 4| 5|t 6|t
+query IB
+SELECT id, i IN (SELECT id FROM b) FROM b ORDER BY id
+----
+1 true
+2 true
+3 true
+4 NULL
+5 true
+6 true
 
-statement error subqueries in a boolean-valued expression
-SELECT id, EXISTS (SELECT 1) FROM b
+# Postgres 18: 1|t 2|t 3|t 4|t 5|t 6|t
+query IB
+SELECT id, EXISTS (SELECT 1) FROM b ORDER BY id
+----
+1 true
+2 true
+3 true
+4 true
+5 true
+6 true
+
+# ---- refusals, continued -----------------------------------------------------
 
 statement error ILIKE
 SELECT s ILIKE 'a%' FROM b

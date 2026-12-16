@@ -58,8 +58,7 @@ use crate::execution::operators::hash_aggregate::{
 use crate::execution::{AggregateFn, Executor, Tuple};
 use crate::layout::{DataLayout, LayoutCtx, RowLayout};
 use crate::sql::ir::expr::{
-    contains_correlated, new_correlated_fault, CorrelatedEvaluator, CorrelatedFault, Expression,
-    InSubquerySet,
+    contains_correlated, new_correlated_fault, CorrelatedEvaluator, CorrelatedFault, InSubquerySet,
 };
 use crate::sql::ir::physical::PhysOp;
 use crate::storage::StorageEngine;
@@ -414,7 +413,11 @@ where
             Ok((source, project_schema(&in_schema, cols)))
         }
         PhysOp::Compute { input, exprs } => {
-            let evals = exprs.iter().cloned().map(Expression::compile).collect();
+            let evals = exprs
+                .iter()
+                .cloned()
+                .map(|e| e.compile_value(subqueries, correlated))
+                .collect();
             let sink = Box::new(ComputeSink { evals, out });
             let (source, in_schema) = build_push(input, sink, engine, catalog)?;
             // Infer/validate the output schema from the recursion's input

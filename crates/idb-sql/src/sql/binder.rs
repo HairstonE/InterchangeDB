@@ -31,10 +31,11 @@ use crate::catalog::schema::{
 use crate::catalog::{Catalog, ColumnDef, IndexBackend, Schema, TableId};
 use crate::common::{Error, Result};
 use crate::sql::ir::cast::{cast_supported, cast_value, type_untyped, Context};
-use crate::sql::ir::expr::{BinaryOp, CompareOp, Expression, Predicate};
+use crate::sql::ir::expr::{expr_contains_correlated, BinaryOp, CompareOp, Expression, Predicate};
 use crate::sql::ir::function::{bind_call, unify, FunctionId};
 use crate::sql::ir::logical::{
     select_output_schema, AggregateSpec, DerivedTable, JoinKind, LogicalPlan, OrderDir,
+    SubqueryPlans,
 };
 use crate::storage::StorageEngine;
 use crate::types::{ColumnType, Decimal, Float8, Value};
@@ -48,7 +49,7 @@ use crate::types::{ColumnType, Decimal, Float8, Value};
 /// the DoomBench frame query wrapped in a string_agg exceeds (five levels);
 /// 16 leaves a wide margin for generated queries and stays far below any
 /// stack limit.
-const MAX_DERIVED_DEPTH: usize = 16;
+pub const MAX_DERIVED_DEPTH: usize = 16;
 
 /// Bound SELECT items: `(projection, aggregates, select_list, output_aliases)`.
 /// The per-item output `AS` aliases (H4a step 1) ride alongside the three
@@ -147,6 +148,15 @@ impl<'a, E: StorageEngine> SubqueryCtx<'a, E> {
             scalar_subqueries: Vec::new(),
             in_subqueries: Vec::new(),
             correlated_subqueries: Vec::new(),
+        }
+    }
+
+    /// The collected lists, for a DML plan.
+    fn into_plans(self) -> SubqueryPlans {
+        SubqueryPlans {
+            scalar: self.scalar_subqueries,
+            in_sets: self.in_subqueries,
+            correlated: self.correlated_subqueries,
         }
     }
 
@@ -1201,7 +1211,7 @@ impl<E: StorageEngine> Binder<E> {
         // this SELECT is a FROM-subquery; it is positionally aligned with the
         // output columns and ignored for top-level queries.
         let (projection, mut aggregates, mut select_list, output_aliases) =
-            bind_select_items(&scope, &select.projection, &group_cols, self)?;
+            bind_select_items(&scope, &select.projection, &group_cols, &mut ctx)?;
 
         // A query is aggregated iff it groups OR the SELECT list already
         // contains an aggregate. HAVING / ORDER BY may reference an aggregate
@@ -1429,7 +1439,8 @@ impl<E: StorageEngine> Binder<E> {
         let column_count = bound.derived_columns()?.len();
         if column_count != 1 {
             return Err(Error::SqlParse(format!(
-                "binder: scalar subquery must return exactly one column, got {}",
+                "binder: subquery must return only one column (a scalar subquery must return \
+                 exactly one column, got {})",
                 column_count
             )));
         }
@@ -1743,10 +1754,14 @@ impl<E: StorageEngine> Binder<E> {
                 "binder: UPDATE with JOIN is Phase 12".into(),
             ));
         }
-        let table_name = dml_target_name(&table.relation, "UPDATE")?;
+        let (table_name, alias) = dml_target_name(&table.relation, "UPDATE")?;
         self.refuse_view_target(&table_name, "UPDATE")?;
         let schema = self.catalog.get_table(&table_name)?;
-        let scope = Scope::single(table_name.clone(), schema.clone());
+        let mut scope = Scope::single(table_name.clone(), schema.clone());
+        scope.tables[0].alias = alias;
+        // One collector for the SET values and the WHERE: their subqueries
+        // share the statement's slot lists.
+        let mut ctx = SubqueryCtx::new(self, 0);
 
         let mut set_clauses: Vec<(usize, Expression)> = Vec::with_capacity(assignments.len());
         for a in assignments {
@@ -1788,26 +1803,21 @@ impl<E: StorageEngine> Binder<E> {
             }
             // Single-table scope in UPDATE — table[0] is the target.
             let target_ty = scope.tables[0].schema.columns[idx].ty;
-            let expr = bind_expression(&scope, a.value, self)?;
+            let expr = bind_expression(&scope, a.value, &mut ctx)?;
             // The SET result converts to the target column's type (rule 5).
             let expr = assign_to_column(&scope_column_types(&scope), expr, target_ty)?;
             set_clauses.push((idx, expr));
         }
 
-        // UPDATE has no place to carry subquery plans (its LogicalPlan has no
-        // subquery lists) and no session resolution path, so a WHERE subquery
-        // is rejected via `reject_dml_subqueries` after binding.
-        let mut ctx = SubqueryCtx::new(self, 0);
         let filter = match selection {
             Some(e) => Some(bind_predicate(&scope, e, &mut ctx)?),
             None => None,
         };
-        reject_unsupported_subqueries(&ctx, "an UPDATE WHERE clause")?;
-
         Ok(LogicalPlan::Update {
             table: table_name,
             set_clauses,
             filter,
+            subqueries: ctx.into_plans(),
         })
     }
 
@@ -1823,6 +1833,7 @@ impl<E: StorageEngine> Binder<E> {
         Ok(LogicalPlan::Delete {
             table,
             filter: None,
+            subqueries: SubqueryPlans::default(),
         })
     }
 
@@ -1862,21 +1873,21 @@ impl<E: StorageEngine> Binder<E> {
                 "binder: DELETE with JOIN is Phase 12".into(),
             ));
         }
-        let table_name = dml_target_name(&twj.relation, "DELETE")?;
+        let (table_name, alias) = dml_target_name(&twj.relation, "DELETE")?;
         self.refuse_view_target(&table_name, "DELETE")?;
         let schema = self.catalog.get_table(&table_name)?;
-        let scope = Scope::single(table_name.clone(), schema);
+        let mut scope = Scope::single(table_name.clone(), schema);
+        scope.tables[0].alias = alias;
 
         let mut ctx = SubqueryCtx::new(self, 0);
         let filter = match selection {
             Some(e) => Some(bind_predicate(&scope, e, &mut ctx)?),
             None => None,
         };
-        reject_unsupported_subqueries(&ctx, "a DELETE WHERE clause")?;
-
         Ok(LogicalPlan::Delete {
             table: table_name,
             filter,
+            subqueries: ctx.into_plans(),
         })
     }
 }
@@ -2109,7 +2120,10 @@ fn bind_drop(
 /// one the binder reads. An alias is refused because the WHERE and SET
 /// scopes are keyed by the table name, so `x.id` would not resolve (or worse,
 /// would resolve to another table).
-fn dml_target_name(relation: &TableFactor, verb: &str) -> Result<String> {
+/// The DML target's table name and its alias (`DELETE FROM mobs b`), which a
+/// qualified reference then uses in place of the name, as in Postgres. A
+/// column list on the alias is refused.
+fn dml_target_name(relation: &TableFactor, verb: &str) -> Result<(String, Option<String>)> {
     let TableFactor::Table {
         name,
         alias,
@@ -2127,9 +2141,12 @@ fn dml_target_name(relation: &TableFactor, verb: &str) -> Result<String> {
             "binder: {verb} target must be a named table, got {relation:?}"
         )));
     };
-    let alias_clause = format!("an alias on the {verb} target");
+    let alias_clause = format!("a column list on the {verb} target's alias");
     refuse_present(&[
-        (alias.is_some(), &alias_clause),
+        (
+            alias.as_ref().is_some_and(|a| !a.columns.is_empty()),
+            &alias_clause,
+        ),
         (
             args.is_some()
                 || !with_hints.is_empty()
@@ -2142,7 +2159,9 @@ fn dml_target_name(relation: &TableFactor, verb: &str) -> Result<String> {
         ),
         (sample.is_some(), "TABLESAMPLE on a DML target"),
     ])?;
-    Ok(object_name_to_string(name))
+    let alias = alias.as_ref().map(|a| a.name.value.clone());
+    refuse_empty_name(alias.as_deref().unwrap_or("x"))?;
+    Ok((object_name_to_string(name), alias))
 }
 
 /// `CREATE TABLE` fields the binder does not read. Exhaustive destructure: a
@@ -2690,23 +2709,36 @@ fn column_index_qualified(scope: &Scope, qualifier: &str, name: &str) -> Result<
             qualifier, name
         )));
     }
-    Err(Error::SqlParse(format!(
-        "table or alias '{}' not in FROM scope",
-        qualifier
-    )))
+    Err(qualifier_not_in_scope(scope, qualifier))
+}
+
+/// The error for a qualifier no scope resolves. Postgres names the case where
+/// it is the own name of an aliased local table.
+fn qualifier_not_in_scope(scope: &Scope, qualifier: &str) -> Error {
+    if scope
+        .tables
+        .iter()
+        .any(|t| t.alias.is_some() && t.table_name == qualifier)
+    {
+        return Error::SqlParse(format!(
+            "invalid reference to FROM-clause entry for table \"{qualifier}\""
+        ));
+    }
+    Error::SqlParse(format!("table or alias '{}' not in FROM scope", qualifier))
 }
 
 /// Resolve `qualifier.name` against THIS scope's tables only. `Ok(Some(idx))` on
 /// a hit, `Ok(None)` when the qualifier names no local relation, `Err` when the
-/// qualifier IS local but lacks the column. Alias matches take precedence over
-/// table-name matches (standard SQL scoping).
+/// qualifier IS local but lacks the column.
 fn local_column_index_qualified(
     scope: &Scope,
     qualifier: &str,
     name: &str,
 ) -> Result<Option<usize>> {
     for t in &scope.tables {
-        let matches_qualifier = t.alias.as_deref() == Some(qualifier) || t.table_name == qualifier;
+        // Postgres: a table with an alias is reachable only by its alias; its
+        // own name then names nothing here (an outer scope may still hold it).
+        let matches_qualifier = t.alias.as_deref().unwrap_or(&t.table_name) == qualifier;
         if matches_qualifier {
             let local = t
                 .schema
@@ -2755,10 +2787,7 @@ fn resolve_ref_qualified(scope: &Scope, qualifier: &str, name: &str) -> Result<E
         .iter()
         .any(|c| c.qualifier == qualifier)
     {
-        return Err(Error::SqlParse(format!(
-            "table or alias '{}' not in FROM scope",
-            qualifier
-        )));
+        return Err(qualifier_not_in_scope(scope, qualifier));
     }
     let display = format!("{}.{}", qualifier, name);
     let matches: Vec<&OuterColumn> = scope
@@ -2844,7 +2873,7 @@ fn bind_select_items<E: StorageEngine>(
     scope: &Scope,
     items: &[ast::SelectItem],
     group_cols: &[usize],
-    binder: &Binder<E>,
+    ctx: &mut SubqueryCtx<E>,
 ) -> Result<BoundSelectItems> {
     // Single Wildcard → SELECT * (columns keep their catalog names, so no
     // aliases to capture).
@@ -2903,9 +2932,9 @@ fn bind_select_items<E: StorageEngine>(
 
     let aggregated = !group_cols.is_empty() || exprs.iter().any(|e| expr_contains_aggregate(e));
     let (projection, aggregates, select_list) = if aggregated {
-        bind_select_items_grouped(scope, &exprs, group_cols, binder)?
+        bind_select_items_grouped(scope, &exprs, group_cols, ctx)?
     } else {
-        bind_select_items_ungrouped(scope, &exprs, binder)?
+        bind_select_items_ungrouped(scope, &exprs, ctx)?
     };
     Ok((projection, aggregates, select_list, aliases))
 }
@@ -2919,11 +2948,11 @@ fn bind_select_items<E: StorageEngine>(
 fn bind_select_items_ungrouped<E: StorageEngine>(
     scope: &Scope,
     exprs: &[&AstExpr],
-    binder: &Binder<E>,
+    ctx: &mut SubqueryCtx<E>,
 ) -> Result<(Vec<usize>, Vec<AggregateSpec>, Vec<Expression>)> {
     let bound: Vec<Expression> = exprs
         .iter()
-        .map(|e| bind_expression(scope, (*e).clone(), binder))
+        .map(|e| bind_expression(scope, (*e).clone(), ctx))
         .collect::<Result<Vec<_>>>()?;
     if bound.iter().all(|e| matches!(e, Expression::Column(_))) {
         let projection = bound
@@ -2954,7 +2983,7 @@ fn bind_select_items_grouped<E: StorageEngine>(
     scope: &Scope,
     exprs: &[&AstExpr],
     group_cols: &[usize],
-    binder: &Binder<E>,
+    ctx: &mut SubqueryCtx<E>,
 ) -> Result<(Vec<usize>, Vec<AggregateSpec>, Vec<Expression>)> {
     // Pass 1: group keys = the top-level bare-column items, deduped, then the
     // GROUP BY columns the SELECT list does not show (the display drops them).
@@ -2980,7 +3009,7 @@ fn bind_select_items_grouped<E: StorageEngine>(
             e,
             &projection,
             &mut aggregates,
-            binder,
+            ctx,
         )?);
     }
     if select_list.len() == projection.len() + aggregates.len()
@@ -3038,12 +3067,12 @@ fn bind_output_expr<E: StorageEngine>(
     e: &AstExpr,
     projection: &[usize],
     aggregates: &mut Vec<AggregateSpec>,
-    binder: &Binder<E>,
+    ctx: &mut SubqueryCtx<E>,
 ) -> Result<Expression> {
     if let Some((name, args)) = scalar_call_parts(e)? {
         let bound = args
             .iter()
-            .map(|a| bind_output_expr(scope, a, projection, aggregates, binder))
+            .map(|a| bind_output_expr(scope, a, projection, aggregates, ctx))
             .collect::<Result<Vec<_>>>()?;
         // The output row is the group keys, then the aggregates.
         let input_types = scope_column_types(scope);
@@ -3056,7 +3085,7 @@ fn bind_output_expr<E: StorageEngine>(
     }
     match e {
         AstExpr::Function(func) => {
-            let spec = bind_aggregate_function(scope, func, binder)?;
+            let spec = bind_aggregate_function(scope, func, ctx.binder)?;
             let pos = match aggregates.iter().position(|a| *a == spec) {
                 Some(pos) => pos,
                 None => {
@@ -3081,16 +3110,13 @@ fn bind_output_expr<E: StorageEngine>(
         // A boolean form over keys and aggregates: the HAVING binder resolves
         // operands into the aggregate output row.
         form if is_boolean_form(form) => {
-            let mut ctx = SubqueryCtx::new(binder, 0);
-            let pred =
-                bind_having_predicate(scope, form.clone(), projection, aggregates, &mut ctx)?;
-            reject_unsupported_subqueries(&ctx, "a boolean-valued expression")?;
+            let pred = bind_having_predicate(scope, form.clone(), projection, aggregates, ctx)?;
             Ok(Expression::Predicate(Box::new(pred)))
         }
         AstExpr::BinaryOp { left, op, right } => {
             let arith_op = map_arith_op(op)?;
-            let l = bind_output_expr(scope, left, projection, aggregates, binder)?;
-            let r = bind_output_expr(scope, right, projection, aggregates, binder)?;
+            let l = bind_output_expr(scope, left, projection, aggregates, ctx)?;
+            let r = bind_output_expr(scope, right, projection, aggregates, ctx)?;
             // The same literal alignment as the plain binder, over the types of
             // the output row. `align_target` leaves Mul and Div on a Decimal
             // alone, so TPC-H Q14's `100.00 * SUM(x) / SUM(y)` is unchanged.
@@ -3113,7 +3139,7 @@ fn bind_output_expr<E: StorageEngine>(
                 AstValue::Number(format!("-{}", n), false),
             )?)),
             other => {
-                let inner = bind_output_expr(scope, other, projection, aggregates, binder)?;
+                let inner = bind_output_expr(scope, other, projection, aggregates, ctx)?;
                 negate(&output_row_types(scope, projection, aggregates), inner)
             }
         },
@@ -3121,7 +3147,7 @@ fn bind_output_expr<E: StorageEngine>(
         AstExpr::Value(ast::ValueWithSpan {
             value: AstValue::Placeholder(_),
             ..
-        }) => bind_expression(scope, e.clone(), binder),
+        }) => bind_expression(scope, e.clone(), ctx),
         AstExpr::Value(v) => Ok(Expression::Literal(ast_value_to_value_unconstrained(
             v.value.clone(),
         )?)),
@@ -3133,7 +3159,7 @@ fn bind_output_expr<E: StorageEngine>(
         } => {
             let to = cast_target_type(kind, data_type, format.is_some())?;
             let input = cast_input_literal(
-                bind_output_expr(scope, expr, projection, aggregates, binder)?,
+                bind_output_expr(scope, expr, projection, aggregates, ctx)?,
                 &to,
             );
             // The output row is the group keys, then the aggregates; type it so
@@ -3159,7 +3185,19 @@ fn bind_output_expr<E: StorageEngine>(
                 input: Box::new(input),
             })
         }
-        AstExpr::Nested(inner) => bind_output_expr(scope, inner, projection, aggregates, binder),
+        AstExpr::Nested(inner) => bind_output_expr(scope, inner, projection, aggregates, ctx),
+        // An uncorrelated scalar subquery is a statement constant, legal over
+        // the aggregate output row. A correlated one would read the outer row
+        // from that row's coordinates, which hold keys and aggregates only.
+        AstExpr::Subquery(q) => {
+            let value = bind_scalar_subquery_value(scope, (**q).clone(), ctx)?;
+            if expr_contains_correlated(&value) {
+                return Err(refused(
+                    "a correlated subquery in an aggregated SELECT list",
+                ));
+            }
+            Ok(value)
+        }
         other => Err(Error::SqlParse(format!(
             "binder: SELECT item shape unsupported: {:?}",
             other
@@ -3409,7 +3447,7 @@ fn bind_having_operand<E: StorageEngine>(
         AstExpr::Value(ast::ValueWithSpan {
             value: AstValue::Placeholder(_),
             ..
-        }) => bind_expression(scope, e, ctx.binder),
+        }) => bind_expression(scope, e, ctx),
         AstExpr::Value(v) => Ok(Expression::Literal(ast_value_to_value_unconstrained(
             v.value,
         )?)),
@@ -3435,7 +3473,7 @@ fn bind_having_operand<E: StorageEngine>(
                 scope, &e, projection, aggregates, ctx.binder,
             )?))
         }
-        other => bind_output_expr(scope, &other, projection, aggregates, ctx.binder),
+        other => bind_output_expr(scope, &other, projection, aggregates, ctx),
     }
 }
 
@@ -3513,7 +3551,7 @@ fn bind_aggregate_function<E: StorageEngine>(
                     "{name} takes exactly one boolean argument"
                 )));
             };
-            let arg = bind_expression(scope, e.clone(), binder)?;
+            let arg = bind_plain_expression(scope, e.clone(), binder, "an aggregate argument")?;
             Ok(if name == "BOOL_AND" {
                 AggregateSpec::BoolAnd(arg)
             } else {
@@ -3534,7 +3572,8 @@ fn bind_aggregate_function<E: StorageEngine>(
                     Ok(AggregateSpec::CountStar)
                 }
                 ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
-                    let arg = bind_expression(scope, e.clone(), binder)?;
+                    let arg =
+                        bind_plain_expression(scope, e.clone(), binder, "an aggregate argument")?;
                     Ok(AggregateSpec::Count { arg, distinct })
                 }
                 other => Err(Error::SqlParse(format!(
@@ -3558,7 +3597,7 @@ fn bind_aggregate_function<E: StorageEngine>(
             }
             let arg = match &args[0] {
                 ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
-                    bind_expression(scope, e.clone(), binder)?
+                    bind_plain_expression(scope, e.clone(), binder, "an aggregate argument")?
                 }
                 other => {
                     return Err(Error::SqlParse(format!(
@@ -3622,12 +3661,20 @@ fn bind_string_agg<E: StorageEngine>(
             } else {
                 OrderDir::Asc
             };
-            order_by.push((bind_expression(scope, key.expr.clone(), binder)?, dir));
+            order_by.push((
+                bind_plain_expression(scope, key.expr.clone(), binder, "an aggregate argument")?,
+                dir,
+            ));
         }
     }
     Ok(AggregateSpec::StringAgg {
-        arg: bind_expression(scope, value.clone(), binder)?,
-        delimiter: bind_expression(scope, delimiter.clone(), binder)?,
+        arg: bind_plain_expression(scope, value.clone(), binder, "an aggregate argument")?,
+        delimiter: bind_plain_expression(
+            scope,
+            delimiter.clone(),
+            binder,
+            "an aggregate argument",
+        )?,
         order_by,
     })
 }
@@ -3708,7 +3755,7 @@ fn insert_value_expr<E: StorageEngine>(
         correlated_columns: Vec::new(),
         outer_refs: RefCell::new(Vec::new()),
     };
-    let bound = bind_expression(&scope, e, binder)?;
+    let bound = bind_plain_expression(&scope, e, binder, "an INSERT VALUES item")?;
     assign_to_column(&[], bound, *target_ty)
 }
 
@@ -4044,12 +4091,12 @@ fn is_boolean_form(e: &AstExpr) -> bool {
 fn bind_expression<E: StorageEngine>(
     scope: &Scope,
     e: AstExpr,
-    binder: &Binder<E>,
+    ctx: &mut SubqueryCtx<E>,
 ) -> Result<Expression> {
     if let Some((name, args)) = scalar_call_parts(&e)? {
         let bound = args
             .into_iter()
-            .map(|a| bind_expression(scope, a, binder))
+            .map(|a| bind_expression(scope, a, ctx))
             .collect::<Result<Vec<_>>>()?;
         return bind_call(&name, bound, &scope_column_types(scope));
     }
@@ -4060,12 +4107,11 @@ fn bind_expression<E: StorageEngine>(
         return Ok(Expression::Literal(Value::Date(days)));
     }
     // A comparison / AND / OR / NOT / IS [NOT] NULL / BETWEEN / IN-list / LIKE
-    // in value position: bind it with the predicate binder and wrap it, so the
-    // one predicate evaluator (3VL) gives the value.
+    // / [NOT] IN (subquery) / [NOT] EXISTS in value position: bind it with the
+    // predicate binder and wrap it, so the one predicate evaluator (3VL) gives
+    // the value. Its subqueries land in the statement's collector.
     if is_boolean_form(&e) {
-        let mut ctx = SubqueryCtx::new(binder, 0);
-        let pred = bind_predicate(scope, e, &mut ctx)?;
-        reject_unsupported_subqueries(&ctx, "a boolean-valued expression")?;
+        let pred = bind_predicate(scope, e, ctx)?;
         return Ok(Expression::Predicate(Box::new(pred)));
     }
     match e {
@@ -4095,7 +4141,7 @@ fn bind_expression<E: StorageEngine>(
                         "parameter placeholders are 1-based ($1, $2, …)".into(),
                     ));
                 }
-                match binder.param_value(n) {
+                match ctx.binder.param_value(n) {
                     // A known value is the literal it would be if written in.
                     // An int8 that fits int4 cannot be written as a literal
                     // (it would read as int4), so it is the typed bigint
@@ -4145,7 +4191,7 @@ fn bind_expression<E: StorageEngine>(
                 )?))
             }
             other => {
-                let inner = bind_expression(scope, other, binder)?;
+                let inner = bind_expression(scope, other, ctx)?;
                 negate(&scope_column_types(scope), inner)
             }
         },
@@ -4169,8 +4215,8 @@ fn bind_expression<E: StorageEngine>(
         }
         AstExpr::BinaryOp { left, op, right } => {
             let arith_op = map_arith_op(&op)?;
-            let l = bind_expression(scope, *left, binder)?;
-            let r = bind_expression(scope, *right, binder)?;
+            let l = bind_expression(scope, *left, ctx)?;
+            let r = bind_expression(scope, *right, ctx)?;
             // Align an integer literal to the other operand's numeric type
             // so the arithmetic is well-typed under eval_binary_op (which
             // otherwise resolves the mismatch to NULL).
@@ -4185,7 +4231,7 @@ fn bind_expression<E: StorageEngine>(
             // Only YEAR and EPOCH are supported; other fields are a loud,
             // named refusal.
             if field == ast::DateTimeField::Epoch {
-                let arg = bind_expression(scope, *expr, binder)?;
+                let arg = bind_expression(scope, *expr, ctx)?;
                 return bind_call("?extract_epoch", vec![arg], &scope_column_types(scope));
             }
             if !matches!(field, ast::DateTimeField::Year) {
@@ -4193,7 +4239,7 @@ fn bind_expression<E: StorageEngine>(
                     "binder: EXTRACT({field}) not supported (only YEAR and EPOCH)"
                 )));
             }
-            let arg = bind_expression(scope, *expr, binder)?;
+            let arg = bind_expression(scope, *expr, ctx)?;
             // Bind-time typing: EXTRACT(YEAR FROM …) is defined only over a
             // DATE argument. Refuse anything else here rather than let the
             // runtime silently return NULL.
@@ -4240,7 +4286,7 @@ fn bind_expression<E: StorageEngine>(
                     ))
                 }
             };
-            let input = bind_expression(scope, *expr, binder)?;
+            let input = bind_expression(scope, *expr, ctx)?;
             // Bind-time typing: SUBSTRING is defined only over a string input.
             // Refuse anything else here rather than let the runtime silently
             // return NULL for every row.
@@ -4264,7 +4310,7 @@ fn bind_expression<E: StorageEngine>(
             format,
         } => {
             let to = cast_target_type(&kind, &data_type, format.is_some())?;
-            let input = cast_input_literal(bind_expression(scope, *expr, binder)?, &to);
+            let input = cast_input_literal(bind_expression(scope, *expr, ctx)?, &to);
             check_cast_source(&input, &scope_column_types(scope), &to)?;
             Ok(Expression::Cast {
                 input: Box::new(input),
@@ -4275,8 +4321,11 @@ fn bind_expression<E: StorageEngine>(
             operand,
             conditions,
             else_result,
-        } => bind_case(scope, operand, conditions, else_result, binder),
-        AstExpr::Nested(inner) => bind_expression(scope, *inner, binder),
+        } => bind_case(scope, operand, conditions, else_result, ctx),
+        AstExpr::Nested(inner) => bind_expression(scope, *inner, ctx),
+        // A scalar subquery anywhere a value binds (`x + (SELECT ...)`, a SET
+        // value, a CASE branch).
+        AstExpr::Subquery(q) => bind_scalar_subquery_value(scope, *q, ctx),
         other => Err(Error::SqlParse(format!(
             "binder: expression shape unsupported: {:?}",
             other
@@ -4607,7 +4656,7 @@ fn bind_case<E: StorageEngine>(
     operand: Option<Box<AstExpr>>,
     conditions: Vec<ast::CaseWhen>,
     else_result: Option<Box<AstExpr>>,
-    binder: &Binder<E>,
+    ctx: &mut SubqueryCtx<E>,
 ) -> Result<Expression> {
     if operand.is_some() {
         return Err(Error::SqlParse(
@@ -4622,18 +4671,14 @@ fn bind_case<E: StorageEngine>(
         result,
     } in conditions
     {
-        // A CASE branch predicate cannot carry a subquery (the compiled CASE
-        // closure has no set to capture) — bind through a local ctx that
-        // rejects one loudly rather than dropping it into an unmaterialized
-        // slot.
-        let mut cond_ctx = SubqueryCtx::new(binder, 0);
-        let pred = bind_predicate(scope, cond, &mut cond_ctx)?;
-        reject_unsupported_subqueries(&cond_ctx, "a CASE branch condition")?;
-        let expr = bind_expression(scope, result, binder)?;
+        // A branch condition or result may hold a subquery (`CASE WHEN EXISTS
+        // (...)`); it lands in the statement's collector like any other.
+        let pred = bind_predicate(scope, cond, ctx)?;
+        let expr = bind_expression(scope, result, ctx)?;
         branches.push((pred, expr));
     }
     let mut else_expr = match else_result {
-        Some(e) => Some(Box::new(bind_expression(scope, *e, binder)?)),
+        Some(e) => Some(Box::new(bind_expression(scope, *e, ctx)?)),
         None => None,
     };
     coerce_case_literal_branches(scope, &mut branches, &mut else_expr);
@@ -5167,7 +5212,7 @@ fn bind_predicate<E: StorageEngine>(
             subquery,
             negated,
         } => {
-            let probe = bind_expression(scope, *expr, ctx.binder)?;
+            let probe = bind_expression(scope, *expr, ctx)?;
             let plan = ctx.binder.bind_in_subquery(*subquery, scope, ctx.depth)?;
             let slot = ctx.in_subqueries.len();
             ctx.in_subqueries.push(plan);
@@ -5291,7 +5336,7 @@ fn bind_predicate<E: StorageEngine>(
             expr,
             pattern,
             escape_char,
-        } => bind_like(scope, negated, *expr, *pattern, escape_char, ctx.binder),
+        } => bind_like(scope, negated, *expr, *pattern, escape_char, ctx),
         AstExpr::Like { any: true, .. } => Err(refused("LIKE ANY")),
         // ILIKE (case-insensitive) has different matching semantics we don't
         // implement — a loud, named refusal rather than a silent LIKE.
@@ -5300,11 +5345,9 @@ fn bind_predicate<E: StorageEngine>(
         )),
         // IS NULL / IS NOT NULL over any expression. The predicate is total
         // (never UNKNOWN), so IS NOT NULL is a plain NOT wrap.
-        AstExpr::IsNull(inner) => Ok(Predicate::IsNull(bind_expression(
-            scope, *inner, ctx.binder,
-        )?)),
+        AstExpr::IsNull(inner) => Ok(Predicate::IsNull(bind_expression(scope, *inner, ctx)?)),
         AstExpr::IsNotNull(inner) => Ok(Predicate::Not(Box::new(Predicate::IsNull(
-            bind_expression(scope, *inner, ctx.binder)?,
+            bind_expression(scope, *inner, ctx)?,
         )))),
         AstExpr::Nested(inner) => bind_predicate(scope, *inner, ctx),
         other => Err(Error::SqlParse(format!(
@@ -5333,6 +5376,21 @@ fn reject_unsupported_subqueries<E: StorageEngine>(
             position
         )))
     }
+}
+
+/// Bind `e` in a position whose IR has no place for a subquery's plan (an
+/// aggregate argument, an INSERT VALUES item, a table function argument): a
+/// subquery there is a named refusal.
+fn bind_plain_expression<E: StorageEngine>(
+    scope: &Scope,
+    e: AstExpr,
+    binder: &Binder<E>,
+    position: &str,
+) -> Result<Expression> {
+    let mut ctx = SubqueryCtx::new(binder, 0);
+    let bound = bind_expression(scope, e, &mut ctx)?;
+    reject_unsupported_subqueries(&ctx, position)?;
+    Ok(bound)
 }
 
 /// A CORRELATED subquery's inner template is re-planned + executed PER OUTER ROW
@@ -5506,25 +5564,62 @@ fn bind_compare_operand<E: StorageEngine>(
     ctx: &mut SubqueryCtx<E>,
 ) -> Result<Expression> {
     match e {
-        AstExpr::Subquery(q) => {
-            let bound = ctx.binder.bind_scalar_subquery(*q, scope, ctx.depth)?;
-            if bound.outer_cols.is_empty() {
-                let slot = ctx.scalar_subqueries.len();
-                ctx.scalar_subqueries.push(bound.plan);
-                Ok(Expression::SubqueryResult(slot))
-            } else {
-                reject_nested_subqueries_in_correlated(&bound.plan)?;
-                let slot = ctx.correlated_subqueries.len();
-                ctx.correlated_subqueries.push(bound.plan);
-                Ok(Expression::CorrelatedScalar {
-                    subquery: slot,
-                    outer_cols: bound.outer_cols,
-                })
-            }
-        }
+        AstExpr::Subquery(q) => Ok(collect_scalar_subquery(scope, *q, ctx)?.0),
         AstExpr::Nested(inner) => bind_compare_operand(scope, *inner, ctx),
-        other => bind_expression(scope, other, ctx.binder),
+        other => bind_expression(scope, other, ctx),
     }
+}
+
+/// Bind a scalar subquery into `ctx`'s lists: an uncorrelated one becomes a
+/// `SubqueryResult` slot (resolved once per statement), a correlated one a
+/// `CorrelatedScalar` (re-run per outer row). Returns the placeholder and the
+/// subquery's output column type.
+fn collect_scalar_subquery<E: StorageEngine>(
+    scope: &Scope,
+    q: Query,
+    ctx: &mut SubqueryCtx<E>,
+) -> Result<(Expression, ColumnType)> {
+    let bound = ctx.binder.bind_scalar_subquery(q, scope, ctx.depth)?;
+    let columns = bound.derived_columns()?;
+    assert_eq!(columns.len(), 1, "bind_scalar_subquery checked the arity");
+    let ty = columns[0].ty;
+    if bound.outer_cols.is_empty() {
+        let slot = ctx.scalar_subqueries.len();
+        ctx.scalar_subqueries.push(bound.plan);
+        return Ok((Expression::SubqueryResult(slot), ty));
+    }
+    reject_nested_subqueries_in_correlated(&bound.plan)?;
+    let slot = ctx.correlated_subqueries.len();
+    ctx.correlated_subqueries.push(bound.plan);
+    let placeholder = Expression::CorrelatedScalar {
+        subquery: slot,
+        outer_cols: bound.outer_cols,
+    };
+    Ok((placeholder, ty))
+}
+
+/// A scalar subquery in value position (inside arithmetic, a function, a CASE
+/// branch, a SELECT item, an UPDATE SET). The placeholder is wrapped in a
+/// `Cast` to the subquery's output type, so the expression around it types at
+/// bind time like one over a column (`int4_col + (SELECT int8 ...)` promotes),
+/// and the `Compute` output schema can be inferred. A text result casts to the
+/// widest `varchar`, so the cast never cuts a value. The direct compare operand
+/// (`bind_compare_operand`) keeps the bare placeholder: its EXPLAIN shapes and
+/// index lowering are pinned.
+fn bind_scalar_subquery_value<E: StorageEngine>(
+    scope: &Scope,
+    q: Query,
+    ctx: &mut SubqueryCtx<E>,
+) -> Result<Expression> {
+    let (placeholder, ty) = collect_scalar_subquery(scope, q, ctx)?;
+    let to = match ty {
+        ColumnType::Varchar(_) => ColumnType::Varchar(u16::MAX),
+        other => other,
+    };
+    Ok(Expression::Cast {
+        input: Box::new(placeholder),
+        to,
+    })
 }
 
 /// Wrap `pred` in `Not` when `negated` — the shared tail of BETWEEN, IN,
@@ -5546,7 +5641,7 @@ fn bind_like<E: StorageEngine>(
     expr: AstExpr,
     pattern: AstExpr,
     escape_char: Option<String>,
-    binder: &Binder<E>,
+    ctx: &mut SubqueryCtx<E>,
 ) -> Result<Predicate> {
     if escape_char.is_some() {
         return Err(Error::SqlParse(
@@ -5564,7 +5659,7 @@ fn bind_like<E: StorageEngine>(
             )))
         }
     };
-    let operand = bind_expression(scope, expr, binder)?;
+    let operand = bind_expression(scope, expr, ctx)?;
     // The operand must be a string; refuse anything else at bind time rather
     // than let a non-string silently evaluate to UNKNOWN every row.
     match operand.column_type(&scope_column_types(scope)) {
@@ -6948,7 +7043,7 @@ mod tests {
         let (binder, _dir) = binder_with_warehouse();
         let plan = bind_first(&binder, "DELETE FROM warehouse WHERE w_id = 99");
         match plan {
-            LogicalPlan::Delete { table, filter } => {
+            LogicalPlan::Delete { table, filter, .. } => {
                 assert_eq!(table, "warehouse");
                 assert!(filter.is_some());
             }

@@ -114,6 +114,7 @@ mod slt;
 mod sort_operator_test;
 mod sql_e2e_test;
 mod stats_persistence_test;
+mod subquery_expr_test;
 mod table_function_test;
 mod torn_page_recovery_test;
 mod tpcc_transactions_test;

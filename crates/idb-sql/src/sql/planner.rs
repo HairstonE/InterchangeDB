@@ -292,15 +292,21 @@ where
         LogicalPlan::InsertSelect { .. } => Err(crate::common::Error::SqlParse(
             "EXPLAIN of INSERT ... SELECT is not supported".into(),
         )),
+        // The subquery lists are the session's, as for `Select`.
         LogicalPlan::Update {
             table,
             set_clauses,
             filter,
+            subqueries: _,
         } => {
             let physop = plan_update(table, set_clauses, filter, catalog)?;
             Ok(PhysicalPlan::Query(physop))
         }
-        LogicalPlan::Delete { table, filter } => {
+        LogicalPlan::Delete {
+            table,
+            filter,
+            subqueries: _,
+        } => {
             let physop = plan_delete(table, filter, catalog)?;
             Ok(PhysicalPlan::Query(physop))
         }
@@ -1789,7 +1795,16 @@ fn subquery_plans_of(logical: &LogicalPlan) -> Vec<(Option<String>, LogicalPlan)
             }
             plans
         }
-        _ => Vec::new(),
+        // An UPDATE / DELETE's own subqueries (it has no derived tables).
+        other => match other.subquery_lists() {
+            Some((scalar, in_sets, correlated)) => scalar
+                .iter()
+                .chain(in_sets)
+                .chain(correlated)
+                .map(|plan| (None, plan.clone()))
+                .collect(),
+            None => Vec::new(),
+        },
     }
 }
 

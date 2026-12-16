@@ -115,7 +115,8 @@ pub enum Expression {
     /// per-row evaluator; the compiled compare reduces its rows to a single
     /// value (0 → NULL, 1 → the value, >1 → a loud runtime fault). Supported
     /// only as a DIRECT compare operand (like the uncorrelated `SubqueryResult`
-    /// — see `bind_compare_operand`). Appended LAST for bincode stability.
+    /// — see `bind_compare_operand`) or, anywhere else an expression binds,
+    /// under a `Cast` to its output type. Appended LAST for bincode stability.
     CorrelatedScalar {
         subquery: usize,
         outer_cols: Vec<usize>,
@@ -153,8 +154,9 @@ pub enum Expression {
     /// A boolean-valued expression used as a VALUE (`SELECT a > 1`,
     /// `bool_and(k > 1)`, `CAST(a > 1 AS INT)`): the wrapped predicate is
     /// evaluated by the one predicate evaluator (`compile_3vl`), TRUE and
-    /// FALSE become `Value::Boolean`, UNKNOWN becomes `Value::Null`. Holds no
-    /// subquery form (the binder refuses one). Appended LAST for bincode
+    /// FALSE become `Value::Boolean`, UNKNOWN becomes `Value::Null`. May hold
+    /// an IN / EXISTS subquery form (`SELECT EXISTS (...)`), compiled through
+    /// `Expression::compile_value`. Appended LAST for bincode
     /// discriminant stability.
     Predicate(Box<Predicate>),
     /// A parameter beside an operand of type `to` (`amount = $1`, `a + $1`, an
@@ -316,6 +318,12 @@ fn record_correlated_fault(fault: &CorrelatedFault, err: Error) {
     }
 }
 
+/// Postgres' wording for a scalar subquery that yields more than one row
+/// (SQLSTATE 21000, cardinality violation). Shared by the session's
+/// uncorrelated path and the per-row correlated path, so both fail alike.
+pub const MORE_THAN_ONE_ROW: &str =
+    "more than one row returned by a subquery used as an expression";
+
 /// Reduce a correlated scalar subquery's rows to one `Value`: 0 rows → NULL,
 /// 1 row → its sole column value, >1 → a loud error (the binder guarantees
 /// exactly one output column). Mirrors the session's uncorrelated
@@ -331,50 +339,8 @@ fn reduce_correlated_scalar(rows: Vec<Tuple>) -> Result<Value> {
             .next()
             .unwrap_or(Value::Null)),
         n => Err(Error::SqlParse(format!(
-            "correlated scalar subquery returned {} rows (expected at most 1)",
-            n
+            "{MORE_THAN_ONE_ROW} (correlated scalar subquery returned {n} rows)"
         ))),
-    }
-}
-
-/// Compile one comparison operand (H4c): a `CorrelatedScalar` becomes an
-/// evaluator-driven closure that, per outer row, extracts its `outer_cols`,
-/// runs the subquery, and reduces to a scalar (faults recorded, NULL returned);
-/// anything else compiles plainly. Correlated scalars are supported only as a
-/// DIRECT operand — one buried in arithmetic falls to `Expression::compile`'s
-/// loud `debug_assert` (the same direct-operand rule the uncorrelated
-/// `SubqueryResult` follows).
-fn compile_operand(
-    expr: Expression,
-    correlated: &[CorrelatedEvaluator],
-    fault: &CorrelatedFault,
-) -> ExpressionFn {
-    match expr {
-        Expression::CorrelatedScalar {
-            subquery,
-            outer_cols,
-        } => {
-            // Binder invariant: every CorrelatedScalar slot has an evaluator.
-            // A miss is a programmer error — crash at build time (the exact
-            // analog of CorrelatedExists' rule), never silently NULL rows.
-            let eval = correlated.get(subquery).cloned().unwrap_or_else(|| {
-                unreachable!("CorrelatedScalar slot {} has no evaluator", subquery)
-            });
-            let fault = fault.clone();
-            Box::new(move |t| {
-                // Extract the outer row's values at the correlated columns,
-                // positionally aligned with the template's `OuterRef(k)`.
-                let values: Vec<Value> = outer_cols.iter().map(|&c| t[c].clone()).collect();
-                match eval(&values).and_then(reduce_correlated_scalar) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        record_correlated_fault(&fault, e);
-                        Value::Null
-                    }
-                }
-            })
-        }
-        other => other.compile(),
     }
 }
 
@@ -385,8 +351,52 @@ fn compile_operand(
 impl Expression {
     /// Consume this expression, returning a closure that evaluates it
     /// against an input tuple. Boxing happens here so call sites pass a
-    /// uniform type to operators.
+    /// uniform type to operators. No subquery sets or correlated evaluators:
+    /// an expression carrying an `InSubquery` or a correlated form must go
+    /// through `compile_value` (or a predicate's `compile_correlated`).
     pub fn compile(self) -> Box<dyn Fn(&Tuple) -> Value + Send> {
+        self.compile_with(&[], &[], &new_correlated_fault())
+    }
+
+    /// Compile a value-position expression (a `Compute` column, an UPDATE SET)
+    /// with the statement's materialized `InSubquery` sets and correlated
+    /// evaluators, so an `IN` / `EXISTS` / scalar subquery anywhere inside it
+    /// evaluates. A correlated fault (an inner execution error, a scalar
+    /// returning more than one row) is forwarded to the cast fault channel,
+    /// which every execution model and every DML write phase already raises:
+    /// the operators need no fault cell of their own.
+    pub fn compile_value(
+        self,
+        subqueries: &[InSubquerySet],
+        correlated: &[CorrelatedEvaluator],
+    ) -> ExpressionFn {
+        if correlated.is_empty() || !expr_contains_correlated(&self) {
+            return self.compile_with(subqueries, &[], &new_correlated_fault());
+        }
+        let fault = new_correlated_fault();
+        let f = self.compile_with(subqueries, correlated, &fault);
+        Box::new(move |t| {
+            let value = f(t);
+            if let Some(err) = fault.lock().take() {
+                record_cast_fault(err);
+            }
+            value
+        })
+    }
+
+    /// The one expression compiler. `subqueries` are the statement's
+    /// materialized `InSubquery` sets, `correlated` its per-row correlated
+    /// evaluators, `fault` the cell a correlated evaluation records into (all
+    /// empty / unused for a plain expression). Every nested expression and
+    /// predicate compiles with the same three, so a subquery form is legal at
+    /// any depth.
+    fn compile_with(
+        self,
+        subqueries: &[InSubquerySet],
+        correlated: &[CorrelatedEvaluator],
+        fault: &CorrelatedFault,
+    ) -> ExpressionFn {
+        let sub = |e: Expression| e.compile_with(subqueries, correlated, fault);
         match self {
             Expression::Literal(v) => Box::new(move |_t| v.clone()),
             Expression::Column(i) => Box::new(move |t| t[i].clone()),
@@ -414,7 +424,7 @@ impl Expression {
                 // Binder-established invariant: the correlated evaluator's
                 // `substitute_outer_refs` replaces every `OuterRef(k)` with a
                 // `Literal` before an inner template is planned + compiled.
-                // Reaching plain compile means an `OuterRef` leaked into a
+                // Reaching compile means an `OuterRef` leaked into a
                 // non-correlated plan — corruption, not user input. Crash rather
                 // than silently NULL every row in release (CLAUDE.md: crash on
                 // corruption).
@@ -423,24 +433,38 @@ impl Expression {
                      substitute_outer_refs must run on every inner template before compilation"
                 )
             }
-            Expression::CorrelatedScalar { subquery, .. } => {
-                // Binder-established invariant: a `CorrelatedScalar` is supported
-                // ONLY as a direct compare operand (`compile_operand` handles it
-                // with the per-row evaluator + fault cell). Reaching plain compile
-                // means the binder admitted one buried in arithmetic — corruption.
-                // Crash rather than silently NULL every row in release.
-                unreachable!(
-                    "CorrelatedScalar(subquery {subquery}) reached Expression::compile() — \
-                     a correlated scalar is only valid as a direct compare operand"
-                )
+            Expression::CorrelatedScalar {
+                subquery,
+                outer_cols,
+            } => {
+                // Binder invariant: every CorrelatedScalar slot has an evaluator
+                // threaded wherever it is compiled. A miss is a programmer error
+                // — crash at build time (the exact analog of CorrelatedExists'
+                // rule), never silently NULL rows.
+                let eval = correlated.get(subquery).cloned().unwrap_or_else(|| {
+                    unreachable!("CorrelatedScalar slot {} has no evaluator", subquery)
+                });
+                let fault = fault.clone();
+                Box::new(move |t| {
+                    // Extract the outer row's values at the correlated columns,
+                    // positionally aligned with the template's `OuterRef(k)`.
+                    let values: Vec<Value> = outer_cols.iter().map(|&c| t[c].clone()).collect();
+                    match eval(&values).and_then(reduce_correlated_scalar) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            record_correlated_fault(&fault, e);
+                            Value::Null
+                        }
+                    }
+                })
             }
             Expression::BinaryOp { op, left, right } => {
-                let l = left.compile();
-                let r = right.compile();
+                let l = sub(*left);
+                let r = sub(*right);
                 Box::new(move |t| eval_binary_op(op, l(t), r(t)))
             }
             Expression::ExtractYear(arg) => {
-                let a = arg.compile();
+                let a = sub(*arg);
                 Box::new(move |t| match a(t) {
                     Value::Date(days) => Value::Int32(crate::types::civil::ymd_from_days(days).0),
                     // NULL in, NULL out.
@@ -455,7 +479,7 @@ impl Expression {
                 start,
                 length,
             } => {
-                let i = input.compile();
+                let i = sub(*input);
                 Box::new(move |t| match i(t) {
                     // Char and Varchar are one string domain (see `compare_sql`);
                     // the result is always a Varchar (its length is dynamic).
@@ -471,7 +495,7 @@ impl Expression {
                 })
             }
             Expression::Cast { input, to } => {
-                let i = input.compile();
+                let i = sub(*input);
                 Box::new(move |t| match cast_value(i(t), &to) {
                     Ok(v) => v,
                     // The closure is infallible: park the error for
@@ -484,7 +508,7 @@ impl Expression {
             }
             Expression::Function { id, args } => {
                 let def = function::def_of(id);
-                let compiled: Vec<ExpressionFn> = args.into_iter().map(|a| a.compile()).collect();
+                let compiled: Vec<ExpressionFn> = args.into_iter().map(sub).collect();
                 if id == FunctionId::Coalesce {
                     // Lazy, as in Postgres (and CASE): stop at the first
                     // non-NULL, so a later argument that would fail never
@@ -511,8 +535,8 @@ impl Expression {
                 })
             }
             Expression::Predicate(pred) => {
-                // The same subquery-free compile as a CASE condition.
-                let compiled = pred.compile_3vl(&[], &[], &new_correlated_fault());
+                // The one predicate evaluator, with the same subquery context.
+                let compiled = pred.compile_3vl(subqueries, correlated, fault);
                 Box::new(move |t| match compiled(t) {
                     Some(b) => Value::Boolean(b),
                     None => Value::Null,
@@ -527,18 +551,13 @@ impl Expression {
                 // per-row IR walking.
                 let compiled: Vec<(Predicate3VL, ExpressionFn)> = branches
                     .into_iter()
-                    // CASE-branch predicates never carry an `InSubquery` or a
-                    // correlated form in this surface (the binder only emits
-                    // those from a top-level WHERE/HAVING IN/EXISTS/compare), so
-                    // no sets, evaluators, or fault cell are needed here.
+                    // A branch condition or result may hold a subquery form
+                    // (`CASE WHEN EXISTS (...)`): same context throughout.
                     .map(|(pred, result)| {
-                        (
-                            pred.compile_3vl(&[], &[], &new_correlated_fault()),
-                            result.compile(),
-                        )
+                        (pred.compile_3vl(subqueries, correlated, fault), sub(result))
                     })
                     .collect();
-                let else_f = else_expr.map(|e| e.compile());
+                let else_f = else_expr.map(|e| sub(*e));
                 Box::new(move |t| {
                     // First branch whose predicate is TRUE wins; UNKNOWN and
                     // FALSE fall through (SQL searched-CASE semantics).
@@ -1376,10 +1395,9 @@ impl Predicate {
     ) -> Predicate3VL {
         match self {
             Predicate::Compare { op, left, right } => {
-                // Operands may be `CorrelatedScalar` (H4c) — `compile_operand`
-                // handles that leaf, else compiles plainly.
-                let l = compile_operand(left, correlated, fault);
-                let r = compile_operand(right, correlated, fault);
+                // Operands may hold a `CorrelatedScalar` (H4c) at any depth.
+                let l = left.compile_with(subqueries, correlated, fault);
+                let r = right.compile_with(subqueries, correlated, fault);
                 Box::new(move |t| eval_compare(op, &l(t), &r(t)))
             }
             Predicate::And(a, b) => {
@@ -1422,7 +1440,7 @@ impl Predicate {
                 Box::new(move |t| p(t).map(|b| !b))
             }
             Predicate::Like { expr, pattern } => {
-                let e = expr.compile();
+                let e = expr.compile_with(subqueries, correlated, fault);
                 // Compile the glob pattern ONCE into segments; matching is
                 // then a bounded scan per row (no per-row pattern parsing,
                 // no exponential backtracking — see `like_match`).
@@ -1439,7 +1457,7 @@ impl Predicate {
                 })
             }
             Predicate::IsNull(expr) => {
-                let e = expr.compile();
+                let e = expr.compile_with(subqueries, correlated, fault);
                 // ALWAYS Some(bool): IS NULL is the one predicate that turns a
                 // NULL into a definite truth value instead of UNKNOWN.
                 Box::new(move |t| Some(matches!(e(t), Value::Null)))
@@ -1470,7 +1488,7 @@ impl Predicate {
                     }
                     // `[NOT] IN`: NULL-aware 3VL per row (see `eval_in`).
                     Some(e) => {
-                        let e = e.compile();
+                        let e = e.compile_with(subqueries, correlated, fault);
                         Box::new(move |t| eval_in(&e(t), &set, negated))
                     }
                 }

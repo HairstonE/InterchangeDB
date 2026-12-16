@@ -290,6 +290,11 @@ fn slt_correlated() {
 }
 
 #[test]
+fn slt_subquery_expr() {
+    run_slt("subquery_expr.slt");
+}
+
+#[test]
 fn slt_tpch_subquery() {
     run_slt("tpch_subquery.slt");
 }

@@ -132,8 +132,9 @@ where
         }
         PhysOp::Filter { input, predicate } => {
             let child = build_executor(input, engine, catalog)?;
-            // The only operator that can carry an `InSubquery` or a correlated
-            // form. Route per-PREDICATE, not per-statement: a plain predicate
+            // A Filter, a Compute and an Update's SET values can carry an
+            // `InSubquery` or a correlated form (the latter two compile through
+            // `Expression::compile_value`). Route per-PREDICATE, not per-statement: a plain predicate
             // (no correlated form) compiles the faultless plain path even inside
             // a correlated statement, so it never locks the shared fault mutex
             // per row (Q2's several plain per-relation Filters). Only a predicate
@@ -162,7 +163,12 @@ where
         }
         PhysOp::Compute { input, exprs } => {
             let child = build_executor(input, engine, catalog)?;
-            Ok(Box::new(Compute::new(child, exprs.clone())?))
+            Ok(Box::new(Compute::with_subqueries(
+                child,
+                exprs.clone(),
+                subqueries,
+                correlated,
+            )?))
         }
         PhysOp::NestedLoopJoin {
             outer,
@@ -357,7 +363,7 @@ where
             let child = build_executor(input, engine, catalog)?;
             let set_exprs: Vec<SetExpr> = set
                 .iter()
-                .map(|(idx, expr)| (*idx, expr.clone().compile()))
+                .map(|(idx, expr)| (*idx, expr.clone().compile_value(subqueries, correlated)))
                 .collect();
             Ok(Box::new(Update::new(tbl, child, set_exprs)))
         }

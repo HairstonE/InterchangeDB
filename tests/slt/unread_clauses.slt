@@ -50,9 +50,6 @@ UPDATE a SET v = 99 FROM b WHERE a.id = 1
 statement error UPDATE ... RETURNING is not supported
 UPDATE a SET v = 99 WHERE id = 1 RETURNING v
 
-statement error alias on the UPDATE target is not supported
-UPDATE a x SET v = 99 WHERE x.id = 1
-
 # INSERT source: a full query whose clauses were dropped (LIMIT 0 inserted
 # both rows; Postgres inserts none).
 statement error LIMIT on an INSERT source is not supported
@@ -133,9 +130,6 @@ DELETE FROM a USING b WHERE a.id = b.id
 
 statement error DELETE ... RETURNING is not supported
 DELETE FROM a WHERE id = 1 RETURNING v
-
-statement error alias on the DELETE target is not supported
-DELETE FROM a x WHERE x.id = 1
 
 statement error DELETE ... ORDER BY is not supported
 DELETE FROM a WHERE id > 0 ORDER BY id

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::catalog::Schema;
 use crate::common::Result;
 use crate::execution::{Executor, Tuple};
-use crate::sql::ir::expr::Expression;
+use crate::sql::ir::expr::{CorrelatedEvaluator, Expression, InSubquerySet};
 use crate::types::Value;
 
 /// One compiled per-row output-column evaluator (`Expression::compile`'s
@@ -36,8 +36,23 @@ impl Compute {
     /// `build_compute_schema`); an uninferable expression is a bad plan and
     /// errors loudly rather than reaching the per-row loop.
     pub fn new(child: Box<dyn Executor>, exprs: Vec<Expression>) -> Result<Self> {
+        Self::with_subqueries(child, exprs, &[], &[])
+    }
+
+    /// `new`, with the statement's materialized `InSubquery` sets and
+    /// correlated evaluators, for output columns that hold a subquery.
+    pub fn with_subqueries(
+        child: Box<dyn Executor>,
+        exprs: Vec<Expression>,
+        subqueries: &[InSubquerySet],
+        correlated: &[CorrelatedEvaluator],
+    ) -> Result<Self> {
         let schema = Arc::new(build_compute_schema(child.schema(), &exprs)?);
-        let evals = exprs.iter().cloned().map(Expression::compile).collect();
+        let evals = exprs
+            .iter()
+            .cloned()
+            .map(|e| e.compile_value(subqueries, correlated))
+            .collect();
         Ok(Self {
             child,
             exprs,

@@ -39,8 +39,9 @@ use crate::common::{Error, Result};
 use crate::database::Database;
 use crate::execution::{ExecModel, Tuple};
 use crate::sql::binder::Binder;
+use crate::sql::binder::MAX_DERIVED_DEPTH;
 use crate::sql::frontend::parse;
-use crate::sql::ir::expr::Expression;
+use crate::sql::ir::expr::{Expression, MORE_THAN_ONE_ROW};
 use crate::sql::ir::logical::{DerivedTable, LogicalPlan};
 use crate::sql::planner::{PhysicalPlan, Planner};
 use crate::sql::workload_log::WorkloadLog;
@@ -56,6 +57,44 @@ use crate::types::Value;
 /// exceeding it is a returned error, NOT a panic — per the max-bound rule
 /// (see `materialize_in_set`).
 const MAX_IN_SUBQUERY_ROWS: usize = 1 << 20;
+
+thread_local! {
+    /// How many correlated evaluations are running on this thread, one inside
+    /// another (see `CorrelatedDepth`).
+    static CORRELATED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A guard on the nesting of per-row correlated evaluations: each evaluator
+/// call holds one while its inner query plans and runs. WHY a bound: an inner
+/// query that itself evaluated per-row subqueries would recurse once per
+/// level, and the binder's own nesting bound (`MAX_DERIVED_DEPTH`) is the
+/// number reused here. NOTE: the binder refuses a subquery inside a correlated
+/// one today, so the depth never passes 1; the guard keeps the bound explicit
+/// when that refusal is lifted.
+struct CorrelatedDepth;
+
+impl CorrelatedDepth {
+    fn enter() -> Result<CorrelatedDepth> {
+        let depth = CORRELATED_DEPTH.with(|d| d.get());
+        if depth >= MAX_DERIVED_DEPTH {
+            return Err(Error::SqlParse(format!(
+                "correlated subqueries evaluated per row nested deeper than {MAX_DERIVED_DEPTH} \
+                 levels are not supported"
+            )));
+        }
+        CORRELATED_DEPTH.with(|d| d.set(depth + 1));
+        Ok(CorrelatedDepth)
+    }
+}
+
+impl Drop for CorrelatedDepth {
+    fn drop(&mut self) {
+        CORRELATED_DEPTH.with(|d| {
+            assert!(d.get() > 0, "correlated depth underflow");
+            d.set(d.get() - 1);
+        });
+    }
+}
 
 /// A parsed + bound SQL statement, ready for repeated execution with
 /// different parameter bindings. Returned by `Session::prepare`.
@@ -291,8 +330,11 @@ impl<E: StorageEngine + 'static> Session<E> {
         // (H4d): run each scalar subquery and splice its value as a literal,
         // materialize each IN/EXISTS subquery into a set, and build each
         // correlated template into a per-outer-row evaluator, all captured by
-        // the executor build. SELECT-shaped only — EXPLAIN renders subqueries in
-        // the planner (never executing them) and DML has none, so both pass
+        // the executor build. SELECT, UPDATE and DELETE carry subqueries; for a
+        // DML statement this runs before its first write, so an uncorrelated
+        // subquery reads the state from before the statement (a correlated one
+        // runs in the operator's read phase, also before any write). EXPLAIN
+        // renders subqueries in the planner (never executing them) and passes
         // through with empty slices.
         // INSERT ... SELECT (DB-45): run the source to completion on this
         // handle, then insert its rows as VALUES rows.
@@ -312,7 +354,11 @@ impl<E: StorageEngine + 'static> Session<E> {
             },
             other => other,
         };
-        let (logical, in_sets, correlated) = if is_select_shape {
+        let carries_subqueries = matches!(
+            &logical,
+            LogicalPlan::Select { .. } | LogicalPlan::Update { .. } | LogicalPlan::Delete { .. }
+        );
+        let (logical, in_sets, correlated) = if carries_subqueries {
             match self.resolve_subqueries(logical, &engine_handle, false) {
                 Ok(triple) => triple,
                 Err(e) => {
@@ -514,15 +560,11 @@ impl<E: StorageEngine + 'static> Session<E> {
     where
         H: StorageEngine + 'static,
     {
-        let (scalar_plans, in_plans) = match &logical {
-            LogicalPlan::Select {
-                scalar_subqueries,
-                in_subqueries,
-                ..
-            } if !scalar_subqueries.is_empty() || !in_subqueries.is_empty() => {
-                (scalar_subqueries.clone(), in_subqueries.clone())
+        let (scalar_plans, in_plans) = match logical.subquery_lists() {
+            Some((scalar, in_sets, _)) if !scalar.is_empty() || !in_sets.is_empty() => {
+                (scalar.to_vec(), in_sets.to_vec())
             }
-            // No subqueries (or not a SELECT): nothing to resolve.
+            // No subqueries (or a shape without lists): nothing to resolve.
             _ => return Ok((logical, Vec::new())),
         };
 
@@ -665,12 +707,9 @@ impl<E: StorageEngine + 'static> Session<E> {
     where
         H: StorageEngine + 'static,
     {
-        let templates = match logical {
-            LogicalPlan::Select {
-                correlated_subqueries,
-                ..
-            } => correlated_subqueries,
-            _ => return Vec::new(),
+        let templates = match logical.subquery_lists() {
+            Some((_, _, correlated)) => correlated,
+            None => return Vec::new(),
         };
         let mut evaluators: Vec<CorrelatedEvaluator> = Vec::with_capacity(templates.len());
         for template in templates {
@@ -680,6 +719,7 @@ impl<E: StorageEngine + 'static> Session<E> {
             let model = self.execution_model;
             evaluators.push(Arc::new(
                 move |outer_values: &[Value]| -> Result<Vec<Tuple>> {
+                    let _depth = CorrelatedDepth::enter()?;
                     let substituted = template.clone().substitute_outer_refs(outer_values)?;
                     match crate::sql::planner::plan(substituted, catalog.as_ref())? {
                         PhysicalPlan::Query(physop) => {
@@ -1012,8 +1052,7 @@ fn scalar_value_of(rows: Vec<Tuple>) -> Result<Value> {
             .next()
             .unwrap_or(Value::Null)),
         n => Err(Error::SqlParse(format!(
-            "scalar subquery returned {} rows (expected at most 1)",
-            n
+            "{MORE_THAN_ONE_ROW} (scalar subquery returned {n} rows)"
         ))),
     }
 }

@@ -1,0 +1,214 @@
+{
+  "task": 259,
+  "message": "DB-48: subqueries in any expression position; an aliased table is reachable only by its alias",
+  "parent": "f62d46f1fc62247e803ceecd703194e38e44a48a",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/operators/compute.rs",
+    "crates/idb-sql/src/execution/push.rs",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/binder/table_function.rs",
+    "crates/idb-sql/src/sql/ir/expr.rs",
+    "crates/idb-sql/src/sql/ir/logical.rs",
+    "crates/idb-sql/src/sql/planner.rs",
+    "src/session.rs",
+    "tests/it/main.rs",
+    "tests/it/slt.rs",
+    "tests/it/subquery_expr_test.rs",
+    "tests/slt/boolean_expressions.slt",
+    "tests/slt/subquery_expr.slt",
+    "tests/slt/unread_clauses.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 104.4,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 3.7,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 86.9,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 2477.9,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1289.0,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 935.4,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 4898.6,
+  "started_at": "2026-12-16T10:44:48Z",
+  "finished_at": "2026-12-16T12:06:27Z",
+  "diff_stat": {
+    "files": 15,
+    "insertions": 958,
+    "deletions": 245
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-16T10:43:22+00:00",
+      "to": "2026-12-16T12:06:27+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 44,
+          "output": 7561,
+          "cache_write_5m": 0,
+          "cache_write_1h": 15814,
+          "cache_read": 2489204,
+          "responses": 13,
+          "usd": 1.0536568
+        },
+        "claude-opus-5-5": {
+          "input": 112,
+          "output": 27529,
+          "cache_write_5m": 64788,
+          "cache_write_1h": 0,
+          "cache_read": 5800663,
+          "responses": 47,
+          "usd": 2.0351006000000003
+        }
+      },
+      "usd": 3.0887574000000004
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 40,
+          "output": 10405,
+          "cache_write_5m": 70182,
+          "cache_write_1h": 0,
+          "cache_read": 1134552,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.7860804
+        }
+      },
+      "usd": 0.7860804,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 3.8748378000000003,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/execution/build.rs",
+        "line": 188,
+        "summary": "A subquery inside a LEFT JOIN ON clause can now crash the process instead of returning a bind error: the NestedLoopJoin ON predicate (line 188) and the LEFT-join HashJoin residual (line 243) are compiled with `.compile()`, which has no subquery sets or correlated evaluators, and this change makes more subquery forms bindable there.",
+        "failure_scenario": "A client runs `SELECT a.id FROM mobs a LEFT JOIN map b ON b.x = CAST(a.x AS INT) + (SELECT count(*) FROM map m WHERE m.y = CAST(a.y AS INT))` (or uses `CASE WHEN EXISTS (correlated ...)` in that ON). Before this diff the binder rejected these with 'expression shape unsupported' or 'a CASE branch condition'. Now the ON binds into the statement's correlated list. The planner puts it on a non-filter join operator. At executor build, `Expression::compile_with(&[], &[], ..)` reaches `unreachable!(\"CorrelatedScalar slot 0 has no evaluator\")` and the process panics, with no catch_unwind in the session. The same panic already happened before the diff for a direct `IN (subquery)` or `EXISTS` in a LEFT JOIN ON (`InSubquery slot has no materialized set`). This is the path ruling 2 asked about. Under ruling 1 it does not block, because it is a loud crash, not a wrong answer or data loss, and upstream does not use the form. The fix is to compile both join predicates with `compile_correlated(subqueries, correlated, ..)` or the 3VL form that takes the sets, or to refuse subqueries in a join ON at bind time."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/ir/expr.rs",
+        "line": 1350,
+        "summary": "Older defect: `Predicate::compile()` (no subquery sets) is still used by the join operators, so a plain `IN (subquery)` or `EXISTS` in a LEFT JOIN ON already panicked at executor build before this diff.",
+        "failure_scenario": "`SELECT * FROM a LEFT JOIN b ON b.x IN (SELECT x FROM c)` binds an InSubquery slot. Before and after this diff, building the NestedLoopJoin hits `unreachable!(\"InSubquery slot 0 has no materialized set\")` and the process aborts."
+      }
+    ],
+    "droid_file": "results/droid/20261216T104448Z-task259-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.9966263999999999,
+    "input_tokens": 40,
+    "output_tokens": 10405
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      259
+    ],
+    "tested_tree": "d0b02125f9928789a77dc5c90a71df171d830c65",
+    "position": 1
+  }
+}

@@ -335,17 +335,20 @@ where
             step,
             schema,
         } => {
-            // Subqueries are bound out of a recursive query, so the step is
-            // built with none. A trial build now records the tables the step
-            // resolves; each round then rebuilds from the record (see the
-            // `recursive_union` module comment for the cost).
+            // A trial build now records the tables the step resolves; each
+            // round then rebuilds from the record (see the `recursive_union`
+            // module comment for the cost). Every round shares the statement's
+            // subquery sets and correlated evaluators, resolved once (DB-48 B).
             let start_ex = build_executor(start, engine, catalog)?;
             let source = StepSource::new(catalog);
-            build_executor_with_subqueries(step, engine, &source, &[], &[])?;
+            build_executor_with_subqueries(step, engine, &source, subqueries, correlated)?;
             let slot = source.slot();
             let source = source.detach();
             let (engine, step) = (engine.clone(), (**step).clone());
-            let rebuild = move || build_executor_with_subqueries(&step, &engine, &source, &[], &[]);
+            let (subqueries, correlated) = (subqueries.to_vec(), correlated.to_vec());
+            let rebuild = move || {
+                build_executor_with_subqueries(&step, &engine, &source, &subqueries, &correlated)
+            };
             Ok(Box::new(RecursiveUnion::new(
                 alias,
                 schema.clone(),

@@ -16,9 +16,7 @@ use sqlparser::ast::{
     GroupByExpr, Ident, Query, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
 };
 
-use super::{
-    alias_column_names, plan_contains_any_subquery, Binder, BoundSelect, MAX_DERIVED_DEPTH,
-};
+use super::{alias_column_names, Binder, BoundSelect, MAX_DERIVED_DEPTH};
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
 use crate::sql::ir::expr::Expression;
@@ -46,6 +44,9 @@ struct RecursiveScope {
     in_step: bool,
     /// How many times the step has referred to the name.
     uses: usize,
+    /// The subquery depth the step binds at: a reference from deeper is
+    /// inside a subquery of the step.
+    depth: usize,
 }
 
 /// What the binder knows about the CTEs of the statement being bound.
@@ -152,6 +153,13 @@ impl<E: StorageEngine> Binder<E> {
                         return Err(Error::SqlParse(format!(
                             "binder: the start query of recursive WITH query '{name}' \
                              must not refer to it"
+                        )));
+                    }
+                    // Postgres: the work table is read only by the step
+                    // itself; a subquery of the step would see it mid-round.
+                    if depth != scope.depth {
+                        return Err(Error::SqlParse(format!(
+                            "recursive reference to query \"{name}\" must not appear within a subquery"
                         )));
                     }
                     scope.uses += 1;
@@ -319,6 +327,7 @@ impl<E: StorageEngine> Binder<E> {
             columns: Vec::new(),
             in_step: false,
             uses: 0,
+            depth,
         });
         let start = self.bind_select_query(part(start), depth, Vec::new());
         self.cte.borrow_mut().recursive = None;
@@ -330,9 +339,6 @@ impl<E: StorageEngine> Binder<E> {
         // a recursive query can be NULL, for the step and for the reader.
         for column in &mut columns {
             column.nullable = true;
-        }
-        if plan_contains_any_subquery(&start.plan) {
-            return refuse("a subquery is not supported in the start");
         }
 
         // Step: the name is the work table, read exactly once.
@@ -369,6 +375,7 @@ impl<E: StorageEngine> Binder<E> {
             columns: columns.to_vec(),
             in_step: true,
             uses: 0,
+            depth,
         });
         let part = Query {
             body: Box::new(SetExpr::Select(Box::new(step.clone()))),
@@ -383,9 +390,6 @@ impl<E: StorageEngine> Binder<E> {
                 def.name
             )))
         };
-        if plan_contains_any_subquery(&bound.plan) {
-            return refuse("a subquery is not supported in the step".into());
-        }
         if uses != 1 {
             return refuse(format!(
                 "the step must refer to the name exactly once, found {uses} references"

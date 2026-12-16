@@ -5,6 +5,7 @@
 //! - The two row caps, through the `with_limits` seam (the real caps are
 //!   1,048,576 and 16,777,216 rows, too many for a test).
 //! - The DoomBench-style ray walk against a plain Rust loop (path 2).
+//! - The work-table cap with subqueries in the step, through SQL (DB-48 B).
 
 use std::sync::Arc;
 
@@ -288,4 +289,31 @@ fn recursive_ray_walk_matches_a_plain_loop() {
     for_each_config(&mut s, |s, config| {
         assert_eq!(rows(s.execute(RAY_WALK).unwrap()), want, "{config}");
     });
+}
+
+/// The work-table cap still holds when the step carries subqueries (DB-48 B):
+/// an uncorrelated IN (always true) and a correlated EXISTS (true for every
+/// row) leave a fan-out of 1025 per round, so round 2 makes 1025 * 1025 =
+/// 1,050,625 rows, over the 1,048,576-row cap. The query must fail with the
+/// cap's error under both execution models, not run on or return rows. The
+/// cap sits in the operator, below any planner choice, and each run moves a
+/// million rows (about 6 s in debug), so one planner is enough.
+#[test]
+fn a_step_with_subqueries_still_stops_at_the_work_table_limit() {
+    let (mut s, _dir) = session();
+    s.execute("CREATE TABLE fan (k INT PRIMARY KEY)").unwrap();
+    let values: Vec<String> = (0..1025).map(|k| format!("({k})")).collect();
+    s.execute(&format!("INSERT INTO fan VALUES {}", values.join(", ")))
+        .unwrap();
+    let sql = "WITH RECURSIVE c(n) AS (SELECT 0 UNION ALL SELECT c.n + 1 FROM c CROSS JOIN fan \
+               WHERE 1 IN (SELECT k FROM fan) AND EXISTS (SELECT 1 FROM fan f WHERE f.k = c.n)) \
+               SELECT COUNT(*) FROM c";
+    for model in MODELS {
+        s.set_execution_model(exec_model_by_name(model).unwrap());
+        let error = s.execute(sql).expect_err(model);
+        assert!(
+            matches!(error, Error::RecursiveWorkTableLimit { limit: 1_048_576 }),
+            "{model}: {error:?}"
+        );
+    }
 }

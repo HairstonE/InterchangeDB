@@ -489,6 +489,36 @@ impl<E: StorageEngine + 'static> Session<E> {
             };
             return Ok((logical, in_sets, correlated));
         }
+        // A recursive query (DB-48 B): the start and the step are each a
+        // SELECT with subqueries of their own, resolved here once per
+        // statement. The step runs once per round over the same sets and
+        // evaluators: an uncorrelated scalar or IN/EXISTS is not run again (it
+        // reads no work-table row, so every round would get the same answer),
+        // and a correlated one runs per step row, as it does per outer row.
+        if let LogicalPlan::RecursiveUnion { start, step } = logical {
+            let (start, mut in_sets, mut correlated) =
+                self.resolve_subqueries(*start, engine, returns_no_row)?;
+            let (step, step_in, step_corr) =
+                self.resolve_subqueries(*step, engine, returns_no_row)?;
+            // Two runtime sources need their 0-based slots renumbered: the
+            // same loud refusal as across the derived-table boundary below.
+            if (!step_in.is_empty() && !in_sets.is_empty())
+                || (!step_corr.is_empty() && !correlated.is_empty())
+            {
+                return Err(Error::SqlParse(
+                    "session: IN/EXISTS or correlated subqueries in BOTH the start and the step \
+                     of a recursive query are not supported (recorded lever)"
+                        .into(),
+                ));
+            }
+            in_sets.extend(step_in);
+            correlated.extend(step_corr);
+            let logical = LogicalPlan::RecursiveUnion {
+                start: Box::new(start),
+                step: Box::new(step),
+            };
+            return Ok((logical, in_sets, correlated));
+        }
         let returns_no_row =
             returns_no_row || matches!(logical, LogicalPlan::Select { limit: Some(0), .. });
         // 1. THIS Select's OWN scalars (baked to literals) + OWN IN/EXISTS sets.

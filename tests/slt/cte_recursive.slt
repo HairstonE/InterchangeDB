@@ -257,6 +257,154 @@ Compute[(c0 + 1)]
 Filter
 WorkTableScan(c)
 
+# ---- subqueries in the start and the step (DB-48 B) -----------------------------
+# An uncorrelated subquery runs once per statement, before the first round; a
+# correlated one runs once per row of the start or of each round's step.
+
+statement ok
+CREATE TABLE settings6 (id INT PRIMARY KEY, step DOUBLE PRECISION, max_steps INT)
+
+statement ok
+INSERT INTO settings6 VALUES (1, 1.0, 10)
+
+statement ok
+CREATE TABLE map6 (x INT, y INT, tile VARCHAR(1), PRIMARY KEY (x, y))
+
+statement ok
+INSERT INTO map6 VALUES (0, 0, '.'), (1, 0, '.'), (2, 0, '.'), (3, 0, '#'), (4, 0, '.'), (0, 1, '.'), (1, 1, '#'), (2, 1, '#'), (5, 2, '.')
+
+statement ok
+CREATE TABLE rays6 (id INT PRIMARY KEY, x DOUBLE PRECISION, y DOUBLE PRECISION, dx DOUBLE PRECISION, dy DOUBLE PRECISION)
+
+statement ok
+INSERT INTO rays6 VALUES (1, 0, 0, 1, 0), (2, 0, 1, 1, 0), (3, 0, 2, 1, 0), (4, 3, 3, 0, -1)
+
+# The DoomBench raytrace shape: a correlated NOT EXISTS in the step stops each
+# ray on the first wall it reaches (the wall cell itself is emitted); ray 3
+# meets no wall and stops at max_steps. Postgres 18:
+# 1|1|1|0  1|2|2|0  1|3|3|0  2|1|1|1  4|1|3|2  4|2|3|1  4|3|3|0
+query IIII
+WITH RECURSIVE rt(id, step_count, fx, fy) AS (SELECT r.id, 1, r.x + r.dx * s.step, r.y + r.dy * s.step FROM rays6 r CROSS JOIN settings6 s UNION ALL SELECT rt.id, rt.step_count + 1, rt.fx + r.dx * s.step, rt.fy + r.dy * s.step FROM settings6 s CROSS JOIN rt JOIN rays6 r ON r.id = rt.id WHERE rt.step_count < s.max_steps AND NOT EXISTS (SELECT 1 FROM map6 m WHERE m.x = CAST(rt.fx AS INT) AND m.y = CAST(rt.fy AS INT) AND m.tile = '#')) SELECT id, step_count, CAST(fx AS INT), CAST(fy AS INT) FROM rt WHERE id <> 3 ORDER BY id, step_count
+----
+1 1 1 0
+1 2 2 0
+1 3 3 0
+2 1 1 1
+4 1 3 2
+4 2 3 1
+4 3 3 0
+
+# Per ray: rows, last step, farthest x. Postgres 18: 1|3|3|3  2|1|1|1  3|10|10|10  4|3|3|3
+query IIII
+WITH RECURSIVE rt(id, step_count, fx, fy) AS (SELECT r.id, 1, r.x + r.dx * s.step, r.y + r.dy * s.step FROM rays6 r CROSS JOIN settings6 s UNION ALL SELECT rt.id, rt.step_count + 1, rt.fx + r.dx * s.step, rt.fy + r.dy * s.step FROM settings6 s CROSS JOIN rt JOIN rays6 r ON r.id = rt.id WHERE rt.step_count < s.max_steps AND NOT EXISTS (SELECT 1 FROM map6 m WHERE m.x = CAST(rt.fx AS INT) AND m.y = CAST(rt.fy AS INT) AND m.tile = '#')) SELECT id, COUNT(*), MAX(step_count), CAST(MAX(fx) AS INT) FROM rt GROUP BY id ORDER BY id
+----
+1 3 3 3
+2 1 1 1
+3 10 10 10
+4 3 3 3
+
+# Correlated EXISTS in the step: count on while an edge leaves n.
+# Postgres 18: 1 2 3 4 5
+query I
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE EXISTS (SELECT 1 FROM edges e WHERE e.src = c.n)) SELECT n FROM c
+----
+1
+2
+3
+4
+5
+
+# Correlated scalar in the step's select list: walk up the parents of node 6.
+# Postgres 18: 6 4 2 1 (empty, a NULL)
+query I
+WITH RECURSIVE up(id) AS (SELECT 6 UNION ALL SELECT (SELECT n.parent FROM nodes n WHERE n.id = up.id) FROM up WHERE up.id IS NOT NULL) SELECT id FROM up
+----
+6
+4
+2
+1
+NULL
+
+# Uncorrelated scalar in the step. Postgres 18: 1 2 3
+query I
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < (SELECT 3)) SELECT n FROM c
+----
+1
+2
+3
+
+# Postgres 18: 8|8
+query II
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < (SELECT MAX(id) FROM nodes)) SELECT COUNT(*), MAX(n) FROM c
+----
+8 8
+
+# Uncorrelated IN and NOT IN in the step. Postgres 18: 1..9, then 1 2
+query I
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n IN (SELECT id FROM nodes)) SELECT n FROM c
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+
+query I
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n NOT IN (SELECT dst FROM edges)) SELECT n FROM c
+----
+1
+2
+
+# Uncorrelated IN in the start. Postgres 18: 1 2 3
+query I
+WITH RECURSIVE c(n) AS (SELECT 1 WHERE 1 IN (SELECT id FROM nodes) UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
+----
+1
+2
+3
+
+# Correlated EXISTS and NOT EXISTS in the start: the sources of the graph.
+# Postgres 18: 1|0 2|1 3|1 4|2 4|2 5|3 5|3
+query II
+WITH RECURSIVE c(id, d) AS (SELECT n.id, 0 FROM nodes n WHERE NOT EXISTS (SELECT 1 FROM edges e WHERE e.dst = n.id) AND EXISTS (SELECT 1 FROM edges e WHERE e.src = n.id) UNION ALL SELECT e.dst, c.d + 1 FROM c JOIN edges e ON e.src = c.id) SELECT id, d FROM c ORDER BY d, id
+----
+1 0
+2 1
+3 1
+4 2
+4 2
+5 3
+5 3
+
+# An endless recursion with a correlated EXISTS in the step still stops at
+# the reader's LIMIT. Postgres 18: 1 2 3 4 5
+query I
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE EXISTS (SELECT 1 FROM nodes WHERE nodes.id = 1 AND c.n > 0)) SELECT n FROM c LIMIT 5
+----
+1
+2
+3
+4
+5
+
+# An uncorrelated EXISTS in the start and a correlated EXISTS in the step.
+# Postgres 18: 1 2 3
+query I
+WITH RECURSIVE c(n) AS (SELECT 1 WHERE EXISTS (SELECT 1 FROM nodes WHERE nodes.id = 1) UNION ALL SELECT n + 1 FROM c WHERE EXISTS (SELECT 1 FROM edges e WHERE e.src = c.n) AND n < 3) SELECT n FROM c
+----
+1
+2
+3
+
+# NOTE (DB-48 B): correlated subqueries in both the start and the step would
+# need their slots renumbered; refused. Postgres 18 runs it (rows 1 2 3).
+statement error BOTH the start and the step
+WITH RECURSIVE c(n) AS (SELECT n.id FROM nodes n WHERE n.id = 1 AND EXISTS (SELECT 1 FROM edges e WHERE e.src = n.id) UNION ALL SELECT n + 1 FROM c WHERE EXISTS (SELECT 1 FROM edges e WHERE e.src = c.n) AND n < 3) SELECT n FROM c
+
 # ---- refusals ----------------------------------------------------------------------
 
 statement error only UNION ALL
@@ -280,17 +428,10 @@ WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 HAVIN
 statement error must not use aggregates
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT MAX(n) + 1 FROM c) SELECT n FROM c
 
-statement error subquery
-WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < (SELECT 3)) SELECT n FROM c
-
-statement error subquery
-WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n IN (SELECT id FROM nodes)) SELECT n FROM c
-
+# NOTE (DB-48 B): a derived table in the step's FROM is still refused;
+# Postgres 18 runs it (rows 1, 2, 3).
 statement error subquery
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c, (SELECT 1 AS z) d WHERE n < 3) SELECT n FROM c
-
-statement error subquery
-WITH RECURSIVE c(n) AS (SELECT 1 WHERE 1 IN (SELECT id FROM nodes) UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
 
 statement error must not refer to it
 WITH RECURSIVE c(n) AS (SELECT n FROM c UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c
@@ -382,3 +523,11 @@ WITH RECURSIVE w(i, a, b) AS (SELECT i, a, b FROM seed5 UNION ALL SELECT w.i + 1
 20
 10
 NULL
+
+# A recursive reference inside a subquery of the step is an error (Postgres 18:
+# ERROR: recursive reference to query "r" must not appear within a subquery).
+statement error recursive reference to query "r" must not appear within a subquery
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3 AND EXISTS (SELECT 1 FROM r q WHERE q.n = 1)) SELECT * FROM r
+
+statement error recursive reference to query "r" must not appear within a subquery
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT (SELECT max(n) FROM r) + 1 FROM r WHERE n < 3) SELECT * FROM r

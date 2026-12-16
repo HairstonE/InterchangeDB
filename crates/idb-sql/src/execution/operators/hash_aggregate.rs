@@ -844,12 +844,10 @@ pub(crate) fn finalize_state(agg: &AggregateFn, state: AggState) -> Result<Value
                 // result scale; we keep the column's scale — the rounding
                 // fix lands now, scale-widening waits for a typed-AVG
                 // output-schema story.
-                let mantissa = crate::types::decimal::div_i128_round_half_away(
-                    d.mantissa() as i128,
-                    count as i128,
-                );
-                // |round(m/c)| ≤ |m| for c ≥ 1, so the i64 cast is exact.
-                Value::Decimal(Decimal::from_i64_with_scale(mantissa as i64, d.scale()))
+                let mantissa =
+                    crate::types::decimal::div_i128_round_half_away(d.mantissa(), count as i128);
+                // |round(m/c)| ≤ |m| for c ≥ 1, so the value stays valid.
+                Value::Decimal(Decimal::from_i128_with_scale(mantissa, d.scale())?)
             }
         }
         (AggregateFn::BoolAnd(_) | AggregateFn::BoolOr(_), AggState::Bool(acc)) => {

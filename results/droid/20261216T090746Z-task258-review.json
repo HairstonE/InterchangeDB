@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-16T09:07:46Z",
+  "finished_at": "2026-12-16T09:09:22Z",
+  "model": "claude-opus-5-5",
+  "task": 258,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 93666,
+    "stop_reason": "end_turn",
+    "session_id": "55b3700a-3f92-4bd0-99d1-c4ce794e057c",
+    "total_cost_usd": 1.0290238,
+    "usage": {
+      "input_tokens": 30,
+      "cache_creation_input_tokens": 79685,
+      "cache_read_input_tokens": 967819,
+      "output_tokens": 9893,
+      "output_tokens_details": {
+        "thinking_tokens": 6280
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 79685,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 1607,
+          "cache_read_input_tokens": 81412,
+          "cache_creation_input_tokens": 1583,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 1583
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 30,
+        "outputTokens": 9893,
+        "cacheReadInputTokens": 967819,
+        "cacheCreationInputTokens": 79685,
+        "webSearchRequests": 0,
+        "costUSD": 1.0290238,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 6280,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 79685,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 19,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"minor\", \"file\": \"crates/idb-sql/src/sql/ir/expr.rs\", \"line\": 1012, \"summary\": \"Division (and multiplication past scale 18) now types as a bare NUMERIC. As a result, AVG, COUNT(DISTINCT), GROUP BY and DISTINCT over a quotient are now refused, although they worked before the diff.\", \"failure_scenario\": \"Take `CREATE TABLE t (pk INT PRIMARY KEY, price NUMERIC(12,2))`. Before the diff, `SELECT AVG(price / 2) FROM t` typed the argument as Decimal{12,2} and returned a value. Now the argument is ColumnType::Numeric, and logical.rs:488 returns 'AVG of an unconstrained numeric is not supported'. Likewise, `SELECT price / 2 FROM t GROUP BY 1` and `SELECT DISTINCT price / 2 FROM t` hit refuse_unconstrained_numeric (logical.rs:1023). These are errors, not wrong answers, and the rays/inputs equivalence passes, so under ruling 1 this does not block unless the upstream statements use such a form.\"}, {\"severity\": \"minor\", \"file\": \"crates/idb-core/src/types/decimal.rs\", \"line\": 286, \"summary\": \"long_divide fails with a false 'quotient overflow' when the divisor is above about 3.4e37: remainder*10 can pass u128::MAX even though the quotient is small.\", \"failure_scenario\": \"`SELECT 1.0 / 99999999999999999999999999999999999999` (a 38-digit divisor, a valid bare numeric). The remainder stays below the divisor (~1e38), and once it is above ~3.4e37, `remainder.checked_mul(10)` overflows a u128. The division then errors, where Postgres returns a small quotient. It is an error, never a wrong value, and it needs 38-digit divisors.\"}, {\"severity\": \"minor\", \"file\": \"crates/idb-core/src/types/decimal.rs\", \"line\": 55, \"summary\": \"A bare NUMERIC column default wider than an i64 cannot be serialized into the catalog, so CREATE TABLE fails with a misleading StorageCorrupted error.\", \"failure_scenario\": \"`CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC DEFAULT 12345678901234567890)`. The literal now parses as a valid 20-digit Decimal and passes check_defaults_fit. Schema::serialize_to_blob then fails because Serialize refuses a mantissa wider than an i64, and the failure is reported as Error::StorageCorrupted. The statement fails; no data is lost.\"}, {\"severity\": \"note\", \"file\": \"crates/idb-sql/src/sql/frontend.rs\", \"line\": 32, \"summary\": \"Unquoted identifiers now fold to lower case, so a table or column created with mixed case before this change can no longer be reached without quotes.\", \"failure_scenario\": \"A database created before DB-50 with `CREATE TABLE Orders (...)` stores the name 'Orders'. After the upgrade, `SELECT * FROM Orders` folds to `orders` and finds no table. Only `\\\"Orders\\\"` reaches it. The data stays intact; this is a migration concern for existing data directories.\"}]}",
+    "ttft_ms": 23422,
+    "type": "result",
+    "duration_ms": 94279,
+    "uuid": "c3e3f0d5-a958-4e03-9e47-4bfc6e177716",
+    "ttft_stream_ms": 1026,
+    "time_to_request_ms": 185,
+    "first_content_frame_ms": 1026,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

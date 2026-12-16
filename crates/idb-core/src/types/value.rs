@@ -180,7 +180,10 @@ impl Value {
             (Value::Varchar(_), ColumnType::Varchar(_)) => true,
             (Value::Char(_), ColumnType::Char(_)) => true,
             (Value::Bytes(_), ColumnType::Bytes(_)) => true,
-            (Value::Decimal(d), ColumnType::Decimal { scale, .. }) => d.scale() == *scale,
+            // A declared column stores an i64 mantissa (`Decimal::MAX_COLUMN_PRECISION`).
+            (Value::Decimal(d), ColumnType::Decimal { scale, .. }) => {
+                d.scale() == *scale && d.mantissa_i64().is_some()
+            }
             (Value::Decimal(_), ColumnType::Numeric) => true,
             (Value::Timestamp(_), ColumnType::Timestamp) => true,
             (Value::Boolean(_), ColumnType::Boolean) => true,
@@ -195,7 +198,7 @@ impl Value {
     ///
     /// For varlen variants, the returned type's length parameter is the value's
     /// actual byte length, saturated at `u16::MAX`. For `Decimal`, precision is
-    /// reported as `Decimal::MAX_PRECISION` since the value alone doesn't carry
+    /// reported as `Decimal::MAX_COLUMN_PRECISION` since the value alone doesn't carry
     /// the column's declared precision.
     ///
     /// Used primarily for human-readable error messages from the constraint
@@ -208,8 +211,10 @@ impl Value {
             Value::Varchar(s) => Some(ColumnType::Varchar(saturating_u16(s.len()))),
             Value::Char(s) => Some(ColumnType::Char(saturating_u16(s.len()))),
             Value::Bytes(b) => Some(ColumnType::Bytes(saturating_u16(b.len()))),
+            // A value past what a declared column holds is a bare numeric.
+            Value::Decimal(d) if d.mantissa_i64().is_none() => Some(ColumnType::Numeric),
             Value::Decimal(d) => Some(ColumnType::Decimal {
-                precision: Decimal::MAX_PRECISION,
+                precision: Decimal::MAX_COLUMN_PRECISION,
                 scale: d.scale(),
             }),
             Value::Timestamp(_) => Some(ColumnType::Timestamp),
@@ -234,9 +239,7 @@ impl Value {
     ///
     /// Numerics compare by mathematical value across representations:
     /// Int32/Int64 promote to i64; Int↔Decimal and cross-scale Decimals
-    /// compare exactly via i128 widening — |mantissa| < 2^63 times
-    /// 10^MAX_SCALE (= 1e18) stays below i128::MAX, so no overflow and no
-    /// rounding.
+    /// compare exactly (`compare_decimals`), with no rounding.
     pub fn compare_sql(&self, other: &Value) -> Option<std::cmp::Ordering> {
         match (self, other) {
             (Value::Null, _) | (_, Value::Null) => None,
@@ -296,8 +299,8 @@ impl Value {
     /// with the predicate-driven strategies — strategy equivalence (E11).
     ///
     /// Int32 widens to Int64; Decimals strip trailing fractional zeros, and
-    /// integral Decimals collapse to Int64 (the mantissa IS an i64, so it
-    /// always fits); Char collapses to Varchar (one string domain). All
+    /// integral Decimals that fit an i64 collapse to Int64 (a wider one equals
+    /// no Int64); Char collapses to Varchar (one string domain). All
     /// other variants are already canonical.
     pub fn join_key_normalized(&self) -> Value {
         match self {
@@ -312,10 +315,12 @@ impl Value {
                     mantissa /= 10;
                     scale -= 1;
                 }
-                if scale == 0 {
-                    Value::Int64(mantissa)
-                } else {
-                    Value::Decimal(Decimal::from_i64_with_scale(mantissa, scale))
+                match i64::try_from(mantissa) {
+                    Ok(integer) if scale == 0 => Value::Int64(integer),
+                    _ => Value::Decimal(
+                        Decimal::from_i128_with_scale(mantissa, scale)
+                            .expect("stripping zeros keeps a valid decimal valid"),
+                    ),
                 }
             }
             // NOTE: a float key stays a float: its `Eq`/`Hash` already make
@@ -384,27 +389,40 @@ pub fn decimal_to_f64(d: &Decimal) -> f64 {
         .expect("an integer with an exponent parses as f64")
 }
 
-/// Exact cross-scale Decimal compare: m_a/10^s_a vs m_b/10^s_b ⟺
-/// m_a·10^s_b vs m_b·10^s_a in i128 (overflow-free, see `compare_sql`).
+/// Exact cross-scale Decimal compare: by sign, then by magnitude at the
+/// larger scale. Only the smaller-scale side widens; if that overflows a
+/// u128 it is larger than the other side, whose magnitude is below 10^38.
 fn compare_decimals(a: &Decimal, b: &Decimal) -> std::cmp::Ordering {
-    if a.scale() == b.scale() {
-        return a.mantissa().cmp(&b.mantissa());
+    use std::cmp::Ordering;
+    let sign = a.mantissa().signum().cmp(&b.mantissa().signum());
+    if sign != Ordering::Equal || a.mantissa() == 0 {
+        return sign;
     }
-    let lhs = a.mantissa() as i128 * pow10_i128(b.scale());
-    let rhs = b.mantissa() as i128 * pow10_i128(a.scale());
-    lhs.cmp(&rhs)
+    let widen = |magnitude: u128, by: u8| {
+        10u128
+            .checked_pow(u32::from(by))
+            .and_then(|factor| magnitude.checked_mul(factor))
+    };
+    let (lhs, rhs) = (a.mantissa().unsigned_abs(), b.mantissa().unsigned_abs());
+    let magnitude = match a.scale().cmp(&b.scale()) {
+        Ordering::Equal => lhs.cmp(&rhs),
+        Ordering::Less => {
+            widen(lhs, b.scale() - a.scale()).map_or(Ordering::Greater, |l| l.cmp(&rhs))
+        }
+        Ordering::Greater => {
+            widen(rhs, a.scale() - b.scale()).map_or(Ordering::Less, |r| lhs.cmp(&r))
+        }
+    };
+    if a.mantissa() < 0 {
+        magnitude.reverse()
+    } else {
+        magnitude
+    }
 }
 
-/// Exact Int-vs-Decimal compare: i vs m/10^s ⟺ i·10^s vs m in i128.
+/// Exact Int-vs-Decimal compare: the integer as a scale-0 decimal.
 fn compare_int_decimal(i: i64, d: &Decimal) -> std::cmp::Ordering {
-    let lhs = i as i128 * pow10_i128(d.scale());
-    let rhs = d.mantissa() as i128;
-    lhs.cmp(&rhs)
-}
-
-fn pow10_i128(scale: u8) -> i128 {
-    debug_assert!(scale <= Decimal::MAX_SCALE, "scale {} out of range", scale);
-    10i128.pow(scale as u32)
+    compare_decimals(&Decimal::from_i64_with_scale(i, 0), d)
 }
 
 /// `i` as a Decimal with exactly `scale`: i·10^scale, `None` on i64
@@ -431,36 +449,33 @@ fn float_to_int_exact(f: f64, ty: &ColumnType) -> Option<Value> {
     }
 }
 
-/// The Decimal's integer value when it has no fractional part, else None.
+/// The Decimal's integer value when it has no fractional part and fits an
+/// i64, else None.
 fn decimal_to_int_exact(d: &Decimal) -> Option<i64> {
-    let divisor = 10i64.pow(d.scale() as u32);
+    let divisor = 10i128.pow(u32::from(d.scale()));
     if d.mantissa() % divisor == 0 {
-        Some(d.mantissa() / divisor)
+        i64::try_from(d.mantissa() / divisor).ok()
     } else {
         None
     }
 }
 
 /// Rescale to `scale` only when exact: widening multiplies the mantissa
-/// (None on overflow); narrowing requires the dropped digits be zero.
+/// (None past 38 digits); narrowing requires the dropped digits be zero.
 fn rescale_decimal_exact(d: &Decimal, scale: u8) -> Option<Value> {
-    if scale > d.scale() {
-        let factor = 10i64.checked_pow((scale - d.scale()) as u32)?;
-        let mantissa = d.mantissa().checked_mul(factor)?;
-        Some(Value::Decimal(Decimal::from_i64_with_scale(
-            mantissa, scale,
-        )))
+    let mantissa = if scale > d.scale() {
+        let factor = 10i128.checked_pow(u32::from(scale - d.scale()))?;
+        d.mantissa().checked_mul(factor)?
     } else {
-        let factor = 10i64.pow((d.scale() - scale) as u32);
-        if d.mantissa() % factor == 0 {
-            Some(Value::Decimal(Decimal::from_i64_with_scale(
-                d.mantissa() / factor,
-                scale,
-            )))
-        } else {
-            None
+        let factor = 10i128.pow(u32::from(d.scale() - scale));
+        if d.mantissa() % factor != 0 {
+            return None;
         }
-    }
+        d.mantissa() / factor
+    };
+    Decimal::from_i128_with_scale(mantissa, scale)
+        .ok()
+        .map(Value::Decimal)
 }
 
 fn saturating_u16(n: usize) -> u16 {
@@ -591,7 +606,7 @@ mod tests {
     }
 
     /// Decimal type_of reports the value's actual scale; precision is the
-    /// MAX_PRECISION sentinel since the value alone doesn't know its
+    /// MAX_COLUMN_PRECISION sentinel since the value alone doesn't know its
     /// declared column's precision.
     #[test]
     fn type_of_decimal_carries_value_scale() {
@@ -599,7 +614,7 @@ mod tests {
         match d.type_of() {
             Some(ColumnType::Decimal { precision, scale }) => {
                 assert_eq!(scale, 4);
-                assert_eq!(precision, Decimal::MAX_PRECISION);
+                assert_eq!(precision, Decimal::MAX_COLUMN_PRECISION);
             }
             other => panic!("unexpected: {:?}", other),
         }

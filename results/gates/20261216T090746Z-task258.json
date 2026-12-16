@@ -1,0 +1,185 @@
+{
+  "task": 258,
+  "message": "DB-50: NUMERIC with 38 digits and Postgres division scale; timestamp text output; identifier folding",
+  "parent": "7d0ff402cf88fcbb3716392c8c1703c5b173d3c9",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-core/src/types/decimal.rs",
+    "crates/idb-core/src/types/keyenc.rs",
+    "crates/idb-core/src/types/tuple.rs",
+    "crates/idb-core/src/types/value.rs",
+    "crates/idb-sql/src/execution/operators/hash_aggregate.rs",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/frontend.rs",
+    "crates/idb-sql/src/sql/ir/cast.rs",
+    "crates/idb-sql/src/sql/ir/expr.rs",
+    "crates/idb-sql/src/sql/ir/function.rs",
+    "pgserver/src/convert.rs",
+    "pgserver/src/handlers.rs",
+    "pgserver/tests/server.rs",
+    "tests/it/number_types_differential_test.rs",
+    "tests/it/number_types_test.rs",
+    "tests/slt/aggregate_expr.slt",
+    "tests/slt/cast.slt",
+    "tests/slt/computed_select.slt",
+    "tests/slt/numeric_bare.slt",
+    "tests/slt/schema_columns.slt",
+    "tests/slt/tpch_q17.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 95.9,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 37.0,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 3.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 85.0,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 3185.0,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 2213.6,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 103.9,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 5723.9,
+  "started_at": "2026-12-16T09:07:46Z",
+  "finished_at": "2026-12-16T10:43:16Z",
+  "diff_stat": {
+    "files": 21,
+    "insertions": 843,
+    "deletions": 495
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-16T10:43:16+00:00",
+      "to": "2026-12-16T10:43:16+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {},
+      "usd": 0.0
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.0,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/sql/ir/expr.rs",
+        "line": 1012,
+        "summary": "Division (and multiplication past scale 18) now types as a bare NUMERIC. As a result, AVG, COUNT(DISTINCT), GROUP BY and DISTINCT over a quotient are now refused, although they worked before the diff.",
+        "failure_scenario": "Take `CREATE TABLE t (pk INT PRIMARY KEY, price NUMERIC(12,2))`. Before the diff, `SELECT AVG(price / 2) FROM t` typed the argument as Decimal{12,2} and returned a value. Now the argument is ColumnType::Numeric, and logical.rs:488 returns 'AVG of an unconstrained numeric is not supported'. Likewise, `SELECT price / 2 FROM t GROUP BY 1` and `SELECT DISTINCT price / 2 FROM t` hit refuse_unconstrained_numeric (logical.rs:1023). These are errors, not wrong answers, and the rays/inputs equivalence passes, so under ruling 1 this does not block unless the upstream statements use such a form."
+      },
+      {
+        "severity": "minor",
+        "file": "crates/idb-core/src/types/decimal.rs",
+        "line": 286,
+        "summary": "long_divide fails with a false 'quotient overflow' when the divisor is above about 3.4e37: remainder*10 can pass u128::MAX even though the quotient is small.",
+        "failure_scenario": "`SELECT 1.0 / 99999999999999999999999999999999999999` (a 38-digit divisor, a valid bare numeric). The remainder stays below the divisor (~1e38), and once it is above ~3.4e37, `remainder.checked_mul(10)` overflows a u128. The division then errors, where Postgres returns a small quotient. It is an error, never a wrong value, and it needs 38-digit divisors."
+      },
+      {
+        "severity": "minor",
+        "file": "crates/idb-core/src/types/decimal.rs",
+        "line": 55,
+        "summary": "A bare NUMERIC column default wider than an i64 cannot be serialized into the catalog, so CREATE TABLE fails with a misleading StorageCorrupted error.",
+        "failure_scenario": "`CREATE TABLE t (id INT PRIMARY KEY, n NUMERIC DEFAULT 12345678901234567890)`. The literal now parses as a valid 20-digit Decimal and passes check_defaults_fit. Schema::serialize_to_blob then fails because Serialize refuses a mantissa wider than an i64, and the failure is reported as Error::StorageCorrupted. The statement fails; no data is lost."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/sql/frontend.rs",
+        "line": 32,
+        "summary": "Unquoted identifiers now fold to lower case, so a table or column created with mixed case before this change can no longer be reached without quotes.",
+        "failure_scenario": "A database created before DB-50 with `CREATE TABLE Orders (...)` stores the name 'Orders'. After the upgrade, `SELECT * FROM Orders` folds to `orders` and finds no table. Only `\"Orders\"` reaches it. The data stays intact; this is a migration concern for existing data directories."
+      }
+    ],
+    "droid_file": "results/droid/20261216T090746Z-task258-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 1.0290238,
+    "input_tokens": 30,
+    "output_tokens": 9893
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      257,
+      258
+    ],
+    "tested_tree": "be982f605ccde97c388072d0bca3ec9050edb5d4",
+    "position": 2
+  }
+}

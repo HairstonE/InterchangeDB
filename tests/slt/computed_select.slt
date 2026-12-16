@@ -99,35 +99,29 @@ CREATE TABLE parts (pk INT PRIMARY KEY, typ VARCHAR(8), x DECIMAL(12,2), y DECIM
 statement ok
 INSERT INTO parts VALUES (1, 'A', 10.00, 40.00), (2, 'A', 30.00, 60.00), (3, 'B', 25.00, 50.00), (4, 'B', 25.00, 50.00)
 
-# The WORKING form divides FIRST, so the division is equal-scale:
-#   SUM(x)/SUM(y)  scale2 / scale2 → scale2
-#   100.00 * (…)   scale2 * scale2 → scale4
-# Ungrouped: SUM(x)=90.00, SUM(y)=200.00 → 90.00/200.00 = 0.45 → ×100.00 = 45.0000
+# The WORKING form divides FIRST. Division follows Postgres' `select_div_scale`
+# (DB-46): 90.00 / 200.00 is 0.45 at scale 20, times 100.00 adds 2. Postgres 18
+# output (TEMP table, same rows):
 query R
 SELECT 100.00 * (SUM(x) / SUM(y)) FROM parts
 ----
-45.0000
+45.0000000000000000000000
 
-# Grouped, same working form.
-#   A: SUM(x)=40.00, SUM(y)=100.00 → 0.40 → 40.0000
-#   B: SUM(x)=50.00, SUM(y)=100.00 → 0.50 → 50.0000
+# Grouped, same working form. Postgres 18: 100.00 * (40.00 / 100.00) is
+# 40.0000000000000000000000 (scale 20 + 2).
 query TR
 SELECT typ, 100.00 * (SUM(x) / SUM(y)) FROM parts GROUP BY typ ORDER BY typ
 ----
-A 40.0000
-B 50.0000
+A 40.0000000000000000000000
+B 50.0000000000000000000000
 
 # TPC-H Q14's VERBATIM left-associative form parses as (100.00 * SUM(x)) /
-# SUM(y): 100.00 * SUM(x) is scale2 * scale2 = scale4, then scale4 / scale2 is
-# a native max-scale Div → max(4,2) = scale4. No parentheses needed (H3.1
-# fixed division scale semantics). Ungrouped, same data as above:
-#   SUM(x)=90.00, 100.00 * 90.00 = 9000.0000 (scale 4)
-#   SUM(y)=200.00 ; 9000.0000 / 200.00 = 45.0000 (scale 4) — identical to the
-#   parenthesized working form.
+# SUM(y): 9000.0000 / 200.00. Postgres 18 (`select_div_scale`, DB-46):
+# 45.0000000000000000.
 query R
 SELECT 100.00 * SUM(x) / SUM(y) FROM parts
 ----
-45.0000
+45.0000000000000000
 
 # ---- error contracts -----------------------------------------------------
 

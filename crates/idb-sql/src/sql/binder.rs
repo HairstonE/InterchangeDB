@@ -3821,9 +3821,9 @@ fn number_without_exponent(n: &str) -> Result<String> {
 /// Parse a decimal string ("123.45") at a target scale.
 fn decimal_from_str(s: &str, scale: u8) -> Result<Decimal> {
     let (sign, body) = if let Some(rest) = s.strip_prefix('-') {
-        (-1i64, rest)
+        (-1i128, rest)
     } else {
-        (1i64, s)
+        (1i128, s)
     };
     let (int_part, frac_part) = match body.split_once('.') {
         Some((i, f)) => (i, f),
@@ -3842,10 +3842,10 @@ fn decimal_from_str(s: &str, scale: u8) -> Result<Decimal> {
     for _ in frac_part.len()..scale as usize {
         digits.push('0');
     }
-    let mantissa: i64 = digits
-        .parse::<i64>()
+    let mantissa: i128 = digits
+        .parse::<i128>()
         .map_err(|e| Error::SqlParse(format!("parse decimal '{}': {}", s, e)))?;
-    Ok(Decimal::from_i64_with_scale(sign * mantissa, scale))
+    Decimal::from_i128_with_scale(sign * mantissa, scale)
 }
 
 // -------- expression binding (in-WHERE / RHS-of-SET) -----------------------
@@ -4373,7 +4373,7 @@ fn promote_operands(
 
 fn decimal_of_scale(scale: u8) -> ColumnType {
     ColumnType::Decimal {
-        precision: Decimal::MAX_PRECISION,
+        precision: Decimal::MAX_COLUMN_PRECISION,
         scale,
     }
 }
@@ -4499,10 +4499,11 @@ fn negate(types: &[ColumnType], inner: Expression) -> Result<Expression> {
             Some(whole_number_value(v.checked_neg().ok_or_else(overflow)?))
         }
         Expression::Literal(Value::Decimal(d)) => {
-            Some(Value::Decimal(Decimal::from_i64_with_scale(
-                d.mantissa().checked_neg().ok_or_else(overflow)?,
+            // |mantissa| < 10^38, so the negation always fits.
+            Some(Value::Decimal(Decimal::from_i128_with_scale(
+                -d.mantissa(),
                 d.scale(),
-            )))
+            )?))
         }
         Expression::Literal(Value::Float8(f)) => Some(Value::Float8(Float8(-f.0))),
         Expression::Literal(Value::Varchar(_) | Value::Null) => {
@@ -5894,19 +5895,19 @@ fn decimal_args(info: &ast::ExactNumberInfo) -> Result<(u8, u8)> {
     // first would alias out-of-range values (e.g. `274 as u8 == 18`) past
     // the bounds check.
     let (precision, scale): (u64, u64) = match info {
-        ast::ExactNumberInfo::None => (Decimal::MAX_PRECISION as u64, 0),
+        ast::ExactNumberInfo::None => (Decimal::MAX_COLUMN_PRECISION as u64, 0),
         ast::ExactNumberInfo::Precision(p) => (*p, 0),
         ast::ExactNumberInfo::PrecisionAndScale(p, s) => (*p, *s),
     };
-    // The on-disk Decimal is i64-backed (Decimal::MAX_PRECISION / MAX_SCALE).
+    // A declared column stores an i64 mantissa (`MAX_COLUMN_PRECISION`).
     // Validate at the SQL surface so an out-of-range type can never reach
     // `Decimal::from_i64_with_scale`, whose precondition `assert!` would
     // otherwise crash the process on a later INSERT or read.
-    if precision < 1 || precision > Decimal::MAX_PRECISION as u64 {
+    if precision < 1 || precision > Decimal::MAX_COLUMN_PRECISION as u64 {
         return Err(Error::SqlParse(format!(
             "DECIMAL precision {} out of range 1..={}",
             precision,
-            Decimal::MAX_PRECISION
+            Decimal::MAX_COLUMN_PRECISION
         )));
     }
     if scale > precision {

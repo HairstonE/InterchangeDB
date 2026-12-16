@@ -114,6 +114,73 @@ async fn create_insert_select_with_null() {
     assert_eq!(completed(&deleted), Some(2));
 }
 
+/// Covers: each column type reaches a real client in Postgres 18's text form
+/// (DB-46 item 2: psycopg could not read a raw-microsecond timestamp). The
+/// expected texts are psql output for the same TEMP table: the timestamp
+/// fraction is trimmed, `char(n)` is space padded, NUMERIC keeps its scale,
+/// FLOAT8 is shortest-exact. The table has no PRIMARY KEY, so `SELECT *`
+/// also shows that the hidden row key is never sent.
+#[tokio::test]
+async fn type_text_output_matches_postgres() {
+    let client = connect(start(8).await).await.expect("connect");
+    client
+        .simple_query(
+            "CREATE TABLE tt (id INT, ts TIMESTAMP, d DATE, b BOOLEAN, n NUMERIC(6,2), \
+             f FLOAT8, c CHAR(3), t CHAR)",
+        )
+        .await
+        .expect("create");
+    client
+        .simple_query(
+            "INSERT INTO tt VALUES \
+             (1, '2026-12-16 04:31:55.123456', '2026-12-16', true, 1.50, 0.1, 'a', ' '), \
+             (2, '2026-12-16 04:31:55.12', '1999-01-02', false, -2.00, 1e20, 'abc', 'x'), \
+             (3, '1969-12-31 23:59:59', NULL, NULL, NULL, NULL, NULL, NULL)",
+        )
+        .await
+        .expect("insert");
+    let messages = client
+        .simple_query("SELECT * FROM tt ORDER BY id")
+        .await
+        .expect("select");
+    let result = rows(messages);
+    let names: Vec<&str> = result[0].columns().iter().map(|c| c.name()).collect();
+    assert_eq!(names, ["id", "ts", "d", "b", "n", "f", "c", "t"]);
+    let seen: Vec<Vec<Option<&str>>> = result
+        .iter()
+        .map(|row| (0..row.len()).map(|i| row.get(i)).collect())
+        .collect();
+    let some = |texts: [&'static str; 8]| texts.map(Some).to_vec();
+    let mut last = vec![Some("3"), Some("1969-12-31 23:59:59")];
+    last.extend([None; 6]);
+    assert_eq!(
+        seen,
+        vec![
+            some([
+                "1",
+                "2026-12-16 04:31:55.123456",
+                "2026-12-16",
+                "t",
+                "1.50",
+                "0.1",
+                "a  ",
+                " "
+            ]),
+            some([
+                "2",
+                "2026-12-16 04:31:55.12",
+                "1999-01-02",
+                "f",
+                "-2.00",
+                "1e+20",
+                "abc",
+                "x"
+            ]),
+            last,
+        ]
+    );
+}
+
 /// Covers: an engine error becomes an ErrorResponse with a SQLSTATE, and the
 /// connection stays usable. Also a parse error gets 42601.
 #[tokio::test]

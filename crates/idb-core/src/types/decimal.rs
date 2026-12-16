@@ -1,57 +1,128 @@
-//! Fixed-scale decimal type backed by an `i64` mantissa.
+//! Decimal type backed by an `i128` mantissa (DB-46).
 //!
 //! A `Decimal` represents `mantissa * 10^(-scale)`. For example
 //! `from_i64_with_scale(12345, 2)` represents `123.45`.
 //!
 //! # Limits
 //!
-//! - `MAX_SCALE = 18` and `MAX_PRECISION = 18` — covers TPC-C's `NUMERIC(12,2)`
-//!   and TPC-H's `NUMERIC(15,2)` with headroom, while ensuring every valid
-//!   value fits in `i64` (whose 19th digit is partial: i64::MAX ≈ 9.22e18).
+//! - A value holds at most 38 digits (`MAX_PRECISION`): `|mantissa| < 10^38`,
+//!   and its scale is at most 38 (`MAX_SCALE`). Arithmetic past that is an
+//!   error, never a wrong value.
+//! - A declared `NUMERIC(p, s)` column stores its values in 8 bytes, so its
+//!   precision is at most 18 (`MAX_COLUMN_PRECISION`). A bare `NUMERIC`
+//!   column stores the wider values too (`tuple`).
 //!
-//! # Arithmetic semantics
+//! # Arithmetic semantics (Postgres `numeric.c`)
 //!
-//! - `add` / `sub` require operands to have the same scale. Cross-scale
-//!   operations return `Error::DecimalArithmetic`. SQL-level scale alignment
-//!   is the planner's job (Phase 11).
-//! - `mul` produces a result whose scale is the sum of operand scales (ANSI SQL
-//!   convention). Intermediate computation uses `i128` to detect overflow.
-//! - `div` produces a result at scale `max(s1, s2)` — NO equal-scale
-//!   requirement: it rescales both operands to that common scale and divides,
-//!   rounding half away from zero. This makes TPC-H Q14's verbatim
-//!   `100.00 * sum(..) / sum(..)` (scale 4 ÷ scale 2) legal. Division by zero
-//!   and mantissa overflow are explicit errors.
+//! - `add` / `sub` require operands to have the same scale (`align_scales`
+//!   makes them so).
+//! - `mul` produces a result whose scale is the sum of operand scales.
+//! - `div` chooses the scale as Postgres' `select_div_scale`: at least 16
+//!   significant digits (`NUMERIC_MIN_SIG_DIGITS`), never less than either
+//!   operand's scale, and rounds half away from zero at that scale.
 
 use serde::{Deserialize, Serialize};
 
 use crate::common::{Error, Result};
 
-/// A fixed-scale decimal value: `mantissa * 10^(-scale)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// A decimal value: `mantissa * 10^(-scale)`, `|mantissa| < 10^38`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(from = "StoredDecimal")]
 pub struct Decimal {
+    mantissa: i128,
+    scale: u8,
+}
+
+/// The serde form, the one written before DB-46 (an i64 mantissa), so a
+/// catalog that holds a decimal default still reads. A value wider than an
+/// i64 cannot be serialized (`Serialize` errors).
+#[derive(Serialize, Deserialize)]
+struct StoredDecimal {
     mantissa: i64,
     scale: u8,
 }
 
+impl From<StoredDecimal> for Decimal {
+    fn from(stored: StoredDecimal) -> Self {
+        Decimal {
+            mantissa: i128::from(stored.mantissa),
+            scale: stored.scale,
+        }
+    }
+}
+
+impl Serialize for Decimal {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mantissa = self.mantissa_i64().ok_or_else(|| {
+            <S::Error as serde::ser::Error>::custom(format!(
+                "numeric value {}e-{} is wider than 18 digits and cannot be stored here",
+                self.mantissa, self.scale
+            ))
+        })?;
+        StoredDecimal {
+            mantissa,
+            scale: self.scale,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// 10^38: the bound on a mantissa's magnitude.
+const MANTISSA_LIMIT: i128 = 10i128.pow(38);
+
+/// Postgres `NUMERIC_MIN_SIG_DIGITS`: a quotient has at least this many
+/// significant digits.
+const DIVISION_SIGNIFICANT_DIGITS: i32 = 16;
+
 impl Decimal {
     /// Maximum supported scale (digits after the decimal point).
-    /// 18 ensures every valid value fits in `i64` with room for arithmetic.
-    pub const MAX_SCALE: u8 = 18;
+    pub const MAX_SCALE: u8 = 38;
 
-    /// Maximum supported precision (total significant digits).
-    /// Equal to MAX_SCALE; further widening would require switching to `i128`.
-    pub const MAX_PRECISION: u8 = 18;
+    /// Maximum supported precision (total significant digits) of a value.
+    pub const MAX_PRECISION: u8 = 38;
 
-    /// Construct from a raw mantissa + scale.
-    /// Asserts `scale <= MAX_SCALE`.
+    /// Maximum precision of a declared `NUMERIC(p, s)` column: its values are
+    /// stored in 8 bytes (an i64 mantissa).
+    pub const MAX_COLUMN_PRECISION: u8 = 18;
+
+    /// Construct from an i64 mantissa + scale. Asserts `scale <= MAX_SCALE`.
     pub const fn from_i64_with_scale(mantissa: i64, scale: u8) -> Self {
         assert!(scale <= Self::MAX_SCALE, "Decimal scale exceeds MAX_SCALE");
-        Self { mantissa, scale }
+        Self {
+            mantissa: mantissa as i128,
+            scale,
+        }
+    }
+
+    /// Construct from an i128 mantissa + scale; an error past 38 digits or a
+    /// scale past `MAX_SCALE`.
+    pub fn from_i128_with_scale(mantissa: i128, scale: u8) -> Result<Self> {
+        if scale > Self::MAX_SCALE {
+            return Err(Error::DecimalArithmetic(format!(
+                "numeric scale {scale} exceeds the maximum {}",
+                Self::MAX_SCALE
+            )));
+        }
+        if mantissa.unsigned_abs() >= MANTISSA_LIMIT.unsigned_abs() {
+            return Err(Error::DecimalArithmetic(format!(
+                "numeric value overflow: more than {} digits",
+                Self::MAX_PRECISION
+            )));
+        }
+        Ok(Self { mantissa, scale })
     }
 
     /// Raw integer mantissa.
-    pub const fn mantissa(&self) -> i64 {
+    pub const fn mantissa(&self) -> i128 {
         self.mantissa
+    }
+
+    /// The mantissa when it fits an i64 (every value of a declared column).
+    pub fn mantissa_i64(&self) -> Option<i64> {
+        i64::try_from(self.mantissa).ok()
     }
 
     /// Number of digits after the decimal point.
@@ -71,12 +142,14 @@ impl Decimal {
             return false;
         }
         let abs = self.mantissa.unsigned_abs();
-        // 10^precision; saturates if precision > 19 (out of u64 range).
-        let bound = 10_u64.checked_pow(precision as u32).unwrap_or(u64::MAX);
+        // 10^precision; saturates past u128 (precision > 38).
+        let bound = 10_u128
+            .checked_pow(u32::from(precision))
+            .unwrap_or(u128::MAX);
         abs >= bound
     }
 
-    /// Add two same-scale decimals. Errors on scale mismatch or i64 overflow.
+    /// Add two same-scale decimals. Errors on scale mismatch or overflow.
     pub fn add(&self, other: &Decimal) -> Result<Decimal> {
         if self.scale != other.scale {
             return Err(Error::DecimalArithmetic(format!(
@@ -90,13 +163,10 @@ impl Decimal {
                 self.mantissa, other.mantissa
             ))
         })?;
-        Ok(Decimal {
-            mantissa,
-            scale: self.scale,
-        })
+        Decimal::from_i128_with_scale(mantissa, self.scale)
     }
 
-    /// Subtract two same-scale decimals. Errors on scale mismatch or i64 overflow.
+    /// Subtract two same-scale decimals. Errors on scale mismatch or overflow.
     pub fn sub(&self, other: &Decimal) -> Result<Decimal> {
         if self.scale != other.scale {
             return Err(Error::DecimalArithmetic(format!(
@@ -110,22 +180,14 @@ impl Decimal {
                 self.mantissa, other.mantissa
             ))
         })?;
-        Ok(Decimal {
-            mantissa,
-            scale: self.scale,
-        })
+        Decimal::from_i128_with_scale(mantissa, self.scale)
     }
 
-    /// Multiply two decimals. Result scale = sum of operand scales (ANSI SQL).
-    /// Errors if the result scale exceeds `MAX_SCALE`, or the i64 mantissa overflows
-    /// (intermediate computed in i128).
+    /// Multiply two decimals. Result scale = sum of operand scales (Postgres
+    /// `numeric_mul`). Errors if that scale exceeds `MAX_SCALE` or the product
+    /// passes 38 digits.
     pub fn mul(&self, other: &Decimal) -> Result<Decimal> {
-        let result_scale = self.scale.checked_add(other.scale).ok_or_else(|| {
-            Error::DecimalArithmetic(format!(
-                "mul: scale sum overflow: {} + {}",
-                self.scale, other.scale
-            ))
-        })?;
+        let result_scale = self.scale + other.scale;
         if result_scale > Self::MAX_SCALE {
             return Err(Error::DecimalArithmetic(format!(
                 "mul: result scale {} exceeds MAX_SCALE {}",
@@ -133,113 +195,135 @@ impl Decimal {
                 Self::MAX_SCALE
             )));
         }
-        let product = (self.mantissa as i128) * (other.mantissa as i128);
-        if product > i64::MAX as i128 || product < i64::MIN as i128 {
-            return Err(Error::DecimalArithmetic(format!(
+        let product = self.mantissa.checked_mul(other.mantissa).ok_or_else(|| {
+            Error::DecimalArithmetic(format!(
                 "mul: mantissa overflow: {} * {}",
                 self.mantissa, other.mantissa
-            )));
-        }
-        Ok(Decimal {
-            mantissa: product as i64,
-            scale: result_scale,
-        })
+            ))
+        })?;
+        Decimal::from_i128_with_scale(product, result_scale)
     }
 
-    /// Divide two decimals; result scale is `max(self.scale, other.scale)` —
-    /// there is NO equal-scale requirement (unlike `add`/`sub`), so TPC-H
-    /// Q14's verbatim left-associative `100.00 * sum(..) / sum(..)` (a
-    /// scale-4 ÷ scale-2 division) is legal and yields a scale-4 result.
-    ///
-    /// TRUE decimal division: rescale both operands' mantissas to the common
-    /// scale `s = max(s1, s2)`, then the result mantissa is
-    /// `round_half_away_from_zero(a_scaled · 10^s / b_scaled)`. Rounding is
-    /// HALF AWAY FROM ZERO (SQL rounding): a tie rounds up in magnitude,
-    /// symmetric across sign (`5/2 → 3`, `-5/2 → -3`). The scaled numerator
-    /// lives in `i128`; every widening multiply is checked and the final
-    /// narrow to `i64` is checked, so any overflow is an error, never a wrong
-    /// value. Division by zero is an explicit error.
+    /// Divide two decimals at the scale Postgres' `select_div_scale` picks
+    /// (module doc), rounding half away from zero. Division by zero, a scale
+    /// past `MAX_SCALE` and a quotient past 38 digits are errors.
     pub fn div(&self, other: &Decimal) -> Result<Decimal> {
         if other.mantissa == 0 {
             return Err(Error::DecimalArithmetic("div: division by zero".into()));
         }
-        let result_scale = self.scale.max(other.scale);
-        // Rescale each operand to the common scale (only the lower-scale one
-        // actually gains digits). A single rescale is safe in i128 —
-        // |m|·10^s ≤ 1e18·1e18 = 1e36 < i128::MAX — but stays checked per the
-        // division contract.
-        let a_scaled = rescale_mantissa(self.mantissa, self.scale, result_scale)?;
-        let b_scaled = rescale_mantissa(other.mantissa, other.scale, result_scale)?;
-        // Mantissa at scale s is round(a_scaled·10^s / b_scaled). The ·10^s is
-        // checked: a near-i64 dividend at a high scale can push the numerator
-        // past i128.
-        let numerator = a_scaled
-            .checked_mul(10i128.pow(result_scale as u32))
-            .ok_or_else(|| {
-                Error::DecimalArithmetic(format!(
-                    "div: numerator overflow: {} / {} at scale {}",
-                    self.mantissa, other.mantissa, result_scale
-                ))
-            })?;
-        let mantissa = div_i128_round_half_away(numerator, b_scaled);
-        let mantissa = i64::try_from(mantissa).map_err(|_| {
-            Error::DecimalArithmetic(format!(
-                "div: result mantissa overflows i64: {} / {} at scale {}",
-                self.mantissa, other.mantissa, result_scale
-            ))
-        })?;
-        Ok(Decimal {
-            mantissa,
-            scale: result_scale,
-        })
+        let result_scale = division_scale(self, other);
+        if result_scale > i32::from(Self::MAX_SCALE) {
+            return Err(Error::DecimalArithmetic(format!(
+                "div: the quotient needs scale {result_scale}, more than {}",
+                Self::MAX_SCALE
+            )));
+        }
+        let result_scale = result_scale as u8;
+        // m1·10^-s1 / (m2·10^-s2) at scale r has mantissa
+        // round(m1·10^(r - s1 + s2) / m2); r >= s1, so the power is >= 0.
+        let exponent = u32::from(result_scale - self.scale + other.scale);
+        let magnitude = long_divide(
+            self.mantissa.unsigned_abs(),
+            other.mantissa.unsigned_abs(),
+            exponent,
+        )?;
+        let negative = (self.mantissa < 0) != (other.mantissa < 0);
+        let magnitude = i128::try_from(magnitude).map_err(|_| quotient_overflow())?;
+        let mantissa = if negative { -magnitude } else { magnitude };
+        Decimal::from_i128_with_scale(mantissa, result_scale)
     }
 }
 
+/// Postgres `select_div_scale` (numeric.c, REL_18): the weight and first
+/// digit are those of the base-10000 form Postgres stores.
+fn division_scale(dividend: &Decimal, divisor: &Decimal) -> i32 {
+    let (weight1, first1) = base10000_lead(dividend);
+    let (weight2, first2) = base10000_lead(divisor);
+    let mut quotient_weight = weight1 - weight2;
+    if first1 <= first2 {
+        quotient_weight -= 1;
+    }
+    let scale = DIVISION_SIGNIFICANT_DIGITS - quotient_weight * 4;
+    scale
+        .max(i32::from(dividend.scale))
+        .max(i32::from(divisor.scale))
+        .max(0)
+}
+
+/// The weight (power of 10000) and value of the leading nonzero base-10000
+/// digit of `d`; `(0, 0)` for zero, as Postgres.
+fn base10000_lead(d: &Decimal) -> (i32, u128) {
+    let magnitude = d.mantissa.unsigned_abs();
+    if magnitude == 0 {
+        return (0, 0);
+    }
+    let digit_count = magnitude.ilog10() as i32 + 1;
+    // The leading decimal digit's power of ten, and the base-10000 group
+    // (aligned at the decimal point) that holds it.
+    let exponent = digit_count - 1 - i32::from(d.scale);
+    let weight = exponent.div_euclid(4);
+    let group_digits = exponent - weight * 4 + 1;
+    assert!((1..=4).contains(&group_digits));
+    // The group's low digits can lie past the mantissa's last digit
+    // (0.003 is the group 0030): then they are zeros.
+    let first = if digit_count >= group_digits {
+        magnitude / 10u128.pow((digit_count - group_digits) as u32)
+    } else {
+        magnitude * 10u128.pow((group_digits - digit_count) as u32)
+    };
+    assert!((1..10_000).contains(&first));
+    (weight, first)
+}
+
+/// round(dividend · 10^exponent / divisor), half away from zero, by long
+/// division one decimal digit at a time so no intermediate overflows
+/// silently: an error when one would.
+fn long_divide(dividend: u128, divisor: u128, exponent: u32) -> Result<u128> {
+    assert!(divisor != 0);
+    let limit = MANTISSA_LIMIT.unsigned_abs();
+    let mut quotient = dividend / divisor;
+    let mut remainder = dividend % divisor;
+    // Bounded: `exponent` <= 2 * MAX_SCALE.
+    for _ in 0..exponent {
+        let widened = remainder.checked_mul(10).ok_or_else(quotient_overflow)?;
+        quotient = quotient
+            .checked_mul(10)
+            .and_then(|q| q.checked_add(widened / divisor))
+            .filter(|&q| q < limit)
+            .ok_or_else(quotient_overflow)?;
+        remainder = widened % divisor;
+    }
+    // remainder < divisor < 10^38, so twice it fits a u128.
+    if 2 * remainder >= divisor {
+        quotient += 1;
+    }
+    Ok(quotient)
+}
+
+fn quotient_overflow() -> Error {
+    Error::DecimalArithmetic("div: numeric quotient overflow: more than 38 digits".into())
+}
+
 /// `a` and `b` at the larger of their scales, exactly: Postgres adds and
-/// subtracts numerics at the larger scale (`1.5 + 1.50` is `3.00`). Values of
-/// one constrained column already share a scale (the binder aligns them), so
-/// this only rescales an unconstrained numeric (DB-04). An error when the
-/// widened mantissa does not fit an i64.
+/// subtracts numerics at the larger scale (`1.5 + 1.50` is `3.00`). An error
+/// when the widened mantissa passes 38 digits.
 pub fn align_scales(a: &Decimal, b: &Decimal) -> Result<(Decimal, Decimal)> {
     let scale = a.scale.max(b.scale);
     let widen = |d: &Decimal| -> Result<Decimal> {
-        let mantissa = rescale_mantissa(d.mantissa, d.scale, scale)?;
-        let mantissa = i64::try_from(mantissa).map_err(|_| {
-            Error::DecimalArithmetic(format!(
-                "numeric overflow: {} at scale {} does not fit at scale {scale}",
-                d.mantissa, d.scale
-            ))
-        })?;
-        Ok(Decimal { mantissa, scale })
+        let mantissa = 10i128
+            .checked_pow(u32::from(scale - d.scale))
+            .and_then(|factor| d.mantissa.checked_mul(factor))
+            .ok_or_else(|| {
+                Error::DecimalArithmetic(format!(
+                    "numeric overflow: {} at scale {} does not fit at scale {scale}",
+                    d.mantissa, d.scale
+                ))
+            })?;
+        Decimal::from_i128_with_scale(mantissa, scale)
     };
     let (a, b) = (widen(a)?, widen(b)?);
     assert_eq!(a.scale, b.scale);
     Ok((a, b))
-}
-
-/// Widen `mantissa` (interpreted at `from_scale`) to `to_scale`, in `i128`.
-/// `to_scale >= from_scale` is guaranteed by the callers (`div` and
-/// `align_scales` pick the max of the two operand scales).
-///
-/// The `checked_mul` Err path is UNREACHABLE from a validly-constructed
-/// `Decimal`: the mantissa is an `i64` (|m| ≤ ~9.2e18) and both scales are
-/// bounded by `MAX_SCALE` (18), so the widening factor is at most `10^18` and
-/// the product is at most ~9.2e18·10^18 ≈ 9.2e36 < `i128::MAX` (~1.7e38) — it
-/// cannot overflow. The check is kept as defense-in-depth: the derived serde
-/// `Deserialize` does NOT re-validate the `scale ≤ MAX_SCALE` invariant that
-/// `from_i64_with_scale` asserts, so a corrupt/hand-forged blob could carry an
-/// out-of-range scale; a checked Err is the correct crash-on-corruption
-/// response, never a wrapped value.
-fn rescale_mantissa(mantissa: i64, from_scale: u8, to_scale: u8) -> Result<i128> {
-    debug_assert!(to_scale >= from_scale, "rescale_mantissa: narrowing");
-    (mantissa as i128)
-        .checked_mul(10i128.pow((to_scale - from_scale) as u32))
-        .ok_or_else(|| {
-            Error::DecimalArithmetic(format!(
-                "div: rescale overflow: {} from scale {} to {}",
-                mantissa, from_scale, to_scale
-            ))
-        })
 }
 
 /// Integer division rounding half away from zero (SQL rounding), instead of
@@ -266,6 +350,13 @@ pub fn div_i128_round_half_away(num: i128, den: i128) -> i128 {
 mod tests {
     use super::*;
 
+    fn d(mantissa: i128, scale: u8) -> Decimal {
+        Decimal::from_i128_with_scale(mantissa, scale).unwrap()
+    }
+
+    /// 10^38 - 1, the widest mantissa.
+    const WIDEST: i128 = MANTISSA_LIMIT - 1;
+
     #[test]
     fn from_i64_with_scale_basic() {
         let d = Decimal::from_i64_with_scale(12345, 2);
@@ -278,7 +369,18 @@ mod tests {
     #[test]
     #[should_panic(expected = "Decimal scale exceeds MAX_SCALE")]
     fn from_i64_with_scale_panics_above_max() {
-        let _ = Decimal::from_i64_with_scale(0, 19);
+        let _ = Decimal::from_i64_with_scale(0, 39);
+    }
+
+    /// The 38-digit bound holds at construction: 10^38 - 1 is a value,
+    /// 10^38 (either sign) and scale 39 are errors.
+    #[test]
+    fn from_i128_with_scale_bounds() {
+        assert!(Decimal::from_i128_with_scale(WIDEST, 38).is_ok());
+        assert!(Decimal::from_i128_with_scale(-WIDEST, 0).is_ok());
+        assert!(Decimal::from_i128_with_scale(MANTISSA_LIMIT, 0).is_err());
+        assert!(Decimal::from_i128_with_scale(-MANTISSA_LIMIT, 0).is_err());
+        assert!(Decimal::from_i128_with_scale(1, 39).is_err());
     }
 
     #[test]
@@ -298,166 +400,147 @@ mod tests {
         let d = Decimal::from_i64_with_scale(-1000, 0);
         assert!(!d.exceeds_precision(4));
         assert!(d.exceeds_precision(3));
+        // The widest value has 38.
+        assert!(!self::d(WIDEST, 0).exceeds_precision(38));
+        assert!(self::d(WIDEST, 0).exceeds_precision(37));
     }
 
     #[test]
     fn add_same_scale() {
         // 1.23 + 4.56 = 5.79
-        let a = Decimal::from_i64_with_scale(123, 2);
-        let b = Decimal::from_i64_with_scale(456, 2);
-        let r = a.add(&b).unwrap();
-        assert_eq!(r.mantissa(), 579);
-        assert_eq!(r.scale(), 2);
+        let r = d(123, 2).add(&d(456, 2)).unwrap();
+        assert_eq!(r, d(579, 2));
     }
 
     #[test]
     fn add_scale_mismatch_errors() {
-        let a = Decimal::from_i64_with_scale(123, 2);
-        let b = Decimal::from_i64_with_scale(456, 3);
-        let err = a.add(&b).unwrap_err();
+        let err = d(1, 1).add(&d(1, 2)).unwrap_err();
         assert!(matches!(err, Error::DecimalArithmetic(ref m) if m.contains("scale mismatch")));
     }
 
+    /// Postgres 18 with 38 nines plus 1 gives 39 digits; past this engine's
+    /// 38 the sum is an error, never a wrapped value. Past i64 is fine now.
     #[test]
     fn add_overflow_errors() {
-        let a = Decimal::from_i64_with_scale(i64::MAX, 0);
-        let b = Decimal::from_i64_with_scale(1, 0);
-        let err = a.add(&b).unwrap_err();
+        let err = d(WIDEST, 0).add(&d(1, 0)).unwrap_err();
         assert!(matches!(err, Error::DecimalArithmetic(ref m) if m.contains("overflow")));
+        let r = d(i128::from(i64::MAX), 0).add(&d(1, 0)).unwrap();
+        assert_eq!(r.mantissa(), i128::from(i64::MAX) + 1);
     }
 
     #[test]
     fn sub_same_scale() {
         // 5.79 - 1.23 = 4.56
-        let a = Decimal::from_i64_with_scale(579, 2);
-        let b = Decimal::from_i64_with_scale(123, 2);
-        let r = a.sub(&b).unwrap();
-        assert_eq!(r.mantissa(), 456);
-        assert_eq!(r.scale(), 2);
+        assert_eq!(d(579, 2).sub(&d(123, 2)).unwrap(), d(456, 2));
     }
 
     #[test]
     fn sub_overflow_errors() {
-        let a = Decimal::from_i64_with_scale(i64::MIN, 0);
-        let b = Decimal::from_i64_with_scale(1, 0);
-        let err = a.sub(&b).unwrap_err();
+        let err = d(-WIDEST, 0).sub(&d(1, 0)).unwrap_err();
         assert!(matches!(err, Error::DecimalArithmetic(ref m) if m.contains("overflow")));
     }
 
     #[test]
     fn mul_scale_sums() {
-        // 1.23 * 4.5 = 5.535 (scale 2 + scale 1 = scale 3)
-        let a = Decimal::from_i64_with_scale(123, 2);
-        let b = Decimal::from_i64_with_scale(45, 1);
-        let r = a.mul(&b).unwrap();
-        assert_eq!(r.mantissa(), 5535);
-        assert_eq!(r.scale(), 3);
+        // Postgres 18: 1.23 * 4.5 = 5.535; 1.2345 * 0.07 = 0.086415.
+        assert_eq!(d(123, 2).mul(&d(45, 1)).unwrap(), d(5535, 3));
+        assert_eq!(d(12345, 4).mul(&d(7, 2)).unwrap(), d(86415, 6));
     }
 
+    /// A product past 38 digits is an error, both when it passes 10^38 and
+    /// when it overflows the i128 itself.
     #[test]
-    fn mul_uses_i128_intermediate() {
-        // i64::MAX * 2 overflows i64 but fits in i128. We must catch it.
-        let a = Decimal::from_i64_with_scale(i64::MAX, 0);
-        let b = Decimal::from_i64_with_scale(2, 0);
-        let err = a.mul(&b).unwrap_err();
+    fn mul_overflow_errors() {
+        let err = d(WIDEST, 0).mul(&d(2, 0)).unwrap_err();
+        assert!(matches!(err, Error::DecimalArithmetic(ref m) if m.contains("overflow")));
+        let err = d(WIDEST, 0).mul(&d(WIDEST, 0)).unwrap_err();
         assert!(matches!(err, Error::DecimalArithmetic(ref m) if m.contains("mantissa overflow")));
     }
 
     #[test]
     fn mul_result_scale_overflow_errors() {
-        let a = Decimal::from_i64_with_scale(1, 10);
-        let b = Decimal::from_i64_with_scale(1, 10);
-        let err = a.mul(&b).unwrap_err();
-        // 10 + 10 = 20 > MAX_SCALE (18).
+        // 20 + 20 = 40 > MAX_SCALE (38).
+        let err = d(1, 20).mul(&d(1, 20)).unwrap_err();
         assert!(matches!(err, Error::DecimalArithmetic(ref m) if m.contains("MAX_SCALE")));
     }
 
+    /// Each case is the Postgres 18 result text (psql, 2026-12-16): the
+    /// scale from `select_div_scale` and the rounded digits.
     #[test]
-    fn div_is_true_decimal_division_rounded() {
-        // Equal-scale: 10.00 / 4.00 = 2.50, result scale = max(2,2) = 2.
-        let a = Decimal::from_i64_with_scale(1000, 2);
-        let b = Decimal::from_i64_with_scale(400, 2);
-        let r = a.div(&b).unwrap();
-        assert_eq!(r.mantissa(), 250);
-        assert_eq!(r.scale(), 2);
-        // 7 / 3 at scale 0: 2.33… rounds to 2; -7 / 3 → -2 (symmetric).
-        let a = Decimal::from_i64_with_scale(7, 0);
-        let b = Decimal::from_i64_with_scale(3, 0);
-        assert_eq!(a.div(&b).unwrap().mantissa(), 2);
-        let a = Decimal::from_i64_with_scale(-7, 0);
-        assert_eq!(a.div(&b).unwrap().mantissa(), -2);
-        // Half cases round AWAY FROM ZERO: 5/2 → 3, -5/2 → -3 (both signs).
-        let a = Decimal::from_i64_with_scale(5, 0);
-        let b = Decimal::from_i64_with_scale(2, 0);
-        assert_eq!(a.div(&b).unwrap().mantissa(), 3);
-        let a = Decimal::from_i64_with_scale(-5, 0);
-        assert_eq!(a.div(&b).unwrap().mantissa(), -3);
-        // 2/3 at scale 0: 0.67 rounds to 1 (truncation would give 0).
-        let a = Decimal::from_i64_with_scale(2, 0);
-        let b = Decimal::from_i64_with_scale(3, 0);
-        assert_eq!(a.div(&b).unwrap().mantissa(), 1);
-    }
-
-    #[test]
-    fn div_mixed_scale_takes_max_scale() {
-        // scale4 ÷ scale2 → scale max(4,2)=4. 7.0000 / 2.00 = 3.5000.
-        //   a_scaled = 70000·10^(4-4) = 70000 ; b_scaled = 200·10^(4-2) = 20000
-        //   round(70000·10^4 / 20000) = round(700000000/20000) = 35000
-        let a = Decimal::from_i64_with_scale(70000, 4);
-        let b = Decimal::from_i64_with_scale(200, 2);
-        let r = a.div(&b).unwrap();
-        assert_eq!(r.mantissa(), 35000);
-        assert_eq!(r.scale(), 4);
-        // Reverse operand order → same max scale 4. -2.00 / 4.0000 = -0.5000.
-        //   a_scaled = -200·10^2 = -20000 ; b_scaled = 40000
-        //   round(-20000·10^4 / 40000) = round(-200000000/40000) = -5000
-        let a = Decimal::from_i64_with_scale(-200, 2);
-        let b = Decimal::from_i64_with_scale(40000, 4);
-        let r = a.div(&b).unwrap();
-        assert_eq!(r.mantissa(), -5000);
-        assert_eq!(r.scale(), 4);
+    fn div_matches_postgres() {
+        // (dividend, divisor, quotient), each as (mantissa, scale).
+        type Operand = (i128, u8);
+        let cases: [(Operand, Operand, Operand); 16] = [
+            // 1*1.0/127 = 0.00787401574803149606
+            ((10, 1), (127, 0), (787401574803149606, 20)),
+            // 1/3.0 = 0.33333333333333333333
+            ((1, 0), (30, 1), (33333333333333333333, 20)),
+            // 100.0/3 = 33.3333333333333333
+            ((1000, 1), (3, 0), (333333333333333333, 16)),
+            // 5000.0/3 = 1666.6666666666666667 (rounded up)
+            ((50000, 1), (3, 0), (16666666666666666667, 16)),
+            // 2.0/3 = 0.66666666666666666667
+            ((20, 1), (3, 0), (66666666666666666667, 20)),
+            // 1.0/0.003 = 333.3333333333333333
+            ((10, 1), (3, 3), (3333333333333333333, 16)),
+            // -1.0/3 = -0.33333333333333333333
+            ((-10, 1), (3, 0), (-33333333333333333333, 20)),
+            // 0.0001/10000 = 0.0000000100000000000000000000
+            ((1, 4), (10000, 0), (100000000000000000000, 28)),
+            // 5/2.0 = 2.5000000000000000; -5/2.0 = -2.5000000000000000
+            ((5, 0), (20, 1), (25000000000000000, 16)),
+            ((-5, 0), (20, 1), (-25000000000000000, 16)),
+            // 2/2.0 = 1.00000000000000000000 (equal first digits: one more group)
+            ((2, 0), (20, 1), (100000000000000000000, 20)),
+            // 0.5/0.25 = 2.0000000000000000
+            ((5, 1), (25, 2), (20000000000000000, 16)),
+            // 1.0/9999 = 0.00010001000100010001; 1.0/10000 = 0.000100000000000000000000
+            ((10, 1), (9999, 0), (10001000100010001, 20)),
+            ((10, 1), (10000, 0), (100000000000000000000, 24)),
+            // 123456789012345678.0/3 = 41152263004115226.0 (the input's scale wins)
+            ((1234567890123456780, 1), (3, 0), (411522630041152260, 1)),
+            // 1.2345 (numeric(10,4)) / 0.07 (numeric(6,2)) = 17.6357142857142857
+            ((12345, 4), (7, 2), (176357142857142857, 16)),
+        ];
+        for ((m1, s1), (m2, s2), (m, s)) in cases {
+            let r = d(m1, s1).div(&d(m2, s2)).unwrap();
+            assert_eq!(r, d(m, s), "{m1}e-{s1} / {m2}e-{s2}");
+        }
     }
 
     #[test]
     fn div_by_zero_errors() {
-        // Zero divisor at any scale is an explicit error, not a NaN/panic.
-        let a = Decimal::from_i64_with_scale(5, 0);
-        let b = Decimal::from_i64_with_scale(0, 4);
-        let err = a.div(&b).unwrap_err();
+        let err = d(5, 0).div(&d(0, 4)).unwrap_err();
         assert!(matches!(err, Error::DecimalArithmetic(ref m) if m.contains("division by zero")));
     }
 
+    /// Postgres 18 gives `7 / 1e-30` as a 31-digit integer at scale 30: 61
+    /// digits, past this engine's 38, so an error. `1e-30 / 7` needs scale
+    /// 48, past MAX_SCALE: an error too, never a rounded-off value.
     #[test]
-    fn div_numerator_overflow_errors() {
-        // i64::MAX (scale 0) ÷ 1e-18 (scale 18): result_scale = max(0,18) = 18.
-        // Rescaling i64::MAX up to scale 18 is i64::MAX·10^18 ≈ 9.2e36, which is
-        // < i128::MAX (~1.7e38) — so the rescale SUCCEEDS. It is the subsequent
-        // numerator ·10^18 (≈ 9.2e54) that overflows i128. So this exercises
-        // div()'s own numerator `checked_mul` Err path, NOT `rescale_mantissa`'s
-        // (that one is unreachable from validly-constructed Decimals — see its
-        // doc comment).
-        let a = Decimal::from_i64_with_scale(i64::MAX, 0);
-        let b = Decimal::from_i64_with_scale(1, 18);
-        let err = a.div(&b).unwrap_err();
-        assert!(matches!(err, Error::DecimalArithmetic(ref m) if m.contains("numerator overflow")));
+    fn div_past_the_limit_errors() {
+        let err = d(7, 0).div(&d(1, 30)).unwrap_err();
+        assert!(matches!(err, Error::DecimalArithmetic(ref m) if m.contains("overflow")));
+        let err = d(1, 30).div(&d(7, 0)).unwrap_err();
+        assert!(matches!(err, Error::DecimalArithmetic(ref m) if m.contains("scale")));
     }
 
     #[test]
     fn serde_roundtrip_via_bincode() {
-        // bincode is already a runtime dep (used for catalog blob serialization).
-        // serde_json would also work but isn't in deps; bincode covers the
-        // serde-derive correctness check we actually need.
+        // bincode is the catalog's encoding; the serde form keeps the i64
+        // mantissa a catalog written before DB-46 holds.
         let d = Decimal::from_i64_with_scale(12345, 2);
         let bytes = bincode::serialize(&d).unwrap();
+        assert_eq!(bytes.len(), 9);
         let back: Decimal = bincode::deserialize(&bytes).unwrap();
         assert_eq!(back, d);
+        assert!(bincode::serialize(&self::d(WIDEST, 0)).is_err());
     }
 
     /// Postgres 18: `1.5 + 1.50` is `3.00` (the larger scale); a value that
     /// cannot widen to the other's scale is an error, never a rounded value.
     #[test]
     fn align_scales_widens_the_smaller_scale() {
-        let d = Decimal::from_i64_with_scale;
         assert_eq!(
             align_scales(&d(15, 1), &d(150, 2)).unwrap(),
             (d(150, 2), d(150, 2))
@@ -466,6 +549,6 @@ mod tests {
             align_scales(&d(7, 0), &d(-3, 0)).unwrap(),
             (d(7, 0), d(-3, 0))
         );
-        assert!(align_scales(&d(i64::MAX, 0), &d(1, 1)).is_err());
+        assert!(align_scales(&d(WIDEST, 0), &d(1, 1)).is_err());
     }
 }

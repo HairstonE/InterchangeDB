@@ -29,11 +29,72 @@ pub const RECURSION_LIMIT: usize = 58;
 /// Empty input yields an empty `Vec`. Syntax errors surface as
 /// `Error::SqlParse` carrying sqlparser's diagnostic.
 pub fn parse(sql: &str) -> Result<Vec<Statement>> {
+    let sql = fold_unquoted_words(sql)?;
     Parser::new(&GenericDialect {})
         .with_recursion_limit(RECURSION_LIMIT)
-        .try_with_sql(sql)
+        .try_with_sql(&sql)
         .and_then(|mut parser| parser.parse_statements())
         .map_err(|e| Error::SqlParse(e.to_string()))
+}
+
+/// Postgres folds an unquoted identifier to lower case (`world_H` is
+/// `world_h`) and keeps a quoted one as written. Folding every unquoted word
+/// of the text (keywords too, which are case-blind) before parsing makes every
+/// name comparison after it agree (DB-46). Only ASCII letters fold, as in
+/// Postgres, so byte offsets do not move. A text that does not tokenize is
+/// returned as is, so the parser reports its error.
+fn fold_unquoted_words(sql: &str) -> Result<String> {
+    let mut folded = sql.to_string();
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location() else {
+        return Ok(folded);
+    };
+    let line_starts = line_starts(sql);
+    for token in &tokens {
+        let Token::Word(word) = &token.token else {
+            continue;
+        };
+        if word.quote_style.is_some() || !word.value.bytes().any(|b| b.is_ascii_uppercase()) {
+            continue;
+        }
+        let start = byte_offset(sql, &line_starts, &token.span.start)?;
+        let end = byte_offset(sql, &line_starts, &token.span.end)?;
+        assert_eq!(
+            sql[start..end],
+            word.value,
+            "an unquoted word is its own text"
+        );
+        folded[start..end].make_ascii_lowercase();
+    }
+    assert_eq!(folded.len(), sql.len());
+    Ok(folded)
+}
+
+/// The byte offset of each line's first character.
+fn line_starts(sql: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    starts.extend(sql.match_indices('\n').map(|(at, _)| at + 1));
+    starts
+}
+
+/// The byte offset of a tokenizer location (1-based line and character
+/// column); the end of the text has no character and maps to its length.
+fn byte_offset(sql: &str, line_starts: &[usize], location: &Location) -> Result<usize> {
+    let line = usize::try_from(location.line)
+        .ok()
+        .and_then(|l| l.checked_sub(1));
+    let column = usize::try_from(location.column)
+        .ok()
+        .and_then(|c| c.checked_sub(1));
+    let (Some(line), Some(column)) = (line, column) else {
+        return Err(Error::Internal("frontend: token without a location".into()));
+    };
+    let start = *line_starts
+        .get(line)
+        .ok_or_else(|| Error::Internal("frontend: line out of range".into()))?;
+    Ok(sql[start..]
+        .char_indices()
+        .nth(column)
+        .map_or(sql.len(), |(at, _)| start + at))
 }
 
 /// The query of a `CREATE [OR REPLACE] VIEW ... AS <query>` statement, as
@@ -44,29 +105,8 @@ pub fn view_body_text(sql: &str) -> Result<&str> {
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize_with_location()
         .map_err(|e| Error::SqlParse(e.to_string()))?;
-    let mut line_starts = vec![0usize];
-    line_starts.extend(sql.match_indices('\n').map(|(at, _)| at + 1));
-    let offset = |location: &Location| -> Result<usize> {
-        let line = usize::try_from(location.line)
-            .ok()
-            .and_then(|l| l.checked_sub(1));
-        let column = usize::try_from(location.column)
-            .ok()
-            .and_then(|c| c.checked_sub(1));
-        let (Some(line), Some(column)) = (line, column) else {
-            return Err(Error::Internal(
-                "CREATE VIEW: token without a location".into(),
-            ));
-        };
-        let start = *line_starts
-            .get(line)
-            .ok_or_else(|| Error::Internal("CREATE VIEW: line out of range".into()))?;
-        // Columns count characters; the end of the text has no character.
-        Ok(sql[start..]
-            .char_indices()
-            .nth(column)
-            .map_or(sql.len(), |(at, _)| start + at))
-    };
+    let line_starts = line_starts(sql);
+    let offset = |location: &Location| byte_offset(sql, &line_starts, location);
     let mut depth = 0usize;
     let mut seen_view = false;
     let mut body_from = None;

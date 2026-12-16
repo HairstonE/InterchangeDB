@@ -930,8 +930,8 @@ impl Expression {
 /// NOTE (deviation from the "SAME type" spec, forced by Decimal reality):
 /// two Decimals unify on SCALE alone, carrying the wider precision. A
 /// `Value`'s precision is unknowable at runtime — `Value::type_of` reports
-/// `MAX_PRECISION` — so the TPC-H `THEN price ELSE 0` shape mixes a column's
-/// declared `Decimal{12,2}` with a literal's `Decimal{MAX_PRECISION,2}`.
+/// `MAX_COLUMN_PRECISION` — so the TPC-H `THEN price ELSE 0` shape mixes a column's
+/// declared `Decimal{12,2}` with a literal's `Decimal{MAX_COLUMN_PRECISION,2}`.
 /// Requiring precision equality would make every Decimal CASE-with-literal
 /// uninferable. This mirrors `infer_binary_op_type`, which also unifies
 /// Decimals by scale and ignores the peer's precision. Every other type
@@ -1001,27 +1001,15 @@ fn infer_binary_op_type(op: BinaryOp, l: ColumnType, r: ColumnType) -> Option<Co
 /// `Decimal` methods:
 /// - Add/Sub take the larger scale (DB-04: the runtime aligns the operands,
 ///   as Postgres; typed operands already share a scale after binding).
-/// - Mul promotes, summing the operand scales.
-/// - Div is native max-scale: result scale = `max(s1, s2)`, no equal-scale
-///   requirement (mirrors `Decimal::div`), so a scale-4 ÷ scale-2 division
-///   (TPC-H Q14) infers a scale-4 result instead of bailing to `None`.
+/// - Mul promotes, summing the operand scales. A sum past what a declared
+///   column holds (`MAX_COLUMN_PRECISION`) types as a bare `Numeric`.
+/// - Div is a bare `Numeric` (DB-46): Postgres' `select_div_scale` picks
+///   the scale from the values, so no one column scale describes it.
 fn decimal_op_type(op: BinaryOp, precision: u8, s1: u8, s2: u8) -> Option<ColumnType> {
     let scale = match op {
         BinaryOp::Add | BinaryOp::Sub => s1.max(s2),
-        BinaryOp::Mul => {
-            // Scales are individually catalog-bounded ≤ MAX_SCALE, so their
-            // sum can't overflow the u8 — but (unlike Div's max()) the sum CAN
-            // exceed MAX_SCALE, and `Decimal::mul` errors (→ NULL) in that case.
-            // Inference must mirror that early-out or it predicts a Decimal type
-            // the runtime resolves to NULL (the silent-NULL divergence class
-            // this file's doc comment forbids).
-            let sum = s1 + s2;
-            if sum > Decimal::MAX_SCALE {
-                return None;
-            }
-            sum
-        }
-        BinaryOp::Div => s1.max(s2),
+        BinaryOp::Mul if s1 + s2 <= Decimal::MAX_COLUMN_PRECISION => s1 + s2,
+        BinaryOp::Mul | BinaryOp::Div => return Some(ColumnType::Numeric),
     };
     Some(ColumnType::Decimal { precision, scale })
 }
@@ -2034,22 +2022,16 @@ mod tests {
                 scale: 6
             })
         );
-        // Div is native max-scale (no equal-scale requirement): mismatched
-        // scale 2 / scale 4 → max(2,4) = scale 4 (mirrors `Decimal::div`).
+        // Div is a bare numeric (DB-46): Postgres 18 picks its scale from
+        // the values (`pg_typeof(1.00 / 3.0000)` is `numeric`, value
+        // 0.33333333333333333333 at scale 20).
         assert_eq!(
             binop(BinaryOp::Div, col(0), col(1)).column_type(&types),
-            Some(ColumnType::Decimal {
-                precision: 12,
-                scale: 4
-            })
+            Some(ColumnType::Numeric)
         );
-        // Equal-scale division keeps that scale: max(2,2) = scale 2.
         assert_eq!(
             binop(BinaryOp::Div, col(0), col(0)).column_type(&types),
-            Some(ColumnType::Decimal {
-                precision: 12,
-                scale: 2
-            })
+            Some(ColumnType::Numeric)
         );
     }
 
@@ -2092,22 +2074,19 @@ mod tests {
         // predict (or vice versa) silently corrupts aggregation.
         //
         // The representative values all share magnitude 6, so no op divides by
-        // zero or overflows i64. Decimal `precision` is MAX_PRECISION because
+        // zero or overflows i64. Decimal `precision` is MAX_COLUMN_PRECISION because
         // `Value::type_of` reports exactly that (a bare value can't recover its
         // column's declared precision); the inference arms carry the left
-        // operand's precision, so both sides read MAX_PRECISION and match.
+        // operand's precision, so both sides read MAX_COLUMN_PRECISION and match.
         let dec_ty = |scale: u8| ColumnType::Decimal {
-            precision: Decimal::MAX_PRECISION,
+            precision: Decimal::MAX_COLUMN_PRECISION,
             scale,
         };
         // The scale-10 entry (still value 6.0, mantissa 6·10^10) exists so Mul
-        // can reach its overflow region: scale10 × scale10 sums to scale 20 >
-        // MAX_SCALE (18), where `Decimal::mul` errors → runtime Null and
-        // inference now returns None — a both-None ⇒ runtime-Null case that
-        // regression-guards the Mul overflow early-out. The scales stopping at 4
-        // left that region structurally unreachable. All entries remain value 6
-        // (6·10^scale fits i64 comfortably), so no op divides by zero or
-        // overflows the numerator.
+        // can pass `MAX_COLUMN_PRECISION`: scale10 × scale10 sums to scale 20,
+        // which a declared column cannot hold, so it infers a bare Numeric
+        // (DB-46). Division always infers a bare Numeric. A bare Numeric
+        // inference holds when the runtime value is a Decimal of any scale.
         let grid: [(ColumnType, Value); 6] = [
             (ColumnType::Int32, Value::Int32(6)),
             (ColumnType::Int64, Value::Int64(6)),
@@ -2121,6 +2100,13 @@ mod tests {
                 for (right_type, right_value) in &grid {
                     let inferred = infer_binary_op_type(op, *left_type, *right_type);
                     let runtime = eval_binary_op(op, left_value.clone(), right_value.clone());
+                    if inferred == Some(ColumnType::Numeric) {
+                        assert!(
+                            matches!(runtime, Value::Decimal(_)),
+                            "{left_type:?} {op:?} {right_type:?}: runtime {runtime:?}"
+                        );
+                        continue;
+                    }
                     assert_eq!(
                         runtime.type_of(),
                         inferred,
@@ -2355,25 +2341,24 @@ mod tests {
 
     #[test]
     fn decimal_div_is_true_decimal_division() {
-        // `Decimal::div` performs real decimal division at scale max(s1,s2),
-        // rounded half away from zero — 10.00 / 4.00 = 2.50 (max(2,2)=2).
+        // `Decimal::div` follows Postgres' `select_div_scale` (DB-46). Postgres
+        // 18: `10.00 / 4.00` is 2.5000000000000000 (scale 16).
         let f = Expression::BinaryOp {
             op: BinaryOp::Div,
             left: Box::new(lit(dec(1000, 2))),
             right: Box::new(lit(dec(400, 2))),
         }
         .compile();
-        assert_eq!(f(&vec![]), dec(250, 2));
-        // Mixed scale: scale4 ÷ scale2 → scale4 (Q14's shape). 9000.0000 /
-        // 200.00 = 45.0000 — the left-associative `100.00 * SUM(x) / SUM(y)`
-        // core, now legal instead of NULL.
+        assert_eq!(f(&vec![]), dec(25_000_000_000_000_000, 16));
+        // Mixed scale, Q14's shape: Postgres 18 `9000.0000 / 200.00` is
+        // 45.0000000000000000 (scale 16).
         let g = Expression::BinaryOp {
             op: BinaryOp::Div,
             left: Box::new(lit(dec(90000000, 4))),
             right: Box::new(lit(dec(20000, 2))),
         }
         .compile();
-        assert_eq!(g(&vec![]), dec(450000, 4));
+        assert_eq!(g(&vec![]), dec(450_000_000_000_000_000, 16));
     }
 
     #[test]
@@ -2771,7 +2756,7 @@ mod tests {
         );
         // Decimal THEN column + Decimal ELSE literal (same scale) → a Decimal
         // at that scale. This is the post-coercion Q14 shape: the binder turns
-        // a bare `0` into `0.00`, whose `type_of` reports MAX_PRECISION (a
+        // a bare `0` into `0.00`, whose `type_of` reports MAX_COLUMN_PRECISION (a
         // value can't recover a declared precision), so unification widens the
         // column's precision to MAX and keeps the shared scale 2. The point is
         // that it UNIFIES (scale-based) rather than erroring on precision.
@@ -2783,7 +2768,7 @@ mod tests {
         assert_eq!(
             dec_case.column_type(&[ColumnType::Int32, dec_ty]),
             Some(ColumnType::Decimal {
-                precision: Decimal::MAX_PRECISION,
+                precision: Decimal::MAX_COLUMN_PRECISION,
                 scale: 2
             })
         );

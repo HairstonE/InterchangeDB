@@ -651,7 +651,17 @@ where
                 .collect();
             let texts = rows
                 .iter()
-                .map(|row| row.iter().map(convert::value_text).collect())
+                .map(|row| {
+                    assert_eq!(
+                        row.len(),
+                        schema.columns.len(),
+                        "a row has one value per column"
+                    );
+                    row.iter()
+                        .zip(&schema.columns)
+                        .map(|(value, column)| convert::value_text(value, &column.ty))
+                        .collect()
+                })
                 .collect();
             let (fields, data_rows) = encode_rows(fields, texts)?;
             let mut response =

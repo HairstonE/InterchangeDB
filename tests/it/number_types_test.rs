@@ -500,10 +500,11 @@ fn round2_outer_reference_keeps_a_user_cast() {
     });
 }
 
-/// Finding 3: a quoted numeric with more digits than the engine's decimal
-/// holds is never rounded into a match. Postgres compares exactly and deletes
-/// nothing; this engine cannot hold 20 fraction digits, so it refuses the
-/// statement with an error that says so (DB-01b design D1), and the row stays.
+/// Finding 3: a quoted numeric with more digits than the column holds is
+/// never rounded into a match. Postgres 18 compares exactly
+/// (`0.333333333333333333 = '0.33333333333333333333'::numeric` is f) and
+/// deletes nothing. DB-46: the engine's numeric holds 38 digits, so it now
+/// compares exactly too; past 38 digits it still refuses ("exactly").
 #[test]
 fn round2_too_precise_quoted_numeric_is_not_rounded() {
     for_each_config(|s, config| {
@@ -511,8 +512,17 @@ fn round2_too_precise_quoted_numeric_is_not_rounded() {
             .unwrap();
         s.execute("INSERT INTO ratios VALUES (1, 0.333333333333333333)")
             .unwrap();
-        let err = s
+        let deleted = s
             .execute("DELETE FROM ratios WHERE amount = '0.33333333333333333333'")
+            .unwrap();
+        assert!(
+            matches!(deleted, QueryResult::Affected(0)),
+            "{config}: {deleted:?}"
+        );
+        let err = s
+            .execute(
+                "DELETE FROM ratios WHERE amount = '0.333333333333333333333333333333333333333'",
+            )
             .expect_err("too many digits");
         assert!(err.to_string().contains("exactly"), "{config}: {err}");
         let got = rows(s.execute("SELECT count(*) FROM ratios").unwrap());
@@ -630,11 +640,15 @@ fn decimal(mantissa: i64, scale: u8) -> Value {
 
 /// Finding 1: text with more fraction digits than the engine holds is the
 /// documented refusal ("exactly"), never a panic, from a literal and from a
-/// parameter (Postgres compares it exactly: false).
+/// parameter. DB-46: the engine holds 38 fraction digits, so 20 compare
+/// exactly as Postgres 18 (`SELECT 1.0 = '0.00000000000000000001'` is f) and
+/// the refusal is checked with 39.
 #[test]
 fn round3_too_many_fraction_digits_is_an_error_not_a_panic() {
     for_each_config(|s, config| {
-        let tiny = "0.00000000000000000001";
+        let got = rows(s.execute("SELECT 1.0 = '0.00000000000000000001'").unwrap());
+        assert_eq!(got, vec![vec![Value::Boolean(false)]], "{config}");
+        let tiny = "0.000000000000000000000000000000000000001";
         let err = s
             .execute(&format!("SELECT 1.0 = '{tiny}'"))
             .expect_err("more than 18 fraction digits");

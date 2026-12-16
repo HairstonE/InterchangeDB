@@ -217,7 +217,7 @@ fn assign_text(text: String, to: ColumnType) -> Result<Value> {
 /// scale 3. Trailing fraction zeros beyond the engine's scale are dropped (the
 /// value is unchanged); a value that still needs more than
 /// `Decimal::MAX_SCALE` fraction digits or `Decimal::MAX_PRECISION` digits is
-/// an error, because the engine's decimal (an i64 mantissa) cannot hold it and
+/// an error, because the engine's decimal cannot hold it and
 /// rounding would change what is compared or computed.
 fn decimal_from_text_exact(text: &str) -> Result<Value> {
     let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
@@ -245,11 +245,7 @@ fn decimal_from_text_exact(text: &str) -> Result<Value> {
     if scale > Decimal::MAX_SCALE {
         return Err(too_precise());
     }
-    let mantissa = i64::try_from(mantissa).map_err(|_| too_precise())?;
-    let decimal = Decimal::from_i64_with_scale(mantissa, scale);
-    if decimal.exceeds_precision(Decimal::MAX_PRECISION) {
-        return Err(too_precise());
-    }
+    let decimal = Decimal::from_i128_with_scale(mantissa, scale).map_err(|_| too_precise())?;
     Ok(Value::Decimal(decimal))
 }
 
@@ -363,7 +359,7 @@ fn fit_text(mut text: String, max: u16) -> Result<String> {
 }
 
 /// The text form of a non-text, non-bytes value (Postgres `::text`).
-fn text_of(value: &Value) -> Result<String> {
+pub fn text_of(value: &Value) -> Result<String> {
     Ok(match value {
         Value::Varchar(s) | Value::Char(s) => s.clone(),
         Value::Int32(n) => n.to_string(),
@@ -674,7 +670,7 @@ fn cast_from_numeric(value: &Value, to: &ColumnType) -> Result<Value> {
     let (mantissa, scale) = match value {
         Value::Int32(n) => (i128::from(*n), 0),
         Value::Int64(n) => (i128::from(*n), 0),
-        Value::Decimal(d) => (i128::from(d.mantissa()), d.scale()),
+        Value::Decimal(d) => (d.mantissa(), d.scale()),
         other => unreachable!("cast_from_numeric given {other:?}"),
     };
     match to {
@@ -735,14 +731,7 @@ fn integer_or_decimal(mantissa: i128, scale: u8, to: &ColumnType) -> Result<Valu
                     Decimal::MAX_PRECISION
                 ))
             };
-            let mantissa = i64::try_from(mantissa).map_err(|_| overflow())?;
-            if scale > Decimal::MAX_SCALE {
-                return Err(overflow());
-            }
-            let decimal = Decimal::from_i64_with_scale(mantissa, scale);
-            if decimal.exceeds_precision(Decimal::MAX_PRECISION) {
-                return Err(overflow());
-            }
+            let decimal = Decimal::from_i128_with_scale(mantissa, scale).map_err(|_| overflow())?;
             Ok(Value::Decimal(decimal))
         }
         other => unreachable!("integer_or_decimal given {other:?}"),

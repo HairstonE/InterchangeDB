@@ -21,7 +21,10 @@
 //!   - `Int64` / `Timestamp` / `Decimal` (mantissa): 8 bytes LE
 //!   - `Boolean`: 1 byte (0x00 or 0x01)
 //!   - `Float8`: the 8 IEEE bytes LE, exactly as written (`-0` and NaN kept)
-//!   - `Numeric` (unconstrained, DB-04): 1 byte scale, then the mantissa, 8 bytes LE
+//!   - `Numeric` (unconstrained, DB-04): 1 byte scale, then the mantissa,
+//!     8 bytes LE. DB-46: a mantissa wider than an i64 sets the scale byte's
+//!     high bit (`NUMERIC_WIDE`) and takes 16 bytes LE, so a row written
+//!     before DB-46 (high bit clear) reads unchanged.
 //!   - `Char(n)`: exactly `n` bytes, right-padded with `0x00`
 //!   - `Varchar(n)` / `Bytes(n)`: `u16 length || bytes`
 //! - NULL values contribute nothing to the value bytes; the bitmap bit is
@@ -30,6 +33,9 @@
 use crate::common::{Error, Result};
 use crate::types::value::Float8;
 use crate::types::{ColumnType, Decimal, Value};
+
+/// The scale-byte flag of a bare `Numeric` whose mantissa takes 16 bytes.
+const NUMERIC_WIDE: u8 = 0x80;
 
 /// Encode a row of values into the tuple bytes.
 ///
@@ -185,7 +191,14 @@ fn encode_value(ty: &ColumnType, value: &Value, out: &mut Vec<u8>) -> Result<()>
             // Scale is recovered from the column type during decode; we only
             // need the mantissa bytes here. Constraint layer (Task 9.6)
             // enforces that d.scale() == column scale before encoding.
-            out.extend_from_slice(&d.mantissa().to_le_bytes());
+            let mantissa = d.mantissa_i64().ok_or_else(|| {
+                Error::DecimalArithmetic(format!(
+                    "numeric value {}e-{} does not fit a NUMERIC(p, s) column",
+                    d.mantissa(),
+                    d.scale()
+                ))
+            })?;
+            out.extend_from_slice(&mantissa.to_le_bytes());
             Ok(())
         }
         (ColumnType::Float8, Value::Float8(f)) => {
@@ -196,8 +209,17 @@ fn encode_value(ty: &ColumnType, value: &Value, out: &mut Vec<u8>) -> Result<()>
         // own, one byte before the mantissa.
         (ColumnType::Numeric, Value::Decimal(d)) => {
             assert!(d.scale() <= Decimal::MAX_SCALE);
-            out.push(d.scale());
-            out.extend_from_slice(&d.mantissa().to_le_bytes());
+            assert!(d.scale() & NUMERIC_WIDE == 0);
+            match d.mantissa_i64() {
+                Some(mantissa) => {
+                    out.push(d.scale());
+                    out.extend_from_slice(&mantissa.to_le_bytes());
+                }
+                None => {
+                    out.push(d.scale() | NUMERIC_WIDE);
+                    out.extend_from_slice(&d.mantissa().to_le_bytes());
+                }
+            }
             Ok(())
         }
         (ColumnType::Char(n), Value::Char(s)) => {
@@ -317,23 +339,21 @@ fn decode_value(ty: &ColumnType, bytes: &[u8]) -> Result<(Value, usize)> {
             ))
         }
         ColumnType::Numeric => {
-            if bytes.len() < 9 {
-                return Err(Error::StorageCorrupted(
-                    "tuple::decode Numeric: need 9 bytes".into(),
-                ));
-            }
-            let scale = bytes[0];
-            if scale > Decimal::MAX_SCALE {
+            let size = value_byte_size(ty, bytes)?;
+            if bytes.len() < size {
                 return Err(Error::StorageCorrupted(format!(
-                    "tuple::decode Numeric: scale {scale} exceeds {}",
-                    Decimal::MAX_SCALE
+                    "tuple::decode Numeric: need {size} bytes"
                 )));
             }
-            let mantissa = i64::from_le_bytes(bytes[1..9].try_into().unwrap());
-            Ok((
-                Value::Decimal(Decimal::from_i64_with_scale(mantissa, scale)),
-                9,
-            ))
+            let scale = bytes[0] & !NUMERIC_WIDE;
+            let mantissa = match size {
+                9 => i128::from(i64::from_le_bytes(bytes[1..9].try_into().unwrap())),
+                17 => i128::from_le_bytes(bytes[1..17].try_into().unwrap()),
+                other => unreachable!("numeric size {other}"),
+            };
+            let decimal = Decimal::from_i128_with_scale(mantissa, scale)
+                .map_err(|e| Error::StorageCorrupted(format!("tuple::decode Numeric: {e}")))?;
+            Ok((Value::Decimal(decimal), size))
         }
         ColumnType::Float8 => {
             if bytes.len() < 8 {
@@ -411,7 +431,13 @@ fn value_byte_size(ty: &ColumnType, bytes: &[u8]) -> Result<usize> {
         | ColumnType::Timestamp
         | ColumnType::Decimal { .. }
         | ColumnType::Float8 => Ok(8),
-        ColumnType::Numeric => Ok(9),
+        ColumnType::Numeric => match bytes.first() {
+            Some(scale) if scale & NUMERIC_WIDE != 0 => Ok(17),
+            Some(_) => Ok(9),
+            None => Err(Error::StorageCorrupted(
+                "tuple::value_byte_size: need the numeric scale byte".into(),
+            )),
+        },
         ColumnType::Boolean => Ok(1),
         ColumnType::Char(n) => Ok(*n as usize),
         ColumnType::Varchar(_) | ColumnType::Bytes(_) => {

@@ -1,6 +1,7 @@
 //! Pure mappings from engine results and errors to wire values: column type to
 //! type OID, value to text, error to SQLSTATE, statement to command tag.
 
+use interchangedb::sql::ir::cast::text_of;
 use interchangedb::types::{civil, float8_text, ColumnType, Value};
 use interchangedb::Error;
 use pgwire::api::Type;
@@ -42,13 +43,19 @@ pub fn type_size(column_type: &ColumnType) -> i16 {
     }
 }
 
-/// Text-format rendering of one value; `None` is SQL NULL.
-// NOTE: DB-38 owns exact Postgres formatting. Today a timestamp is the
-// engine's microseconds since the epoch as an integer (not `YYYY-MM-DD
-// HH:MM:SS`), so a client that parses timestamps will reject it.
-pub fn value_text(value: &Value) -> Option<String> {
+/// Text-format rendering of one value of a `column_type` column; `None` is
+/// SQL NULL. A timestamp is Postgres' `YYYY-MM-DD HH:MM:SS[.ffffff]` (the
+/// engine's `::text`), and a `char(n)` value is padded with spaces to `n`
+/// characters, as Postgres 18 sends both.
+pub fn value_text(value: &Value, column_type: &ColumnType) -> Option<String> {
     Some(match value {
         Value::Null => return None,
+        Value::Varchar(text) | Value::Char(text) if matches!(column_type, ColumnType::Char(_)) => {
+            let ColumnType::Char(length) = column_type else {
+                unreachable!("guarded by the match arm")
+            };
+            format!("{text:<width$}", width = usize::from(*length))
+        }
         Value::Int32(number) => number.to_string(),
         Value::Int64(number) => number.to_string(),
         Value::Boolean(flag) => if *flag { "t" } else { "f" }.to_string(),
@@ -57,7 +64,7 @@ pub fn value_text(value: &Value) -> Option<String> {
             let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
             format!("\\x{hex}")
         }
-        Value::Timestamp(microseconds) => microseconds.to_string(),
+        Value::Timestamp(_) => text_of(value).expect("a timestamp has a text form"),
         Value::Date(days) => {
             let (year, month, day) = civil::ymd_from_days(*days);
             format!("{year:04}-{month:02}-{day:02}")

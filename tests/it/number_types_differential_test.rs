@@ -29,9 +29,11 @@
 //! - Numeric results are compared by family and exact value, not by scale
 //!   (Postgres keeps per-value scale in a CASE; the scale rules are DB-01c).
 //! - Text compares bytewise (the local Postgres database is `C.UTF-8`).
-//! - A quoted numeric with more than 18 digits is refused by this engine
+//! - A quoted numeric with more than 38 digits is refused by this engine
 //!   with an error that says so (DB-01b design D1), where Postgres compares
-//!   it exactly; the oracle expects that refusal (class `Invalid`).
+//!   it exactly; the oracle expects that refusal (class `Invalid`). One with
+//!   19 to 38 digits the engine holds (DB-46) but the oracle does not model,
+//!   so the case is skipped.
 //! - A CASE with no typed branch, or a bare quoted literal or NULL in the
 //!   select list, is text in Postgres;
 //!   this engine cannot infer its type. That old gap is not number typing,
@@ -588,6 +590,10 @@ impl Resolver {
                     Ty::Text | Ty::Unknown | Ty::Null => Ok(V::Text(s.clone())),
                 };
                 match value {
+                    Ok(V::Num(m, s)) if s > 18 || m.unsigned_abs() >= 10_u128.pow(18) => {
+                        self.skip = true;
+                        Ok(R::Const(V::Num(m, s), to))
+                    }
                     Ok(v) => Ok(R::Const(v, to)),
                     Err(class) => self.fail(class),
                 }
@@ -781,7 +787,7 @@ fn parse_int(text: &str, min: i128, max: i128) -> Result<V, Class> {
 }
 
 /// A numeric literal or quoted text read exactly (its own scale). More than
-/// 18 digits is this engine's documented refusal (see the module doc).
+/// 38 digits is this engine's documented refusal (see the module doc).
 fn parse_numeric(text: &str) -> Result<V, Class> {
     let t = text.trim();
     let (negative, body) = match t.strip_prefix('-') {
@@ -794,7 +800,7 @@ fn parse_numeric(text: &str) -> Result<V, Class> {
         return Err(Class::Invalid);
     }
     let digits = format!("{}{frac}", int_part.trim_start_matches('0'));
-    if digits.len() > 18 || frac.len() > 18 {
+    if digits.len() > 38 || frac.len() > 38 {
         return Err(Class::Invalid);
     }
     let m: i128 = if digits.is_empty() {
@@ -1459,11 +1465,11 @@ fn engine_cell(v: &Value, ty: ColumnType) -> Cell {
     match v {
         Value::Null => Cell::Null,
         Value::Decimal(d) if ty == ColumnType::Numeric => {
-            Cell::NumExact(i128::from(d.mantissa()), u32::from(d.scale()))
+            Cell::NumExact(d.mantissa(), u32::from(d.scale()))
         }
         Value::Int32(i) => Cell::I4(i128::from(*i)),
         Value::Int64(i) => Cell::I8(i128::from(*i)),
-        Value::Decimal(d) => reduce(i128::from(d.mantissa()), u32::from(d.scale())),
+        Value::Decimal(d) => reduce(d.mantissa(), u32::from(d.scale())),
         Value::Float8(f) => float_cell(f.0),
         Value::Varchar(s) | Value::Char(s) => Cell::Text(s.clone()),
         other => panic!("unexpected value {other:?}"),

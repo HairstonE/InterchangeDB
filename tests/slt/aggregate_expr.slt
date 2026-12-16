@@ -62,23 +62,17 @@ SELECT MIN(price * (1 - disc)), MAX(price * (1 - disc)) FROM li WHERE sd <= 100
 ----
 40.0000 180.0000
 
-# Division inside a grouped SUM. Div is native max-scale, so the literal `2`
-# needs NO bind-time alignment: it promotes to a scale-0 Decimal and
-# `price / 2` takes scale max(2,0) = 2 with the same value — NOT an every-row
-# NULL. Hand-computed per group over rows 1-4:
-#   ('A','F'): 100.00/2 = 50.00, 200.00/2 = 100.00 → SUM = 150.00
-#   ('N','O'):  50.00/2 = 25.00,  40.00/2 =  20.00 → SUM =  45.00
+# Division inside a grouped SUM. Division follows Postgres' `select_div_scale`
+# (DB-46): `price / 2` has at least 16 significant digits, so each quotient
+# and the SUM carry scale 16. Postgres 18 output (TEMP table, same rows 1-4):
 query TTR
 SELECT rf, ls, SUM(price / 2) FROM li WHERE sd <= 100 GROUP BY rf, ls ORDER BY rf, ls
 ----
-A F 150.00
-N O 45.00
+A F 150.0000000000000000
+N O 45.0000000000000000
 
-# Mismatched-scale division is now native: a scale-2 column over a scale-4
-# column infers scale max(2,4) = 4 and runs. Hand-computed over the one row
-# (a2=7.00, a4=2.0000):
-#   a2/a4 = 7.00 / 2.0000 → scale 4 → 3.5000  (rescale 7.00→7.0000, 70000·10^4
-#           / 20000 = 35000); SUM over one row = 3.5000.
+# Mismatched-scale division runs. One row (a2=7.00, a4=2.0000): Postgres 18
+# `7.00 / 2.0000` is 3.5000000000000000 (`select_div_scale`, DB-46).
 statement ok
 CREATE TABLE ld (pk INT PRIMARY KEY, a2 DECIMAL(12,2), a4 DECIMAL(12,4))
 
@@ -88,7 +82,7 @@ INSERT INTO ld VALUES (1, 7.00, 2.0000)
 query R
 SELECT SUM(a2 / a4) FROM ld
 ----
-3.5000
+3.5000000000000000
 
 # A second table with nullable numerics, for NULL-skipping COUNT over an
 # expression and COUNT(DISTINCT). v+w is NULL whenever either operand is

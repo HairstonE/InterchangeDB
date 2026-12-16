@@ -322,3 +322,33 @@ CREATE TABLE bad8 (id INT PRIMARY KEY, last BIGINT DEFAULT EXTRACT(EPOCH FROM no
 
 statement error a DEFAULT expression \(only literals\) is not supported
 CREATE TABLE bad9 (id INT PRIMARY KEY, last INT DEFAULT EXTRACT(EPOCH FROM now())::int + 1)
+
+# ---- Identifier case (DB-46): an unquoted name folds to lower case, a quoted
+# one keeps its case (Postgres 18 output on a TEMP table of this shape).
+
+statement ok
+CREATE TABLE Mixed (Id INT PRIMARY KEY, World_H DOUBLE PRECISION, "Quoted" INT)
+
+statement ok
+INSERT INTO MIXED (ID, WORLD_h, "Quoted") VALUES (1, 2.5, 7)
+
+query IRI
+SELECT id, world_h, "Quoted" FROM mixed
+----
+1 2.5 7
+
+query I
+SELECT ID AS Upper_Alias FROM MiXeD
+----
+1
+
+statement error
+SELECT quoted FROM mixed
+
+statement error
+SELECT "World_H" FROM mixed
+
+query TT
+SELECT 'KeepCase', LOWER('ABC') FROM mixed
+----
+KeepCase abc

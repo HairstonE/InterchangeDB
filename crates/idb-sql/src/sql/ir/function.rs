@@ -701,7 +701,7 @@ pub(crate) fn unify(a: ColumnType, b: ColumnType) -> Option<ColumnType> {
 
 fn decimal_type(scale: u8) -> ColumnType {
     ColumnType::Decimal {
-        precision: Decimal::MAX_PRECISION,
+        precision: Decimal::MAX_COLUMN_PRECISION,
         scale,
     }
 }
@@ -783,11 +783,11 @@ fn eval_abs(args: &[Value]) -> Result<Value> {
             .checked_abs()
             .map(Value::Int64)
             .ok_or_else(|| out_of_range("bigint")),
-        Value::Decimal(d) => d
-            .mantissa()
-            .checked_abs()
-            .map(|m| Value::Decimal(Decimal::from_i64_with_scale(m, d.scale())))
-            .ok_or_else(|| out_of_range("numeric")),
+        // |mantissa| < 10^38, so its absolute value always fits.
+        Value::Decimal(d) => Ok(Value::Decimal(Decimal::from_i128_with_scale(
+            d.mantissa().abs(),
+            d.scale(),
+        )?)),
         other => Err(bad_argument("abs", other)),
     }
 }
@@ -815,7 +815,7 @@ fn eval_mod(args: &[Value]) -> Result<Value> {
             // an unconstrained numeric's values are aligned here (DB-04).
             let (a, b) = align_scales(a, b)?;
             let m = a.mantissa().checked_rem(b.mantissa()).unwrap_or(0);
-            Ok(Value::Decimal(Decimal::from_i64_with_scale(m, a.scale())))
+            Ok(Value::Decimal(Decimal::from_i128_with_scale(m, a.scale())?))
         }
         (Value::Int32(_), Value::Int32(_))
         | (Value::Int64(_), Value::Int64(_))
@@ -1091,11 +1091,11 @@ fn eval_tan(args: &[Value]) -> Result<Value> {
 fn eval_floor(args: &[Value]) -> Result<Value> {
     match &args[0] {
         Value::Decimal(d) => {
-            let unit = 10i64.pow(u32::from(d.scale()));
-            Ok(Value::Decimal(Decimal::from_i64_with_scale(
+            let unit = 10i128.pow(u32::from(d.scale()));
+            Ok(Value::Decimal(Decimal::from_i128_with_scale(
                 d.mantissa().div_euclid(unit),
                 0,
-            )))
+            )?))
         }
         other => float_value(float_of("floor", other)?.floor()),
     }
@@ -1107,9 +1107,8 @@ fn eval_round(args: &[Value]) -> Result<Value> {
     match &args[0] {
         Value::Decimal(d) => {
             let unit = 10i128.pow(u32::from(d.scale()));
-            let whole = div_i128_round_half_away(i128::from(d.mantissa()), unit);
-            let whole = i64::try_from(whole).expect("|rounded| <= |mantissa| + 1 fits i64");
-            Ok(Value::Decimal(Decimal::from_i64_with_scale(whole, 0)))
+            let whole = div_i128_round_half_away(d.mantissa(), unit);
+            Ok(Value::Decimal(Decimal::from_i128_with_scale(whole, 0)?))
         }
         other => float_value(float_of("round", other)?.round_ties_even()),
     }

@@ -25,7 +25,8 @@ INSERT INTO lineitem VALUES
 
 # part 1 avg qty = (3+24+33)/3 = 20 → threshold 0.2*20 = 4.00000; only the
 # qty-3 line (price 70.00) is below it. part 2 avg = (1+19)/2 = 10 → threshold
-# 2.00000; only the qty-1 line (price 70.00). SUM = 140.00; / 7.0 = 20.00.
+# 2.00000; only the qty-1 line (price 70.00). SUM = 140.00; / 7.0 = 20.0000000000000000 (Postgres 18,
+# `select_div_scale`, DB-46).
 query R
 SELECT SUM(l_extendedprice) / 7.0
 FROM lineitem, part
@@ -36,4 +37,4 @@ WHERE p_partkey = l_partkey
     SELECT 0.2 * AVG(l_quantity) FROM lineitem WHERE l_partkey = p_partkey
   )
 ----
-20.00
+20.0000000000000000

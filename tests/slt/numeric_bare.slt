@@ -111,18 +111,15 @@ SELECT id FROM nb WHERE x > (SELECT n FROM nb WHERE id = 1) ORDER BY id
 1
 2
 
-# DEVIATION: division keeps this engine's rule (the larger operand scale, rounded half away from
-# zero). Postgres gives at least 16 fraction digits: 0.15000000000000000000 0.37500000000000000000,
-# 0.75000000000000000000 0.50000000000000000000, 0.75000000000000000000 0.03125000000000000000,
-# NULL NULL, 50.0000000000000000 -0.12500000000000000000.
+# Division follows Postgres' `select_div_scale` (DB-46; was a deviation): Postgres 18 output.
 query IRR
 SELECT id, n / 2, d / 4 FROM nb ORDER BY id
 ----
-1 0.2 0.38
-2 0.8 1
-3 0.75 0.031
+1 0.15000000000000000000 0.37500000000000000000
+2 0.75000000000000000000 0.50000000000000000000
+3 0.75000000000000000000 0.03125000000000000000
 4 NULL NULL
-5 50 -0.1
+5 50.0000000000000000 -0.12500000000000000000
 
 # The upstream health bar: ROUND(20 * hp::numeric / 100)::int.
 query II
@@ -147,11 +144,17 @@ SELECT CAST(n AS INT), CAST(n AS NUMERIC(10,0)), n::numeric(10,1), n::float8 FRO
 statement error
 SELECT 'NaN'::numeric
 
-statement error more digits than this engine's numeric holds
-SELECT '12345678901234567890'::numeric
+# DB-46: 38 digits now hold these two (Postgres 18 output); 39 or more do not.
+query RR
+SELECT '12345678901234567890'::numeric, '0.1234567890123456789'::numeric
+----
+12345678901234567890 0.1234567890123456789
+
+statement error numeric field overflow
+SELECT '1234567890123456789012345678901234567890'::numeric
 
 statement error more digits than this engine's numeric holds
-SELECT '0.1234567890123456789'::numeric
+SELECT '0.123456789012345678901234567890123456789'::numeric
 
 # DEVIATION: Postgres gives NaN.
 statement error numeric
@@ -232,5 +235,83 @@ SELECT id, n FROM nb WHERE id IN (1, 2) ORDER BY id
 1 1.5
 2 2.50
 
-statement error more digits than this engine's numeric holds
+# DB-46: a numeric holds 38 digits, so a 20-digit value stores (Postgres 18
+# shows it back unchanged); past this engine's text cap it is an error.
+statement ok
 UPDATE nb SET n = '12345678901234567890' WHERE id = 1
+
+query IR
+SELECT id, n FROM nb WHERE id = 1
+----
+1 12345678901234567890
+
+statement error numeric field overflow
+UPDATE nb SET n = '123456789012345678901234567890123456789' WHERE id = 1
+
+# ---- Division scale (DB-46): Postgres' `select_div_scale` gives at least 16
+# significant digits, never fewer fraction digits than either input, rounded
+# half away from zero. Every value below is Postgres 18 output.
+
+statement ok
+CREATE TABLE ndiv (id INT PRIMARY KEY, n NUMERIC, w INT)
+
+statement ok
+INSERT INTO ndiv VALUES (1, 1.0, 128), (2, 5000.0, 3), (3, -2.0, 3), (4, 0.0001, 10000)
+
+query IR
+SELECT id, n / (w - 1) FROM ndiv ORDER BY id
+----
+1 0.00787401574803149606
+2 2500.0000000000000000
+3 -1.00000000000000000000
+4 0.000000010001000100010001
+
+query IR
+SELECT id, n * 1.5 / w FROM ndiv ORDER BY id
+----
+1 0.01171875000000000000
+2 2500.0000000000000000
+3 -1.00000000000000000000
+4 0.0000000150000000000000000000
+
+# A quotient keeps its digits through a stored bare numeric.
+statement ok
+INSERT INTO ndiv SELECT 10 + id, n / w, w FROM ndiv
+
+query IR
+SELECT id, n FROM ndiv WHERE id > 10 ORDER BY id
+----
+11 0.00781250000000000000
+12 1666.6666666666666667
+13 -0.66666666666666666667
+14 0.0000000100000000000000000000
+
+# The tick.sql shape: FLOOR of a numeric quotient by an int column.
+query II
+SELECT id, FLOOR((n * 1000 + 1797402275.409760) / w)::int FROM ndiv WHERE id < 10 ORDER BY id
+----
+1 14042213
+2 600800758
+3 599133425
+4 179740
+
+query RRB
+SELECT 99999999999999999999.0 * 10, 12345678901234567890.0 / 7, 1 * 1.0 / 127 > 0.0078
+----
+999999999999999999990.0 1763668414462081127.1 true
+
+query RRRRRR
+SELECT 1 * 1.0 / 127, 1 / 3.0, 100.0 / 3, 1.0 / 0.003, 2 / 2.0, 1.0 / 10000
+----
+0.00787401574803149606 0.33333333333333333333 33.3333333333333333 333.3333333333333333 1.00000000000000000000 0.000100000000000000000000
+
+# Postgres has no digit limit here; past this engine's 38 digits the result
+# is an error, never a wrong value.
+statement error overflow
+SELECT 9999999999999999999.0 * 9999999999999999999.0
+
+statement error overflow
+SELECT 9999999999999999999999999999999999999.0 + 1
+
+statement error overflow
+SELECT 7 / 0.000000000000000000000000000001

@@ -110,12 +110,13 @@ fn encode_one(value: &Value, ty: &ColumnType, out: &mut Vec<u8>) -> Result<()> {
             encode_int64(*t, out);
             Ok(())
         }
-        (Value::Decimal(d), ColumnType::Decimal { .. }) => {
+        (Value::Decimal(d), ColumnType::Decimal { .. }) if d.mantissa_i64().is_some() => {
             // Cross-scale ordering is undefined; all Decimal values in a single
             // column must share the column's scale (constraint layer enforces).
-            // The encoded bytes are just the mantissa as Int64.
+            // The encoded bytes are just the mantissa as Int64; a mantissa
+            // wider than that fits no declared column (type-mismatch arm).
             out.push(PRESENT_SENTINEL);
-            encode_int64(d.mantissa(), out);
+            encode_int64(d.mantissa_i64().expect("guarded"), out);
             Ok(())
         }
         (Value::Float8(f), ColumnType::Float8) => {

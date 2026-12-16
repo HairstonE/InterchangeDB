@@ -317,10 +317,17 @@ false true true
 statement error cannot cast Int64 to Boolean
 SELECT CAST(3000000000 AS BOOLEAN) FROM c
 
-# A decimal literal with more fractional digits than DECIMAL holds is a bind
-# error, never a panic.
+# A decimal literal with more fractional digits than DECIMAL(18,18) holds
+# rounds into it (DB-46: the literal itself now fits; Postgres 18 gives
+# 0.123456789012345679). Past 38 fraction digits it is a bind error, never a
+# panic.
+query R
+SELECT CAST(0.1234567890123456789 AS DECIMAL(18,18)) FROM c WHERE id = 1
+----
+0.123456789012345679
+
 statement error fractional digits
-SELECT CAST(0.1234567890123456789 AS DECIMAL(18,18)) FROM c
+SELECT CAST(0.123456789012345678901234567890123456789 AS DECIMAL(18,18)) FROM c
 
 # Explicit TIMESTAMP precision other than 6 and string lengths above 65535 are
 # refused instead of ignored or wrapped.

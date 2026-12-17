@@ -1,0 +1,128 @@
+# DB-46: a subquery inside a join's ON. Every expected value below was read
+# from Postgres 18 with the same tables (TEMP tables there). An ON predicate
+# used to compile without the statement's subquery sets and panicked; it now
+# compiles with them, so uncorrelated IN / NOT IN / EXISTS / scalar forms run
+# in a nested loop, a hash join residual and a LEFT JOIN.
+
+statement ok
+CREATE TABLE a (id INT PRIMARY KEY, x INT)
+
+statement ok
+CREATE TABLE b (id INT PRIMARY KEY, x INT, y INT)
+
+statement ok
+CREATE TABLE c (y INT)
+
+statement ok
+INSERT INTO a VALUES (1, 1), (2, 2), (3, 3), (4, NULL)
+
+statement ok
+INSERT INTO b VALUES (10, 1, 100), (11, 1, 200), (12, 2, 100), (13, 3, 300)
+
+statement ok
+INSERT INTO c VALUES (100), (300)
+
+# IN beside a hashable key (the IN is the hash join's residual).
+query II
+SELECT a.id, b.id FROM a LEFT JOIN b ON a.x = b.x AND b.y IN (SELECT y FROM c) ORDER BY 1, 2
+----
+1 10
+2 12
+3 13
+4 NULL
+
+query II
+SELECT a.id, b.id FROM a JOIN b ON a.x = b.x AND b.y IN (SELECT y FROM c) ORDER BY 1, 2
+----
+1 10
+2 12
+3 13
+
+# EXISTS, uncorrelated: true, so every a.x = b.x pair matches.
+query II
+SELECT a.id, b.id FROM a LEFT JOIN b ON EXISTS (SELECT 1 FROM c WHERE c.y = 300) AND a.x = b.x ORDER BY 1, 2
+----
+1 10
+1 11
+2 12
+3 13
+4 NULL
+
+# EXISTS, uncorrelated: false, so nothing matches and every a row is padded.
+query II
+SELECT a.id, b.id FROM a LEFT JOIN b ON a.x = b.x AND EXISTS (SELECT 1 FROM c WHERE c.y = 999) ORDER BY 1, 2
+----
+1 NULL
+2 NULL
+3 NULL
+4 NULL
+
+# Scalar subquery.
+query II
+SELECT a.id, b.id FROM a LEFT JOIN b ON a.x = b.x AND b.y = (SELECT max(y) FROM c WHERE y < 200) ORDER BY 1, 2
+----
+1 10
+2 12
+3 NULL
+4 NULL
+
+# No hashable key: a nested loop with the subquery as the whole ON.
+query II
+SELECT a.id, b.id FROM a JOIN b ON b.y IN (SELECT y FROM c) AND a.id < b.id - 9 ORDER BY 1, 2
+----
+1 12
+1 13
+2 12
+2 13
+3 13
+
+query II
+SELECT a.id, b.id FROM a JOIN b ON a.x = b.x AND b.y NOT IN (SELECT y FROM c) ORDER BY 1, 2
+----
+1 11
+
+# The IN tests a column of the left side.
+query II
+SELECT a.id, b.id FROM a LEFT JOIN b ON a.x = b.x AND a.id IN (SELECT y / 100 FROM c) ORDER BY 1, 2
+----
+1 10
+1 11
+2 NULL
+3 13
+4 NULL
+
+# A subquery in the second join's ON of a three-way join.
+query II
+SELECT a.id, b.id FROM a JOIN b ON b.x = a.x JOIN c ON c.y = b.y AND c.y IN (SELECT y FROM c WHERE y > 100) ORDER BY 1, 2
+----
+3 13
+
+# A subquery is never a hash key; it stays in the residual or the nested loop.
+query II
+SELECT a.id, b.id FROM a JOIN b ON a.x = (SELECT min(y) / 100 FROM c) ORDER BY 1, 2
+----
+1 10
+1 11
+1 12
+1 13
+
+query II
+SELECT a.id, b.id FROM a LEFT JOIN b ON a.x = b.x AND b.y = (SELECT max(y) FROM c) ORDER BY 1, 2
+----
+1 NULL
+2 NULL
+3 13
+4 NULL
+
+query II
+SELECT a.id, b.id FROM a JOIN b ON a.x + 0 = (SELECT max(y) / 300 FROM c) AND b.x = a.x ORDER BY 1, 2
+----
+1 10
+1 11
+
+# Postgres 18 runs a correlated subquery in an ON. The engine refuses it.
+statement error correlated subquery in a join ON is not supported
+SELECT a.id, b.id FROM a LEFT JOIN b ON a.x = b.x AND EXISTS (SELECT 1 FROM c WHERE c.y = b.y)
+
+statement error correlated subquery in a join ON is not supported
+SELECT a.id, b.id FROM a JOIN b ON a.x = b.x AND (SELECT count(*) FROM c WHERE c.y = b.y) > 0

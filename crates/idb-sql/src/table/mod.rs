@@ -26,7 +26,7 @@ use crate::catalog::constraints::{
     check_value_bounds, check_value_bounds_one, cut_excess_spaces,
 };
 use crate::catalog::Schema;
-use crate::common::{Error, Result};
+use crate::common::{ConstraintRule, Error, Result};
 use crate::layout::{DataLayout, LayoutCtx};
 use crate::storage::StorageEngine;
 use crate::types::{keyenc, ColumnType, Value};
@@ -296,8 +296,8 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
     }
 
     /// Update specific columns at the given PK. Per-column type/bounds
-    /// validation runs first; nullability is *not* re-checked (the existing
-    /// row already passed it; partial update doesn't reset that invariant).
+    /// validation runs first; a NULL for a NOT NULL column is refused
+    /// (DB-46).
     pub fn update_columns(&self, pk_values: &[Value], changes: &[(usize, Value)]) -> Result<()> {
         let changes: Vec<(usize, Value)> = changes
             .iter()
@@ -425,8 +425,18 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
 
     /// The per-column checks `update_columns` runs, without writing: UPDATE
     /// runs them on every staged row before its first write (DB-01b D3).
+    /// A NULL for a NOT NULL column is refused, as INSERT does (DB-46).
     pub fn check_columns(&self, changes: &[(usize, Value)]) -> Result<()> {
         for (col_idx, new_val) in changes {
+            // The binder refuses an UPDATE of a primary-key column, so a
+            // NULL here can only hit a NOT NULL column (DB-46).
+            let column = &self.schema.columns[*col_idx];
+            if matches!(new_val, Value::Null) && !column.nullable {
+                return Err(Error::ConstraintViolation {
+                    column: column.name.clone(),
+                    rule: ConstraintRule::NotNull,
+                });
+            }
             // The value as it will be written: excess trailing spaces cut.
             let new_val = cut_excess_spaces(&self.schema.columns[*col_idx], new_val);
             check_type_compat_one(&self.schema, *col_idx, &new_val)?;

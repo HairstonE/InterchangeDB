@@ -1,6 +1,7 @@
 //! Pure mappings from engine results and errors to wire values: column type to
 //! type OID, value to text, error to SQLSTATE, statement to command tag.
 
+use interchangedb::common::ConstraintRule;
 use interchangedb::sql::ir::cast::text_of;
 use interchangedb::types::{civil, float8_text, ColumnType, Value};
 use interchangedb::Error;
@@ -118,6 +119,10 @@ pub fn sqlstate(error: &Error) -> &'static str {
         Error::WriteConflict { .. } => "40001",
         Error::DuplicateKey { .. } | Error::UniqueViolation { .. } => "23505",
         Error::TxnNotSupported => "0A000",
+        Error::ConstraintViolation {
+            rule: ConstraintRule::NotNull | ConstraintRule::PkNotNull,
+            ..
+        } => "23502",
         Error::SqlParse(message) => {
             let message = message.to_ascii_lowercase();
             // The column check goes first: a missing column may be named

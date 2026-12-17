@@ -1,0 +1,163 @@
+{
+  "task": 269,
+  "message": "DB-46: UPDATE respects NOT NULL; a subquery in a join ON does not crash",
+  "parent": "2af1b5fceb699bf761a0965347baaaeaf6ed6bbf",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/table/mod.rs",
+    "pgserver/src/convert.rs",
+    "pgserver/tests/server.rs",
+    "tests/it/db46_test.rs",
+    "tests/it/main.rs",
+    "tests/slt/join_on_subquery.slt",
+    "tests/slt/update_not_null.slt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 32.1,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.2,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 22.3,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1045.3,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1005.2,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 789.2,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 2895.8,
+  "started_at": "2026-12-17T00:44:11Z",
+  "finished_at": "2026-12-17T01:34:03Z",
+  "diff_stat": {
+    "files": 8,
+    "insertions": 298,
+    "deletions": 12
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-17T01:34:03+00:00",
+      "to": "2026-12-17T01:34:03+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {},
+      "usd": 0.0
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.0,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [],
+    "droid_file": "results/droid/20261217T004540Z-task269-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.3936988,
+    "input_tokens": 22,
+    "output_tokens": 3044
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      270,
+      269
+    ],
+    "tested_tree": "1adfcdd47bfa0b98a041e4f4c342c90c2c37d43e",
+    "position": 2
+  }
+}

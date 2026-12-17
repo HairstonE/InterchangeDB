@@ -985,7 +985,16 @@ async fn sqlstate_by_error_kind() {
     let (mut stream, _) = raw_connect(start(8).await).await;
     raw_query(&mut stream, "CREATE TABLE k (id INT PRIMARY KEY, n INT)").await;
     raw_query(&mut stream, "INSERT INTO k VALUES (1, 1)").await;
+    raw_query(
+        &mut stream,
+        "CREATE TABLE nn (id INT PRIMARY KEY, c INT NOT NULL)",
+    )
+    .await;
+    raw_query(&mut stream, "INSERT INTO nn VALUES (1, 5)").await;
     let cases = [
+        // DB-46: NOT NULL is 23502 for an INSERT and for an UPDATE (Postgres 18).
+        ("INSERT INTO nn VALUES (2, NULL)", "23502"),
+        ("UPDATE nn SET c = NULL", "23502"),
         ("SELECT * FROM nosuch", "42P01"),
         ("SELECT nosuch FROM k", "42703"),
         ("INSERT INTO k VALUES (1, 2)", "23505"),

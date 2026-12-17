@@ -1,0 +1,87 @@
+# DB-46: UPDATE respects NOT NULL. A NULL for a NOT NULL or primary-key column
+# is refused on every UPDATE path, and the statement is atomic: after the
+# error no row has changed. Postgres 18 refuses each statement below with
+# "null value in column ... violates not-null constraint" (23502) and, where
+# a query follows, returns the rows shown. (The message text differs; the
+# engine's reads "constraint violation on column '<name>': NOT NULL violated".)
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, c INT NOT NULL, d INT)
+
+statement ok
+INSERT INTO t VALUES (1, 5, 1), (2, 6, 2), (3, 7, 3)
+
+statement ok
+CREATE TABLE u (k INT PRIMARY KEY, w INT)
+
+statement ok
+INSERT INTO u VALUES (1, 100), (2, NULL)
+
+# Plain UPDATE.
+statement error NOT NULL violated
+UPDATE t SET c = NULL
+
+# An expression that is NULL for one row only: the other rows must not change.
+statement error NOT NULL violated
+UPDATE t SET c = CASE WHEN id = 1 THEN NULL ELSE c END
+
+# A scalar subquery that returns no row is NULL.
+statement error NOT NULL violated
+UPDATE t SET c = (SELECT w FROM u WHERE k = 99)
+
+# UPDATE ... FROM: the row for id 2 gets NULL from u.w; id 1 would get 100.
+statement error NOT NULL violated
+UPDATE t SET c = u.w FROM u WHERE t.id = u.k
+
+# A primary-key column cannot be updated at all (Q-107), so NULL never gets in.
+statement error UPDATE of a primary key column is not supported
+UPDATE t SET id = NULL
+
+# Nothing above changed a row.
+query III
+SELECT id, c, d FROM t ORDER BY id
+----
+1 5 1
+2 6 2
+3 7 3
+
+# A nullable column takes NULL.
+statement count 3
+UPDATE t SET d = NULL
+
+# Non-NULL values for a NOT NULL column still update, also through FROM when
+# the NULL-valued source row is not selected.
+statement count 1
+UPDATE t SET c = c + 1 WHERE id = 3
+
+statement count 1
+UPDATE t SET c = u.w FROM u WHERE t.id = u.k AND u.k = 1
+
+query III
+SELECT id, c, d FROM t ORDER BY id
+----
+1 100 NULL
+2 6 NULL
+3 8 NULL
+
+# A table without a primary key (a hidden row key).
+statement ok
+CREATE TABLE z (c INT NOT NULL, d INT)
+
+statement ok
+INSERT INTO z VALUES (5, 1), (6, 2)
+
+statement error NOT NULL violated
+UPDATE z SET c = NULL WHERE d = 2
+
+statement error NOT NULL violated
+UPDATE z SET c = NULL
+
+statement count 2
+UPDATE z SET d = NULL
+
+query II
+SELECT c, d FROM z ORDER BY c
+----
+5 NULL
+6 NULL

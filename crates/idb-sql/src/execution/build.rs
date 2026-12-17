@@ -27,6 +27,7 @@ use crate::execution::{
 use crate::layout::RowLayout;
 use crate::sql::ir::expr::{
     contains_correlated, new_correlated_fault, CorrelatedEvaluator, Expression, InSubquerySet,
+    Predicate,
 };
 use crate::sql::ir::logical::{AggregateSpec, JoinKind, OrderDir};
 use crate::sql::ir::physical::PhysOp;
@@ -134,6 +135,25 @@ where
     CatE: StorageEngine,
 {
     build_executor_with_subqueries(plan, engine, catalog, &[], &[])
+}
+
+type TuplePredicate = Box<dyn Fn(&Tuple) -> bool + Send>;
+
+/// Compile a join's ON (or hash-join residual) with the statement's
+/// materialized `InSubquery` sets, so an uncorrelated IN / EXISTS / scalar
+/// subquery in it runs. A correlated form in an ON has no per-row evaluator
+/// path here, so it is refused with an error instead of reaching a
+/// compile-time panic (DB-46).
+fn compile_join_predicate(
+    predicate: &Predicate,
+    subqueries: &[InSubquerySet],
+) -> Result<TuplePredicate> {
+    if contains_correlated(predicate) {
+        return Err(Error::SqlParse(
+            "a correlated subquery in a join ON is not supported".to_string(),
+        ));
+    }
+    Ok(predicate.clone().compile_with_subqueries(subqueries))
 }
 
 /// Compile a physical plan into a runnable pull-operator tree. Recurses into
@@ -251,7 +271,7 @@ where
             // gates the match, and the operator pads unmatched outer rows.
             let pred_fn: JoinPredicate = match on {
                 Some(p) => {
-                    let f = p.clone().compile();
+                    let f = compile_join_predicate(p, subqueries)?;
                     Box::new(move |outer, inner| {
                         let mut combined = outer.clone();
                         combined.extend_from_slice(inner);
@@ -299,14 +319,17 @@ where
             // Compile the residual ON (compound-ON conjuncts beyond the
             // hashed key) over the concatenated pair, same coordinates as the
             // NLJ predicate above.
-            let residual_fn: Option<JoinPredicate> = residual.as_ref().map(|p| {
-                let f = p.clone().compile();
-                Box::new(move |outer: &Tuple, inner: &Tuple| {
-                    let mut combined = outer.clone();
-                    combined.extend_from_slice(inner);
-                    f(&combined)
-                }) as JoinPredicate
-            });
+            let residual_fn: Option<JoinPredicate> = match residual {
+                Some(p) => {
+                    let f = compile_join_predicate(p, subqueries)?;
+                    Some(Box::new(move |outer: &Tuple, inner: &Tuple| {
+                        let mut combined = outer.clone();
+                        combined.extend_from_slice(inner);
+                        f(&combined)
+                    }) as JoinPredicate)
+                }
+                None => None,
+            };
             Ok(Box::new(HashJoin::with_keys(
                 outer_ex,
                 inner_ex,

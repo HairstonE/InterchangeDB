@@ -101,3 +101,29 @@ The replay scenario (`seeds/replay_players.sql` and its input cycle), concurrenc
 The fresh Postgres database runs with `timezone = 'UTC'` (`ALTER DATABASE ... SET
 timezone`). IDB has no time zones and its `now()` is UTC, so a `TIMESTAMP DEFAULT
 NOW()` column such as `inputs.timestamp` compares without a fixed offset.
+
+## Measured runs of the rivals (DB-65)
+
+`run_rivals.py ADAPTER` runs upstream `benchmark.py` unmodified against a rival in Docker, with
+upstream's default setup. Adapters: `postgres` (Postgres 18), `pg_duckdb` (image pinned to
+`pgduckdb/pgduckdb:17-v1.1.1`, because the upstream default `17-main` failed in
+`sprites/player.sql`), `pg_to_duckdb_etl` (Postgres plus a DuckDB copy every second).
+It never uses the system Postgres at `/run/postgresql`. Add `--dry-run` to see the commands.
+
+```
+V=~/.cache/idb-doombench/venv/bin/python
+$V scripts/doombench/run_rivals.py postgres --out runs/pg-1                # upstream sizes
+$V scripts/doombench/run_rivals.py pg_duckdb --out runs/duck-1
+$V scripts/doombench/run_rivals.py pg_to_duckdb_etl --out runs/etl-1
+$V scripts/doombench/run_upstream.py                                       # IDB (needs IDB_PGSERVER)
+```
+
+A smoke run adds `--duration 20 --viewers 1 --replay-duration 5`. If your shell is not in the
+`docker` group and `sg` is missing, put the commands in a script and run `newgrp docker < script.sh`.
+
+For a measured run: use a quiet machine and wait until `uptime` shows a load under 0.5. Do the
+same run 3 times (3 passes) for each system, one system at a time, and interleave the systems
+between passes. Run `uptime` before and after each pass and save the output next to the JSON
+(`uptime > runs/pg-1/load.txt`). Do not run builds or other benchmarks at the same time.
+Test: `python3 -m unittest discover -s scripts/doombench -p 'test_run_rivals.py'`. The gate
+`pyunit` stage discovers only `scripts/factory`, so it does not run this test.

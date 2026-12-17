@@ -1,0 +1,85 @@
+{
+  "task": 284,
+  "message": "DB-65: launcher for the Postgres and DuckDB DOOMbench runs",
+  "parent": "0ab1606794732fca1dc2e1ce16bad5bf1f4f0118",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/doombench/README.md",
+    "scripts/doombench/run_rivals.py",
+    "scripts/doombench/test_run_rivals.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 33.0,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 33.0,
+  "started_at": "2026-12-17T19:00:43Z",
+  "finished_at": "2026-12-17T19:01:16Z",
+  "diff_stat": {
+    "files": 3,
+    "insertions": 249,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-17T18:53:23+00:00",
+      "to": "2026-12-17T19:01:16+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 26,
+          "output": 5644,
+          "cache_write_5m": 0,
+          "cache_write_1h": 15940,
+          "cache_read": 1619914,
+          "responses": 10,
+          "usd": 0.8049908
+        },
+        "claude-sonnet-5-5": {
+          "input": 18,
+          "output": 9284,
+          "cache_write_5m": 67045,
+          "cache_write_1h": 0,
+          "cache_read": 438517,
+          "responses": 9,
+          "usd": 0.3043402
+        },
+        "claude-opus-5-5": {
+          "input": 14,
+          "output": 3299,
+          "cache_write_5m": 319149,
+          "cache_write_1h": 0,
+          "cache_read": 1584053,
+          "responses": 6,
+          "usd": 1.9785916000000001
+        }
+      },
+      "usd": 3.0879226
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 3.0879226,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      284
+    ],
+    "tested_tree": "eafe6c15586adb40f50126a67d57c9f51b88ec01",
+    "position": 1
+  }
+}

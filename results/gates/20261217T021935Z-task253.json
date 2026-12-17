@@ -1,0 +1,87 @@
+{
+  "task": 253,
+  "message": "F-17: the stand-in reviewer is back, Droid is out of quota again",
+  "parent": "e7d9487f5ed27e40506ac66e9e134b404dfc7499",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/review.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 29.5,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 29.5,
+  "started_at": "2026-12-17T02:19:35Z",
+  "finished_at": "2026-12-17T02:20:05Z",
+  "diff_stat": {
+    "files": 1,
+    "insertions": 3,
+    "deletions": 2
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-17T01:51:54+00:00",
+      "to": "2026-12-17T02:20:05+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 26,
+          "output": 5806,
+          "cache_write_5m": 0,
+          "cache_write_1h": 10159,
+          "cache_read": 3339726,
+          "responses": 11,
+          "usd": 1.0629372000000001
+        },
+        "claude-opus-5-5": {
+          "input": 66,
+          "output": 11126,
+          "cache_write_5m": 22263,
+          "cache_write_1h": 0,
+          "cache_read": 4159223,
+          "responses": 33,
+          "usd": 1.1659436
+        }
+      },
+      "usd": 2.2288808
+    },
+    "droid": {
+      "runs": 2,
+      "by_model": {
+        "gpt-6.2-sol": {
+          "input": 206004,
+          "output": 72218,
+          "cache_write_5m": 0,
+          "cache_write_1h": 0,
+          "cache_read": 4759040,
+          "runs": 2,
+          "factory_credits": 1251625,
+          "usd": null
+        }
+      },
+      "usd": 0.0,
+      "factory_credits": 1251625
+    },
+    "unpriced": [
+      "gpt-6.2-sol"
+    ],
+    "usd_api_equivalent": 2.2288808,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      253
+    ],
+    "tested_tree": "30d859a8987c100fbed0edee6d0f3a888899ef14",
+    "position": 1
+  }
+}

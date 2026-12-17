@@ -18,8 +18,9 @@ REVIEW_MODEL_DEFAULT = "gpt-6.2-sol"
 MODEL_ENV = "IDB_REVIEW_MODEL"  # Droid backend only; the claude backend ignores it.
 # NOTE: owner decision 2026-12-16, tracker task 253: when Droid is out of weekly quota, set this to
 # "claude" and the claude program stands in; every claude review is marked second_review_owed.
-# Restored to "droid" on 2026-12-16 (owner approval, task 253) after the quota came back.
-REVIEW_BACKEND = "droid"
+# Restored to "droid" on 2026-12-16 (owner approval, task 253); Droid ran out again after two
+# reviews the same day (HTTP 402), so the stand-in is back, as the owner approved for that case.
+REVIEW_BACKEND = "claude"
 CLAUDE_REVIEW_MODEL = "claude-opus-5-5"
 STAND_IN_LINE = "REVIEW STAND-IN: Claude Opus reviewed this change; a Droid review is owed after the quota reset"
 TIMEOUT_S = 900

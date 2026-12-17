@@ -43,6 +43,7 @@ mod checkpoint_prune_test;
 mod common_smoke;
 mod config_equivalence;
 mod config_proptest;
+mod correlated_plan_once_test;
 mod crash_recovery_test;
 mod cross_engine_differential;
 mod cte_equivalence_test;

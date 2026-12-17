@@ -32,11 +32,13 @@
 
 use sqlparser::ast::Statement;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::catalog::{Catalog, ColumnDef, Schema};
 use crate::common::{Error, Result};
 use crate::database::Database;
+use crate::execution::build::TableCache;
 use crate::execution::{ExecModel, Tuple};
 use crate::sql::binder::Binder;
 use crate::sql::binder::MAX_DERIVED_DEPTH;
@@ -131,6 +133,10 @@ pub struct Session<E: StorageEngine + 'static> {
     log: Option<Arc<WorkloadLog>>,
     planner: Planner,
     execution_model: ExecModel,
+    /// How many times a correlated subquery's inner query was planned: once
+    /// per statement for its kept plan, and once more per outer row the kept
+    /// plan cannot take (DB-57). Read by `correlated_plan_count`.
+    correlated_plans: Arc<AtomicU64>,
 }
 
 impl<E: StorageEngine + 'static> Session<E> {
@@ -145,7 +151,14 @@ impl<E: StorageEngine + 'static> Session<E> {
             log: None,
             planner: Planner::default(),
             execution_model: ExecModel::default(),
+            correlated_plans: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// How many times this session planned a correlated subquery's inner
+    /// query (DB-57): the proof that a statement plans each one once.
+    pub fn correlated_plan_count(&self) -> u64 {
+        self.correlated_plans.load(Ordering::Relaxed)
     }
 
     /// Swap the planner strategy for subsequent statements. Defaults to
@@ -788,15 +801,18 @@ impl<E: StorageEngine + 'static> Session<E> {
     /// Build the per-outer-row evaluators for a SELECT's correlated subquery
     /// templates (H4c), in slot order (empty for any plan without one). Each
     /// evaluator OWNS a clone of the engine handle (same MVCC snapshot), the
-    /// catalog, and the execution model; per call it substitutes the template's
-    /// `OuterRef` placeholders with the supplied outer values, plans the now-
-    /// uncorrelated inner (rule-based — the inner plan shape is planner-invariant
-    /// and never reorders the outer, so this is faithful under every outer
-    /// planner), and runs it to rows. Plan-per-row is the recorded
-    /// correctness-first shape; caching the plan and decorrelation are the
-    /// recorded levers. The inner template carries no further subquery/correlated
-    /// layer (single-level, binder-guaranteed), so it needs no sets or nested
-    /// evaluators of its own.
+    /// catalog, and the execution model. The inner query is planned once, on
+    /// the first call, with its `OuterRef` placeholders kept (rule-based —
+    /// the inner plan shape is planner-invariant and never reorders the
+    /// outer, so this is faithful under every outer planner), and each call
+    /// runs that kept plan with the outer values bound (`bind_outer_refs`),
+    /// its tables resolved through the catalog once (`TableCache`) (DB-57).
+    /// A row whose values a lookup in the kept plan cannot take (a NULL key,
+    /// a key the column cannot hold, a failing CAST) is planned on its own
+    /// with its values as literals, as every row was before DB-57, so it
+    /// gets the plan (and the answer or error) it always had. The inner
+    /// template carries no further subquery/correlated layer (single-level,
+    /// binder-guaranteed), so it needs no sets or nested evaluators of its own.
     fn build_correlated_evaluators<H>(
         &self,
         logical: &LogicalPlan,
@@ -815,21 +831,30 @@ impl<E: StorageEngine + 'static> Session<E> {
             let engine = engine.clone();
             let catalog = self.catalog.clone();
             let model = self.execution_model;
+            let plans = self.correlated_plans.clone();
+            let tables = TableCache::new(catalog.clone());
+            // Planned on the first call, so a statement whose outer query
+            // yields no row plans nothing, as before.
+            let kept: OnceLock<PhysOp> = OnceLock::new();
             evaluators.push(Arc::new(
                 move |outer_values: &[Value]| -> Result<Vec<Tuple>> {
                     let _depth = CorrelatedDepth::enter()?;
-                    let substituted = template.clone().substitute_outer_refs(outer_values)?;
-                    match crate::sql::planner::plan(substituted, catalog.as_ref())? {
-                        PhysicalPlan::Query(physop) => {
-                            let (_schema, rows) =
-                                model.execute(&physop, &engine, catalog.as_ref(), &[], &[])?;
-                            Ok(rows)
+                    let kept = match kept.get() {
+                        Some(physop) => physop,
+                        None => {
+                            let physop = plan_correlated(template.clone(), &catalog, &plans)?;
+                            kept.get_or_init(|| physop)
                         }
-                        other => Err(Error::SqlParse(format!(
-                            "session: correlated subquery planned to a non-query {:?}",
-                            kind_name(&other)
-                        ))),
-                    }
+                    };
+                    let physop = match kept.bind_outer_refs(outer_values, &tables)? {
+                        Some(bound) => bound,
+                        None => {
+                            let substituted =
+                                template.clone().substitute_outer_refs(outer_values)?;
+                            plan_correlated(substituted, &catalog, &plans)?
+                        }
+                    };
+                    Ok(model.execute_cached(&physop, &engine, &tables)?.1)
                 },
             ));
         }
@@ -1133,6 +1158,24 @@ fn is_write(plan: &LogicalPlan) -> bool {
         // executor tree for description. Even EXPLAIN INSERT doesn't insert.
         LogicalPlan::Explain(_) => false,
         _ => false,
+    }
+}
+
+/// Plan a correlated subquery's inner query (its template, or the template
+/// with one row's values substituted) with the rule-based planner, counting
+/// the plan in `plans` (DB-57).
+fn plan_correlated<CatE: StorageEngine>(
+    logical: LogicalPlan,
+    catalog: &Catalog<CatE>,
+    plans: &AtomicU64,
+) -> Result<PhysOp> {
+    plans.fetch_add(1, Ordering::Relaxed);
+    match crate::sql::planner::plan(logical, catalog)? {
+        PhysicalPlan::Query(physop) => Ok(physop),
+        other => Err(Error::SqlParse(format!(
+            "session: correlated subquery planned to a non-query {:?}",
+            kind_name(&other)
+        ))),
     }
 }
 

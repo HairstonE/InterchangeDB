@@ -906,7 +906,9 @@ fn key_pair(
 /// time, so an unsubstituted one is refused too.
 fn hashable_key_expr(e: &Expression) -> bool {
     match e {
-        Expression::Column(_) | Expression::Literal(_) => true,
+        // An outer value is a literal by the time a kept plan is built
+        // (DB-57), so it hashes as one.
+        Expression::Column(_) | Expression::Literal(_) | Expression::OuterRef { .. } => true,
         Expression::BinaryOp { left, right, .. } => {
             hashable_key_expr(left) && hashable_key_expr(right)
         }
@@ -920,7 +922,6 @@ fn hashable_key_expr(e: &Expression) -> bool {
         Expression::Parameter(_)
         | Expression::TypedParameter { .. }
         | Expression::SubqueryResult(_)
-        | Expression::OuterRef { .. }
         | Expression::CorrelatedScalar { .. }
         | Expression::Case { .. }
         | Expression::Predicate(_) => false,
@@ -1061,7 +1062,7 @@ fn match_inlj_conjunct(
 pub(crate) fn try_lower_pk_lookup(
     conjuncts: &[Predicate],
     schema: &Schema,
-) -> Option<(Vec<crate::types::Value>, Vec<usize>)> {
+) -> Option<(Vec<Expression>, Vec<usize>)> {
     let mut key = Vec::with_capacity(schema.primary_key.len());
     let mut used: Vec<usize> = Vec::with_capacity(schema.primary_key.len());
     for &pk_col in &schema.primary_key {
@@ -1069,12 +1070,16 @@ pub(crate) fn try_lower_pk_lookup(
             if used.contains(&i) {
                 return None;
             }
-            // The key encoder demands the value's type match the PK column
-            // exactly (an unconstrained `1` binds as Int64 but a w_id PK is
-            // Int32), so coerce by the comparison rule; a value that does not
-            // survive cannot equal any stored key.
-            let value = pinned_value(pred, pk_col)?.coerce_exact(&schema.columns[pk_col].ty)?;
-            Some((i, value))
+            let constant = pinned_constant(pred, pk_col)?;
+            // A key read from the outer row (DB-57) is taken here as though
+            // its value were good; the kept plan's binding checks the value
+            // per row (`pk_key_value`) and plans a row with a bad one on its
+            // own, so every row gets the lookup this function would choose.
+            if is_outer_key(constant) {
+                return Some((i, constant.clone()));
+            }
+            let value = pk_key_value(constant, &schema.columns[pk_col].ty)?;
+            Some((i, Expression::Literal(value)))
         })?;
         used.push(position);
         key.push(value);
@@ -1104,12 +1109,11 @@ pub(crate) fn remove_positions(conjuncts: &mut Vec<Predicate>, positions: &[usiz
     );
 }
 
-/// The value `pred` pins column `col` to, when it is `col = constant`: a
-/// literal (also a parameter or an outer value, which are literals by plan
-/// time) or a CAST of one (`m.x = CAST(rt.fx AS INT)` once `rt.fx` is
-/// substituted). The cast is the executor's own (`cast_value`); one that
-/// fails is left to the residual filter, which raises it. Never NULL.
-fn pinned_value(pred: &Predicate, col: usize) -> Option<crate::types::Value> {
+/// The constant `pred` pins column `col` to, when it is `col = constant`: a
+/// literal (also a parameter, a literal by plan time) or a CAST of one
+/// (`m.x = CAST(rt.fx AS INT)`), or the same over an outer value
+/// (`is_outer_key`).
+fn pinned_constant(pred: &Predicate, col: usize) -> Option<&Expression> {
     use crate::sql::ir::expr::CompareOp;
     let Predicate::Compare {
         op: CompareOp::Eq,
@@ -1119,12 +1123,50 @@ fn pinned_value(pred: &Predicate, col: usize) -> Option<crate::types::Value> {
     else {
         return None;
     };
-    let constant = match (left, right) {
-        (Expression::Column(i), other) | (other, Expression::Column(i)) if *i == col => other,
-        _ => return None,
-    };
+    match (left, right) {
+        (Expression::Column(i), other) | (other, Expression::Column(i)) if *i == col => Some(other),
+        _ => None,
+    }
+}
+
+/// The primary-key value a pinned constant gives a column of type `ty`: its
+/// value (`constant_value`), never NULL, coerced by the comparison rule (the
+/// key encoder demands the column's exact type: an unconstrained `1` binds
+/// as Int64 but a w_id PK is Int32). A cast that fails, a NULL, or a value
+/// the column cannot hold gives none, and the conjunct is left to the
+/// residual filter, which raises the cast's error or matches no row.
+/// Shared by plan time and by the per-row binding of a kept plan (DB-57).
+pub(crate) fn pk_key_value(constant: &Expression, ty: &ColumnType) -> Option<crate::types::Value> {
     let value = constant_value(constant)?;
-    (!matches!(value, crate::types::Value::Null)).then_some(value)
+    if matches!(value, crate::types::Value::Null) {
+        return None;
+    }
+    value.coerce_exact(ty)
+}
+
+/// The index key a literal gives an index column of type `ty`: the literal,
+/// exactly representable in the column type (the IndexScan prefix is
+/// key-encoded strictly against it). Shared by plan time and by the per-row
+/// binding of a kept plan (DB-57).
+pub(crate) fn index_key_value(
+    constant: &Expression,
+    ty: &ColumnType,
+) -> Option<crate::types::Value> {
+    match constant {
+        Expression::Literal(v) => v.coerce_exact(ty),
+        _ => None,
+    }
+}
+
+/// Whether a key constant is read from the outer row of a correlated
+/// subquery (DB-57): an `OuterRef`, or CASTs around one. Only a correlated
+/// subquery's kept plan has one; a lookup keyed by it is bound per row.
+pub(crate) fn is_outer_key(e: &Expression) -> bool {
+    match e {
+        Expression::OuterRef { .. } => true,
+        Expression::Cast { input, .. } => is_outer_key(input),
+        _ => false,
+    }
 }
 
 /// The value of a literal, or of CASTs around one.
@@ -1142,7 +1184,8 @@ fn constant_value(e: &Expression) -> Option<crate::types::Value> {
 /// `pub(crate)`: shared with the memo planner's leaf candidates (D6).
 pub(crate) enum IndexLowering {
     /// A single-column equality predicate matched a single-column index.
-    /// `handle` is the index; `prefix` is the literal value to scan for.
+    /// `handle` is the index; `prefix` is the literal value to scan for (or
+    /// an outer value, bound per row by a kept plan, DB-57).
     /// `recheck` is the original predicate, which the caller MUST re-apply
     /// as a Filter above the IndexScan: secondary indexes are unversioned
     /// (raw engine, physical delete on update) while table reads are MVCC,
@@ -1151,7 +1194,7 @@ pub(crate) enum IndexLowering {
     /// drops those false positives (E1/O12).
     Matched {
         handle: crate::table::IndexHandle,
-        prefix: Vec<crate::types::Value>,
+        prefix: Vec<Expression>,
         recheck: Predicate,
     },
     /// No index matched. Original predicate returned unchanged so the
@@ -1168,23 +1211,24 @@ pub(crate) fn try_lower_index_predicate(
     pred: Predicate,
     indexes: &[crate::table::IndexHandle],
 ) -> IndexLowering {
-    // Extract `(col_idx, value)` from `Compare(Eq, Column(i), Literal(v))`
-    // and the mirror `Compare(Eq, Literal(v), Column(i))`.
+    // Extract `(col_idx, constant)` from `Compare(Eq, Column(i), Literal(v))`
+    // and the mirror `Compare(Eq, Literal(v), Column(i))`; an outer value
+    // stands where the literal does (DB-57).
     let extracted = match &pred {
         Predicate::Compare {
             op: crate::sql::ir::expr::CompareOp::Eq,
-            left: crate::sql::ir::expr::Expression::Column(i),
-            right: crate::sql::ir::expr::Expression::Literal(v),
-        } => Some((*i, v.clone())),
-        Predicate::Compare {
+            left: Expression::Column(i),
+            right: constant @ (Expression::Literal(_) | Expression::OuterRef { .. }),
+        }
+        | Predicate::Compare {
             op: crate::sql::ir::expr::CompareOp::Eq,
-            left: crate::sql::ir::expr::Expression::Literal(v),
-            right: crate::sql::ir::expr::Expression::Column(i),
-        } => Some((*i, v.clone())),
+            left: constant @ (Expression::Literal(_) | Expression::OuterRef { .. }),
+            right: Expression::Column(i),
+        } => Some((*i, constant)),
         _ => None,
     };
 
-    if let Some((col_idx, lit)) = extracted {
+    if let Some((col_idx, constant)) = extracted {
         for ix in indexes {
             // Only single-column indexes match this simple shape.
             if ix.def.columns == [col_idx] {
@@ -1196,16 +1240,21 @@ pub(crate) fn try_lower_index_predicate(
                 // an Int32 index reaches this point un-narrowed. A
                 // non-representable literal (`WHERE int32_col = 5e9`)
                 // falls back to SeqScan + Filter → correctly zero rows.
-                match lit.coerce_exact(&ix.key_types[0]) {
-                    Some(coerced) => {
-                        return IndexLowering::Matched {
-                            handle: ix.clone(),
-                            prefix: vec![coerced],
-                            recheck: pred,
-                        };
+                // An outer value is checked the same way per row, by the
+                // kept plan's binding (DB-57).
+                let prefix = if is_outer_key(constant) {
+                    constant.clone()
+                } else {
+                    match index_key_value(constant, &ix.key_types[0]) {
+                        Some(coerced) => Expression::Literal(coerced),
+                        None => break,
                     }
-                    None => break,
-                }
+                };
+                return IndexLowering::Matched {
+                    handle: ix.clone(),
+                    prefix: vec![prefix],
+                    recheck: pred,
+                };
             }
         }
     }

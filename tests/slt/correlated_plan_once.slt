@@ -1,0 +1,226 @@
+# A correlated subquery is planned once per statement (DB-57). Golden path 3,
+# and path 2: `correlated_plan_once_test.rs` runs this file under every
+# planner and both execution models.
+#
+# The inner query of each correlated subquery is planned once, its outer
+# references kept as placeholders; per outer row the kept plan is run with the
+# row's values bound. A primary-key or index lookup keyed by an outer value
+# stays a lookup, its key read per row. A row whose key the lookup cannot take
+# (a NULL, a value the key column cannot hold, a failing CAST) is planned on
+# its own, as before. The shapes below cover each of those cases.
+#
+# Every expected value below was produced by PostgreSQL 18.6 (`psql -At`) on
+# TEMP tables with the same rows; NULL renders as NULL, booleans as
+# true/false.
+#
+# Data:
+#   dept: 1 eng, 2 sales, 3 empty (no employees), 4 ops
+#   emp:  (e_id, e_dept, e_sal) 10 1 100, 11 1 200, 12 1 150, 13 2 50,
+#         14 NULL 999, 15 4 70, 16 9 5; an index on e_dept
+#   grid: 3 x 3 tiles, PRIMARY KEY (x, y); walls at (2,0) (1,1) (0,2)
+#   pts:  (id, fx, fy, big) 1 0.2 0.4 1, 2 1.6 1.2 2, 3 2.4 0.9 5000000000,
+#         4 NULL 1.0 NULL, 5 0.7 2.2 3
+#   far:  1 0.4, 2 1e20
+
+statement ok
+CREATE TABLE dept (d_id INT PRIMARY KEY, d_name VARCHAR(16))
+
+statement ok
+INSERT INTO dept VALUES (1, 'eng'), (2, 'sales'), (3, 'empty'), (4, 'ops')
+
+statement ok
+CREATE TABLE emp (e_id INT PRIMARY KEY, e_dept INT, e_sal INT)
+
+statement ok
+INSERT INTO emp VALUES (10, 1, 100), (11, 1, 200), (12, 1, 150), (13, 2, 50), (14, NULL, 999), (15, 4, 70), (16, 9, 5)
+
+statement ok
+CREATE INDEX emp_by_dept ON emp (e_dept)
+
+statement ok
+CREATE TABLE grid (x INT, y INT, tile VARCHAR(1), PRIMARY KEY (x, y))
+
+statement ok
+INSERT INTO grid VALUES (0, 0, '.'), (1, 0, '.'), (2, 0, '#'), (0, 1, '.'), (1, 1, '#'), (2, 1, '.'), (0, 2, '#'), (1, 2, '.'), (2, 2, '.')
+
+statement ok
+CREATE TABLE pts (id INT PRIMARY KEY, fx DOUBLE PRECISION, fy DOUBLE PRECISION, big BIGINT)
+
+statement ok
+INSERT INTO pts VALUES (1, 0.2, 0.4, 1), (2, 1.6, 1.2, 2), (3, 2.4, 0.9, 5000000000), (4, NULL, 1.0, NULL), (5, 0.7, 2.2, 3)
+
+statement ok
+CREATE TABLE far (id INT PRIMARY KEY, fx DOUBLE PRECISION)
+
+statement ok
+INSERT INTO far VALUES (1, 0.4), (2, 1e20)
+
+# ---- scalar subquery in the SELECT list, keyed through the e_dept index ----
+# dept 3 has no employee: the aggregate over zero rows is NULL.
+query II
+SELECT d_id, (SELECT SUM(e_sal) FROM emp WHERE e_dept = d_id) FROM dept ORDER BY d_id
+----
+1 450
+2 50
+3 NULL
+4 70
+
+# ---- scalar subquery in WHERE ----------------------------------------------
+query I
+SELECT d_id FROM dept WHERE (SELECT COUNT(*) FROM emp WHERE e_dept = d_id) > 0 ORDER BY d_id
+----
+1
+2
+4
+
+# ---- EXISTS and NOT EXISTS -------------------------------------------------
+query I
+SELECT d_id FROM dept WHERE EXISTS (SELECT 1 FROM emp WHERE e_dept = d_id AND e_sal > 60) ORDER BY d_id
+----
+1
+4
+
+query I
+SELECT d_id FROM dept WHERE NOT EXISTS (SELECT 1 FROM emp WHERE e_dept = d_id) ORDER BY d_id
+----
+3
+
+# ---- an outer value as the primary key of a point lookup -------------------
+# emp 14's dept is NULL (that row is planned on its own: no key) and emp 16's
+# dept 9 does not exist: both read NULL.
+query IT
+SELECT e_id, (SELECT d_name FROM dept WHERE d_id = e_dept) FROM emp ORDER BY e_id
+----
+10 eng
+11 eng
+12 eng
+13 sales
+14 NULL
+15 ops
+16 NULL
+
+# ---- a two-column primary key keyed by CASTs of outer values ---------------
+# The DOOMbench raytrace form. pts 4 has a NULL fx (planned on its own).
+query IT
+SELECT id, (SELECT tile FROM grid WHERE x = CAST(fx AS INT) AND y = CAST(fy AS INT)) FROM pts WHERE id <> 3 ORDER BY id
+----
+1 .
+2 .
+4 NULL
+5 .
+
+# ---- a key value the key column cannot hold --------------------------------
+# pts 3's big is 5000000000, out of INT range: no grid row can equal it.
+query IT
+SELECT id, EXISTS (SELECT 1 FROM grid WHERE x = big AND y = 0) FROM pts ORDER BY id
+----
+1 true
+2 true
+3 false
+4 false
+5 false
+
+# The same through the secondary index on e_dept.
+query II
+SELECT id, (SELECT COUNT(*) FROM emp WHERE e_dept = big) FROM pts ORDER BY id
+----
+1 3
+2 1
+3 0
+4 0
+5 0
+
+# ---- a CAST of an outer value that fails -----------------------------------
+# far 2's fx is 1e20, which no INT holds: the statement fails as in Postgres;
+# far 1 alone succeeds.
+statement error out of range
+SELECT id, (SELECT tile FROM grid WHERE x = CAST(fx AS INT) AND y = 0) FROM far ORDER BY id
+
+query IT
+SELECT id, (SELECT tile FROM grid WHERE x = CAST(fx AS INT) AND y = 0) FROM far WHERE id = 1
+----
+1 .
+
+# ---- a correlated scalar inside an uncorrelated IN (TPC-H Q20 nesting) -----
+query I
+SELECT d_id FROM dept WHERE d_id IN (SELECT e_dept FROM emp e1 WHERE e_sal > (SELECT MIN(e_sal) FROM emp e2 WHERE e2.e_dept = e1.e_dept)) ORDER BY d_id
+----
+1
+
+# ---- inside the step of a recursive CTE ------------------------------------
+# Walk pts 1 and 5 along x in steps of 0.5 until a wall (or five steps).
+query III
+WITH RECURSIVE walk AS (SELECT id, fx, fy, 0 AS steps FROM pts WHERE id IN (1, 5) UNION ALL SELECT w.id, w.fx + 0.5, w.fy, w.steps + 1 FROM walk w WHERE w.steps < 5 AND NOT EXISTS (SELECT 1 FROM grid g WHERE g.x = CAST(w.fx AS INT) AND g.y = CAST(w.fy AS INT) AND g.tile = '#')) SELECT id, MAX(steps), COUNT(*) FROM walk GROUP BY id ORDER BY id
+----
+1 3 4
+5 5 6
+
+# ---- two outer references, and two correlated subqueries in one SELECT -----
+query II
+SELECT e_id, (SELECT COUNT(*) FROM emp e2 WHERE e2.e_dept = emp.e_dept AND e2.e_sal < emp.e_sal) FROM emp ORDER BY e_id
+----
+10 0
+11 2
+12 1
+13 0
+14 0
+15 0
+16 0
+
+query III
+SELECT d_id, (SELECT MAX(e_sal) FROM emp WHERE e_dept = d_id), (SELECT COUNT(*) FROM emp WHERE e_dept = d_id AND e_sal >= 100) FROM dept ORDER BY d_id
+----
+1 200 3
+2 50 0
+3 NULL 0
+4 70 0
+
+# ---- a scalar subquery returning more than one row is an error -------------
+statement error more than one row
+SELECT d_id, (SELECT e_sal FROM emp WHERE e_dept = d_id) FROM dept ORDER BY d_id
+
+# ---- nested correlation and correlated IN stay refused ---------------------
+statement error multi-level correlation not supported
+SELECT d_id FROM dept WHERE EXISTS (SELECT * FROM emp WHERE e_dept > 0 AND EXISTS (SELECT * FROM emp e3 WHERE dept.d_id = e3.e_dept))
+
+statement error correlated IN subqueries are not supported
+SELECT d_id FROM dept WHERE d_id IN (SELECT e_dept FROM emp WHERE e_sal = d_id)
+
+# ---- writes: the subquery reads the data as of the statement's start -------
+statement ok
+UPDATE dept SET d_name = (SELECT CAST(COUNT(*) AS VARCHAR) FROM emp WHERE e_dept = d_id) WHERE d_id < 4
+
+query IT
+SELECT d_id, d_name FROM dept ORDER BY d_id
+----
+1 3
+2 1
+3 0
+4 ops
+
+# Each employee's raise counts the employees of its dept before any raise.
+statement ok
+UPDATE emp SET e_sal = e_sal + (SELECT COUNT(*) FROM emp e2 WHERE e2.e_dept = emp.e_dept)
+
+query II
+SELECT e_id, e_sal FROM emp ORDER BY e_id
+----
+10 103
+11 203
+12 153
+13 51
+14 999
+15 71
+16 6
+
+statement ok
+DELETE FROM emp WHERE NOT EXISTS (SELECT 1 FROM dept WHERE d_id = e_dept)
+
+query I
+SELECT e_id FROM emp ORDER BY e_id
+----
+10
+11
+12
+13
+15

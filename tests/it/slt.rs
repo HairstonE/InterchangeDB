@@ -39,7 +39,7 @@ impl Exec for interchangedb::preset::AnySession {
 }
 
 pub(crate) struct SltDb<S: Exec> {
-    session: S,
+    pub(crate) session: S,
     _dir: Option<tempfile::TempDir>,
 }
 
@@ -287,6 +287,11 @@ fn slt_subquery() {
 #[test]
 fn slt_correlated() {
     run_slt("correlated.slt");
+}
+
+#[test]
+fn slt_correlated_plan_once() {
+    run_slt("correlated_plan_once.slt");
 }
 
 #[test]

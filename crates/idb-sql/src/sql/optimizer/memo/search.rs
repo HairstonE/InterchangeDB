@@ -526,6 +526,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::sql::ir::expr::Expression;
     use crate::sql::optimizer::cost::DefaultCostModel;
     use crate::sql::optimizer::memo::fixtures::{bind, default_stats, edge, query, rel, setup};
     use crate::sql::optimizer::memo::normalize::normalize;
@@ -893,7 +894,7 @@ mod tests {
         match root_plan(&memo, &q).clone() {
             PhysChoice::PkLookup { rel, pk, residual } => {
                 assert_eq!(rel, 0);
-                assert_eq!(pk, vec![Value::Int32(1)]); // coerce_exact to the PK type
+                assert_eq!(pk, vec![Expression::Literal(Value::Int32(1))]); // coerce_exact to the PK type
                 assert!(residual.is_none());
             }
             other => panic!("expected PkLookup, got {other:?}"),

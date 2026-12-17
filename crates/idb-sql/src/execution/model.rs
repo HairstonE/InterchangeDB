@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crate::catalog::{Catalog, Schema};
 use crate::common::Result;
-use crate::execution::build::build_executor_with_subqueries;
+use crate::execution::build::{build_executor_with_subqueries, TableCache, TableSource};
 use crate::execution::Tuple;
 use crate::sql::ir::cast::take_cast_fault;
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
@@ -76,24 +76,39 @@ impl ExecutionModel for Volcano {
         E: StorageEngine + 'static,
         CatE: StorageEngine,
     {
-        let result = (|| {
-            let mut root =
-                build_executor_with_subqueries(plan, engine, catalog, subqueries, correlated)?;
-            let schema = root.schema().clone();
-            // Pull discipline: ask the root for its next tuple until end-of-stream.
-            // Each `?` propagates a fatal operator error.
-            let mut rows = Vec::new();
-            while let Some(tuple) = root.next()? {
-                rows.push(tuple);
-            }
-            Ok((schema, rows))
-        })();
-        raise_cast_fault(result)
+        execute_volcano(plan, engine, catalog, subqueries, correlated)
     }
 
     fn name(&self) -> &'static str {
         "volcano"
     }
+}
+
+/// Volcano's `execute` over any table source (a kept correlated plan reads a
+/// `TableCache`, DB-57).
+fn execute_volcano<E>(
+    plan: &PhysOp,
+    engine: &Arc<E>,
+    catalog: &dyn TableSource,
+    subqueries: &[InSubquerySet],
+    correlated: &[CorrelatedEvaluator],
+) -> Result<(Schema, Vec<Tuple>)>
+where
+    E: StorageEngine + 'static,
+{
+    let result = (|| {
+        let mut root =
+            build_executor_with_subqueries(plan, engine, catalog, subqueries, correlated)?;
+        let schema = root.schema().clone();
+        // Pull discipline: ask the root for its next tuple until end-of-stream.
+        // Each `?` propagates a fatal operator error.
+        let mut rows = Vec::new();
+        while let Some(tuple) = root.next()? {
+            rows.push(tuple);
+        }
+        Ok((schema, rows))
+    })();
+    raise_cast_fault(result)
 }
 
 /// Runtime-selectable execution model held by a `Session`.
@@ -133,6 +148,26 @@ impl ExecModel {
             ExecModel::Push => {
                 crate::execution::push::Push.execute(plan, engine, catalog, subqueries, correlated)
             }
+        }
+    }
+
+    /// `execute`, resolving tables through `tables` instead of the catalog:
+    /// a correlated subquery's kept plan reads each table's catalog facts
+    /// once per statement (DB-57).
+    pub fn execute_cached<E, CatE>(
+        &self,
+        plan: &PhysOp,
+        engine: &Arc<E>,
+        tables: &TableCache<CatE>,
+    ) -> Result<(Schema, Vec<Tuple>)>
+    where
+        E: StorageEngine + 'static,
+        CatE: StorageEngine,
+    {
+        // A kept plan carries no subquery of its own (binder-refused).
+        match self {
+            ExecModel::Volcano => execute_volcano(plan, engine, tables, &[], &[]),
+            ExecModel::Push => crate::execution::push::execute_push(plan, engine, tables, &[], &[]),
         }
     }
 

@@ -10,7 +10,10 @@
 //! Engine generics live on the builder (it constructs `Table<E, RowLayout>`);
 //! the IR stays monomorphic. User and system tables are `RowLayout` in V2.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::catalog::{Catalog, Schema};
 use crate::common::{Error, Result};
@@ -29,6 +32,7 @@ use crate::sql::ir::logical::{AggregateSpec, JoinKind, OrderDir};
 use crate::sql::ir::physical::PhysOp;
 use crate::storage::StorageEngine;
 use crate::table::{IndexHandle, Table};
+use crate::types::Value;
 
 /// A resolved `RowLayout` table handle paired with its index handles.
 type ResolvedTable<E> = (Arc<Table<E, RowLayout>>, Vec<IndexHandle>);
@@ -40,6 +44,11 @@ type ResolvedTable<E> = (Arc<Table<E, RowLayout>>, Vec<IndexHandle>);
 pub(crate) trait TableSource {
     /// The schema and index handles of table `name`.
     fn resolve(&self, name: &str) -> Result<(Arc<Schema>, Vec<IndexHandle>)>;
+
+    /// The schema of table `name`, for a reader that needs no index.
+    fn schema(&self, name: &str) -> Result<Arc<Schema>> {
+        Ok(self.resolve(name)?.0)
+    }
 
     /// The rows a `WorkTableScan` reads; only a recursive step has them.
     fn work_slot(&self) -> Result<WorkSlot> {
@@ -55,6 +64,59 @@ impl<CatE: StorageEngine> TableSource for Catalog<CatE> {
         let indexes = self.indexes_for_table(schema.table_id, &schema)?;
         Ok((schema, indexes))
     }
+
+    // The schema alone is in memory; the index list is a catalog read.
+    fn schema(&self, name: &str) -> Result<Arc<Schema>> {
+        self.get_table(name)
+    }
+}
+
+/// A table's schema and index handles, as `TableSource::resolve` gives them.
+type TableFacts = (Arc<Schema>, Vec<IndexHandle>);
+
+/// The tables a correlated subquery's kept plan reads (DB-57): each is
+/// resolved through the catalog on its first use and kept for the rest of
+/// the statement, so the catalog's index list is read once per statement,
+/// not once per outer row. The map holds at most the plan's distinct table
+/// names. The catalog cannot change under one statement.
+pub struct TableCache<CatE: StorageEngine> {
+    catalog: Arc<Catalog<CatE>>,
+    tables: Mutex<HashMap<String, TableFacts>>,
+}
+
+impl<CatE: StorageEngine> TableCache<CatE> {
+    pub fn new(catalog: Arc<Catalog<CatE>>) -> Self {
+        Self {
+            catalog,
+            tables: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<CatE: StorageEngine> TableSource for TableCache<CatE> {
+    fn resolve(&self, name: &str) -> Result<TableFacts> {
+        if let Some(resolved) = self.tables.lock().get(name) {
+            return Ok(resolved.clone());
+        }
+        let resolved = self.catalog.resolve(name)?;
+        self.tables
+            .lock()
+            .insert(name.to_string(), resolved.clone());
+        Ok(resolved)
+    }
+}
+
+/// The values of a lookup's keys, which are literals by build time: a kept
+/// plan's outer-valued keys are bound before it is built (DB-57).
+fn literal_keys(keys: &[Expression]) -> Result<Vec<Value>> {
+    keys.iter()
+        .map(|key| match key {
+            Expression::Literal(value) => Ok(value.clone()),
+            other => Err(Error::Internal(format!(
+                "a lookup key reached the builder unbound: {other}"
+            ))),
+        })
+        .collect()
 }
 
 /// Compile a physical plan into a runnable pull-operator tree, with no
@@ -108,11 +170,15 @@ where
         } => {
             let (tbl, indexes) = resolve_table(table, engine, catalog)?;
             let handle = find_index(&indexes, index)?;
-            Ok(Box::new(IndexScan::new(&*tbl, &handle, prefix)?))
+            Ok(Box::new(IndexScan::new(
+                &*tbl,
+                &handle,
+                &literal_keys(prefix)?,
+            )?))
         }
         PhysOp::PkLookup { table, pk } => {
             let (tbl, _indexes) = resolve_table(table, engine, catalog)?;
-            Ok(Box::new(PkLookup::new(&*tbl, pk)?))
+            Ok(Box::new(PkLookup::new(&*tbl, &literal_keys(pk)?)?))
         }
         PhysOp::DerivedScan {
             alias,

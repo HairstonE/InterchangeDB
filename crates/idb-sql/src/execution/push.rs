@@ -48,7 +48,9 @@ use std::sync::Arc;
 
 use crate::catalog::{Catalog, Schema};
 use crate::common::Result;
-use crate::execution::build::{build_executor_with_subqueries, translate_aggregate_spec};
+use crate::execution::build::{
+    build_executor_with_subqueries, translate_aggregate_spec, TableSource,
+};
 use crate::execution::model::ExecutionModel;
 use crate::execution::operators::compute::{build_compute_schema, ColumnEvaluator};
 use crate::execution::operators::hash_aggregate::{
@@ -320,27 +322,26 @@ impl Source for ExecutorSource {
 /// computed as we build: a leaf scan gives the table schema, `Projection`
 /// narrows it, pass-throughs preserve it, and delegated operators report the
 /// schema of the `build_executor` tree they bridge.
-fn build_push<E, CatE>(
+fn build_push<E>(
     plan: &PhysOp,
     out: Box<dyn Sink>,
     engine: &Arc<E>,
-    catalog: &Catalog<CatE>,
+    catalog: &dyn TableSource,
     subqueries: &[InSubquerySet],
     correlated: &[CorrelatedEvaluator],
 ) -> Result<(Box<dyn Source>, Schema)>
 where
     E: StorageEngine + 'static,
-    CatE: StorageEngine,
 {
     // Adapter so the recursive calls below thread the statement's subquery sets
     // and correlated evaluators unchanged (mirrors the Volcano builder's closure).
     let build_push =
-        |plan: &PhysOp, out: Box<dyn Sink>, engine: &Arc<E>, catalog: &Catalog<CatE>| {
+        |plan: &PhysOp, out: Box<dyn Sink>, engine: &Arc<E>, catalog: &dyn TableSource| {
             build_push(plan, out, engine, catalog, subqueries, correlated)
         };
     match plan {
         PhysOp::SeqScan { table } => {
-            let schema = catalog.get_table(table)?;
+            let schema = catalog.schema(table)?;
             let out_schema = (*schema).clone();
             let source = Box::new(ScanSource {
                 engine: engine.clone(),
@@ -486,6 +487,30 @@ fn project_schema(input: &Schema, cols: &[usize]) -> Schema {
     }
 }
 
+/// The push model's `execute` over any table source (a kept correlated plan
+/// reads a `TableCache`, DB-57).
+pub(crate) fn execute_push<E>(
+    plan: &PhysOp,
+    engine: &Arc<E>,
+    catalog: &dyn TableSource,
+    subqueries: &[InSubquerySet],
+    correlated: &[CorrelatedEvaluator],
+) -> Result<(Schema, Vec<Tuple>)>
+where
+    E: StorageEngine + 'static,
+{
+    let result = (|| {
+        let rows = Rc::new(RefCell::new(Vec::new()));
+        let collector = Box::new(Collector { rows: rows.clone() });
+        let (mut source, schema) =
+            build_push(plan, collector, engine, catalog, subqueries, correlated)?;
+        source.run()?;
+        let collected = rows.borrow().clone();
+        Ok((schema, collected))
+    })();
+    super::model::raise_cast_fault(result)
+}
+
 /// Push-based execution model: builds a push pipeline from the plan, drives it
 /// from the leaf, and returns the collected rows with their output schema.
 pub(crate) struct Push;
@@ -503,16 +528,7 @@ impl ExecutionModel for Push {
         E: StorageEngine + 'static,
         CatE: StorageEngine,
     {
-        let result = (|| {
-            let rows = Rc::new(RefCell::new(Vec::new()));
-            let collector = Box::new(Collector { rows: rows.clone() });
-            let (mut source, schema) =
-                build_push(plan, collector, engine, catalog, subqueries, correlated)?;
-            source.run()?;
-            let collected = rows.borrow().clone();
-            Ok((schema, collected))
-        })();
-        super::model::raise_cast_fault(result)
+        execute_push(plan, engine, catalog, subqueries, correlated)
     }
 
     fn name(&self) -> &'static str {

@@ -30,8 +30,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::common::{Error, Result};
+use crate::execution::build::{TableCache, TableSource};
 use crate::sql::ir::expr::{Expression, Predicate};
 use crate::sql::ir::logical::{AggregateSpec, JoinKind, OrderDir, TableFunctionCall};
+use crate::sql::planner::{index_key_value, is_outer_key, pk_key_value};
+use crate::storage::StorageEngine;
 use crate::types::Value;
 
 /// One node of a physical plan. Children are owned `Box<PhysOp>`, so a plan
@@ -42,16 +46,21 @@ pub enum PhysOp {
     /// Full-table scan in PK order.
     SeqScan { table: String },
 
-    /// Range scan over a secondary index whose leading columns equal `prefix`.
+    /// Range scan over a secondary index whose leading columns equal `prefix`:
+    /// literals of the index column types, or, in a correlated subquery's
+    /// kept plan only, outer values that `bind_outer_refs` turns into such
+    /// literals per outer row (DB-57).
     IndexScan {
         table: String,
         index: String,
-        prefix: Vec<Value>,
+        prefix: Vec<Expression>,
     },
 
-    /// Single-row lookup by primary key. `pk` holds the PK column values,
-    /// coerced to the PK column types.
-    PkLookup { table: String, pk: Vec<Value> },
+    /// Single-row lookup by primary key. `pk` holds the PK column values as
+    /// literals coerced to the PK column types, or, in a correlated
+    /// subquery's kept plan only, outer values (CASTs of them) that
+    /// `bind_outer_refs` turns into such literals per outer row (DB-57).
+    PkLookup { table: String, pk: Vec<Expression> },
 
     /// Materialized FROM-subquery (H4a). A leaf of the outer plan: the inner
     /// `subplan` runs, its rows are buffered, and the outer plan reads them as
@@ -416,6 +425,171 @@ impl PhysOp {
             }
         }
     }
+}
+
+impl PhysOp {
+    /// This kept plan of a correlated subquery with one outer row's `values`
+    /// bound (DB-57): every `OuterRef(k)` becomes `Literal(values[k])`, and a
+    /// lookup keyed by an outer value gets the key the planner would have
+    /// given that literal (`pk_key_value`, `index_key_value`). `None` when a
+    /// key has none (a NULL, a value the key column cannot hold, a CAST that
+    /// fails): the planner would not have chosen that lookup for this row,
+    /// so the caller plans the row on its own. Table facts come from
+    /// `tables`, read from the catalog once per statement.
+    pub fn bind_outer_refs<CatE: StorageEngine>(
+        &self,
+        values: &[Value],
+        tables: &TableCache<CatE>,
+    ) -> Result<Option<PhysOp>> {
+        let mut bound = self.clone();
+        Ok(bound.bind_in_place(values, tables)?.then_some(bound))
+    }
+
+    /// `bind_outer_refs` on `self` in place; false when a key has no value.
+    /// Recursion is bounded by the plan's depth, which the binder bounds.
+    fn bind_in_place(&mut self, values: &[Value], tables: &dyn TableSource) -> Result<bool> {
+        match self {
+            PhysOp::SeqScan { .. }
+            | PhysOp::OneRow
+            | PhysOp::WorkTableScan { .. }
+            | PhysOp::Insert { .. } => Ok(true),
+            PhysOp::IndexScan {
+                table,
+                index,
+                prefix,
+            } => {
+                let (_, indexes) = tables.resolve(table)?;
+                let handle = indexes
+                    .iter()
+                    .find(|ix| ix.def.name == *index)
+                    .ok_or_else(|| Error::IndexNotFound {
+                        name: index.clone(),
+                    })?;
+                assert!(prefix.len() <= handle.key_types.len());
+                bind_keys(prefix, &handle.key_types, values, index_key_value)
+            }
+            PhysOp::PkLookup { table, pk } => {
+                let (schema, _) = tables.resolve(table)?;
+                let types: Vec<_> = schema
+                    .primary_key
+                    .iter()
+                    .map(|&i| schema.columns[i].ty)
+                    .collect();
+                assert_eq!(pk.len(), types.len());
+                bind_keys(pk, &types, values, pk_key_value)
+            }
+            PhysOp::Filter { input, predicate } => {
+                bind_predicate(predicate, values)?;
+                input.bind_in_place(values, tables)
+            }
+            PhysOp::Compute { input, exprs } => {
+                for e in exprs.iter_mut() {
+                    bind_expression(e, values)?;
+                }
+                input.bind_in_place(values, tables)
+            }
+            PhysOp::Update { input, set, .. } => {
+                for (_, e) in set.iter_mut() {
+                    bind_expression(e, values)?;
+                }
+                input.bind_in_place(values, tables)
+            }
+            PhysOp::HashAggregate {
+                input, aggregates, ..
+            } => {
+                for a in aggregates.iter_mut() {
+                    *a = std::mem::replace(a, AggregateSpec::CountStar)
+                        .substitute_outer_refs(values)?;
+                }
+                input.bind_in_place(values, tables)
+            }
+            PhysOp::NestedLoopJoin {
+                outer, inner, on, ..
+            } => {
+                if let Some(p) = on {
+                    bind_predicate(p, values)?;
+                }
+                Ok(outer.bind_in_place(values, tables)? && inner.bind_in_place(values, tables)?)
+            }
+            PhysOp::HashJoin {
+                outer,
+                inner,
+                outer_keys,
+                inner_keys,
+                residual,
+                ..
+            } => {
+                for e in outer_keys.iter_mut().chain(inner_keys.iter_mut()) {
+                    bind_expression(e, values)?;
+                }
+                if let Some(p) = residual {
+                    bind_predicate(p, values)?;
+                }
+                Ok(outer.bind_in_place(values, tables)? && inner.bind_in_place(values, tables)?)
+            }
+            PhysOp::MergeJoin { left, right, .. } => {
+                Ok(left.bind_in_place(values, tables)? && right.bind_in_place(values, tables)?)
+            }
+            PhysOp::RecursiveUnion { start, step, .. } => {
+                Ok(start.bind_in_place(values, tables)? && step.bind_in_place(values, tables)?)
+            }
+            PhysOp::UnionAll { inputs } => {
+                for input in inputs.iter_mut() {
+                    if !input.bind_in_place(values, tables)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // A table function's call is bound without the outer scope, so
+            // it holds no `OuterRef`; its input may.
+            PhysOp::TableFunctionScan { input, .. }
+            | PhysOp::DerivedScan { subplan: input, .. }
+            | PhysOp::Projection { input, .. }
+            | PhysOp::IndexNestedLoopJoin { outer: input, .. }
+            | PhysOp::Sort { input, .. }
+            | PhysOp::Limit { input, .. }
+            | PhysOp::RowNumber { input, .. }
+            | PhysOp::Delete { input, .. } => input.bind_in_place(values, tables),
+        }
+    }
+}
+
+/// Bind the outer-valued keys of a lookup (`is_outer_key`) to the literal
+/// `key_value` gives for the column type; false when it gives none. Every
+/// other key is already a literal of its column type.
+fn bind_keys(
+    keys: &mut [Expression],
+    types: &[crate::types::ColumnType],
+    values: &[Value],
+    key_value: fn(&Expression, &crate::types::ColumnType) -> Option<Value>,
+) -> Result<bool> {
+    for (key, ty) in keys.iter_mut().zip(types) {
+        if !is_outer_key(key) {
+            assert!(
+                matches!(key, Expression::Literal(_)),
+                "a lookup key is a literal"
+            );
+            continue;
+        }
+        bind_expression(key, values)?;
+        match key_value(key, ty) {
+            Some(value) => *key = Expression::Literal(value),
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn bind_expression(e: &mut Expression, values: &[Value]) -> Result<()> {
+    *e = std::mem::replace(e, Expression::Literal(Value::Null)).substitute_outer_refs(values)?;
+    Ok(())
+}
+
+fn bind_predicate(p: &mut Predicate, values: &[Value]) -> Result<()> {
+    let placeholder = Predicate::IsNull(Expression::Literal(Value::Null));
+    *p = std::mem::replace(p, placeholder).substitute_outer_refs(values)?;
+    Ok(())
 }
 
 /// Aggregate label for EXPLAIN, mirroring `HashAggregate`'s operator

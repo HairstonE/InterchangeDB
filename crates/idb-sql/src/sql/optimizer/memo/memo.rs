@@ -22,12 +22,11 @@
 
 use std::collections::HashMap;
 
-use crate::sql::ir::expr::Predicate;
+use crate::sql::ir::expr::{Expression, Predicate};
 use crate::sql::optimizer::cost::Cost;
 use crate::sql::optimizer::join_order::{RelId, RelSet, MAX_RELATIONS, MIN_CARD};
 use crate::sql::optimizer::memo::normalize::{Edge, NormalizedQuery};
 use crate::sql::optimizer::memo::props::OrderKey;
-use crate::types::Value;
 
 /// Index of a group within `Memo::groups`.
 pub(crate) type GroupId = usize;
@@ -150,14 +149,14 @@ pub(crate) enum PhysChoice {
     IndexScan {
         rel: RelId,
         index: String,
-        prefix: Vec<Value>,
+        prefix: Vec<Expression>,
         filter: Predicate,
     },
     /// Single-row PK lookup; `residual` is the non-PK local conjuncts
     /// (`build_left_leaf`'s access/leftover split).
     PkLookup {
         rel: RelId,
-        pk: Vec<Value>,
+        pk: Vec<Expression>,
         residual: Option<Predicate>,
     },
     /// Orientation is explicit — both are generated per split (D5).

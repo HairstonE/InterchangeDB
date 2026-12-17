@@ -1218,7 +1218,7 @@ impl AggregateSpec {
 
     /// Substitute `OuterRef` in this aggregate's argument (H4c). `COUNT(*)` has
     /// no argument; every other variant carries one expression.
-    fn substitute_outer_refs(self, values: &[Value]) -> Result<AggregateSpec> {
+    pub(crate) fn substitute_outer_refs(self, values: &[Value]) -> Result<AggregateSpec> {
         Ok(match self {
             AggregateSpec::CountStar => AggregateSpec::CountStar,
             AggregateSpec::Count { arg, distinct } => AggregateSpec::Count {

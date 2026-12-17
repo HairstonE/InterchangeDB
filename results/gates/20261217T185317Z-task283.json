@@ -1,0 +1,67 @@
+{
+  "task": 283,
+  "message": "DB-64: design for version cleanup, level 1",
+  "parent": "56e0e5097002f8de262e9f7bdfabc3fcbf079df0",
+  "tier": "docs",
+  "changed_paths": [
+    "docs/plan-version-cleanup.md"
+  ],
+  "gates": [],
+  "seconds_total": 0.0,
+  "started_at": "2026-12-17T18:53:17Z",
+  "finished_at": "2026-12-17T18:53:18Z",
+  "diff_stat": {
+    "files": 1,
+    "insertions": 911,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-17T17:07:58+00:00",
+      "to": "2026-12-17T18:53:18+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 48,
+          "output": 8567,
+          "cache_write_5m": 0,
+          "cache_write_1h": 142753,
+          "cache_read": 2596921,
+          "responses": 19,
+          "usd": 3.1464962
+        },
+        "claude-opus-5-5": {
+          "input": 8,
+          "output": 168,
+          "cache_write_5m": 312877,
+          "cache_write_1h": 0,
+          "cache_read": 312411,
+          "responses": 2,
+          "usd": 1.6302592
+        }
+      },
+      "usd": 4.7767554
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 4.7767554,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      283
+    ],
+    "tested_tree": "75fb8a794941f33d23f3fc1f2569176f03be45dc",
+    "position": 1
+  }
+}

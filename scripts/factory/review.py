@@ -16,9 +16,10 @@ from pathlib import Path
 # The authors are Claude models. A different vendor's model gives a more independent read.
 REVIEW_MODEL_DEFAULT = "gpt-6.2-sol"
 MODEL_ENV = "IDB_REVIEW_MODEL"  # Droid backend only; the claude backend ignores it.
-# NOTE: owner decision 2026-12-16, tracker task 253: Droid is out of weekly quota, so the claude
-# program stands in. Set to "droid" to restore. Every claude review is marked second_review_owed.
-REVIEW_BACKEND = "claude"
+# NOTE: owner decision 2026-12-16, tracker task 253: when Droid is out of weekly quota, set this to
+# "claude" and the claude program stands in; every claude review is marked second_review_owed.
+# Restored to "droid" on 2026-12-16 (owner approval, task 253) after the quota came back.
+REVIEW_BACKEND = "droid"
 CLAUDE_REVIEW_MODEL = "claude-opus-5-5"
 STAND_IN_LINE = "REVIEW STAND-IN: Claude Opus reviewed this change; a Droid review is owed after the quota reset"
 TIMEOUT_S = 900

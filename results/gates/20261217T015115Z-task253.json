@@ -1,0 +1,74 @@
+{
+  "task": 253,
+  "message": "F-17: the gate review uses Droid again",
+  "parent": "cf633fe6db1cbf301704b9f03efd8dbec148bcc3",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/review.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 34.0,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 34.0,
+  "started_at": "2026-12-17T01:51:15Z",
+  "finished_at": "2026-12-17T01:51:49Z",
+  "diff_stat": {
+    "files": 1,
+    "insertions": 4,
+    "deletions": 3
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-17T01:34:09+00:00",
+      "to": "2026-12-17T01:51:49+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 26,
+          "output": 4935,
+          "cache_write_5m": 0,
+          "cache_write_1h": 8239,
+          "cache_read": 2952177,
+          "responses": 10,
+          "usd": 0.9198674
+        },
+        "claude-opus-5-5": {
+          "input": 36,
+          "output": 5397,
+          "cache_write_5m": 103885,
+          "cache_write_1h": 0,
+          "cache_read": 2612032,
+          "responses": 18,
+          "usd": 1.1499153999999998
+        }
+      },
+      "usd": 2.0697827999999996
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 2.0697827999999996,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      253
+    ],
+    "tested_tree": "f478f8976a10cf3a6f48cfc3d9cf4771abb315f1",
+    "position": 1
+  }
+}

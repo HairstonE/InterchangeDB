@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
+use crate::execution::build::DerivedStore;
+use crate::execution::operators::recursive_union::StepFactory;
 use crate::execution::{Executor, Tuple};
 
 /// Explicit bound on the rows a derived table materializes (limit on
@@ -25,15 +27,38 @@ use crate::execution::{Executor, Tuple};
 /// derived scan / spill; today the buffer is eager.)
 pub(crate) const MAX_DERIVED_ROWS: usize = 1 << 20;
 
+/// The subplan of a shared derived scan (DB-62): built with the scan (the
+/// first use of its plan in the statement), or built only if this use runs
+/// before the rows are stored.
+pub enum SharedChild {
+    Built(Box<dyn Executor>),
+    Later(StepFactory),
+}
+
+/// A shared derived scan's place in the statement's store.
+struct Sharing {
+    store: Arc<DerivedStore>,
+    key: Vec<u8>,
+}
+
+/// The rows a derived scan yields: its own, or the stored rows of its plan.
+enum Rows {
+    Owned(std::vec::IntoIter<Tuple>),
+    Stored { rows: Arc<Vec<Tuple>>, next: usize },
+}
+
 /// Volcano leaf operator: materialize a subquery's rows, then yield them.
 pub struct DerivedScan {
     schema: Arc<Schema>,
     /// The FROM-clause alias — for `explain`.
     alias: String,
-    /// The built subplan executor; drained once into `rows`.
-    child: Box<dyn Executor>,
+    /// The subplan executor; drained once into `rows`. A shared scan whose
+    /// rows are stored never takes it.
+    child: Option<SharedChild>,
+    /// `Some` when the statement shares this scan's plan (DB-62).
+    sharing: Option<Sharing>,
     /// `None` until the first `next()` materializes; then the buffered rows.
-    rows: Option<std::vec::IntoIter<Tuple>>,
+    rows: Option<Rows>,
     /// `MAX_DERIVED_ROWS`, lowered only by tests.
     row_limit: usize,
 }
@@ -44,6 +69,28 @@ impl DerivedScan {
     /// `Schema` reuses the alias as its name, has no PK, and `TableId(0)`
     /// (not a catalog table).
     pub fn new(alias: String, child: Box<dyn Executor>, columns: Vec<ColumnDef>) -> Self {
+        Self::with_child(alias, columns, SharedChild::Built(child), None)
+    }
+
+    /// A derived scan whose plan, keyed `key`, every equal use of the
+    /// statement shares through `store` (DB-62): the first use to run
+    /// materializes and offers its rows; a later one reads them.
+    pub(crate) fn shared(
+        alias: String,
+        columns: Vec<ColumnDef>,
+        child: SharedChild,
+        store: Arc<DerivedStore>,
+        key: Vec<u8>,
+    ) -> Self {
+        Self::with_child(alias, columns, child, Some(Sharing { store, key }))
+    }
+
+    fn with_child(
+        alias: String,
+        columns: Vec<ColumnDef>,
+        child: SharedChild,
+        sharing: Option<Sharing>,
+    ) -> Self {
         let schema = Arc::new(Schema {
             name: alias.clone(),
             table_id: TableId(0),
@@ -53,7 +100,8 @@ impl DerivedScan {
         Self {
             schema,
             alias,
-            child,
+            child: Some(child),
+            sharing,
             rows: None,
             row_limit: MAX_DERIVED_ROWS,
         }
@@ -67,8 +115,12 @@ impl DerivedScan {
 
     /// Drain the child into an owned buffer, bounded by `MAX_DERIVED_ROWS`.
     fn materialize(&mut self) -> Result<Vec<Tuple>> {
+        let mut child = match self.child.take().expect("a derived scan materializes once") {
+            SharedChild::Built(child) => child,
+            SharedChild::Later(mut build) => build()?,
+        };
         let mut buffer = Vec::new();
-        while let Some(row) = self.child.next()? {
+        while let Some(row) = child.next()? {
             // A query error, not a panic: one large client query must not
             // stop the process.
             if buffer.len() >= self.row_limit {
@@ -80,15 +132,38 @@ impl DerivedScan {
         }
         Ok(buffer)
     }
+
+    /// The rows of this scan. A shared scan reads its plan's stored rows if
+    /// a use stored them; else it runs its plan to the end, then offers the
+    /// rows, so the store never holds a partial or failed result.
+    fn fill(&mut self) -> Result<Rows> {
+        let Some(sharing) = &self.sharing else {
+            return Ok(Rows::Owned(self.materialize()?.into_iter()));
+        };
+        if let Some(rows) = sharing.store.rows(&sharing.key) {
+            self.child = None;
+            return Ok(Rows::Stored { rows, next: 0 });
+        }
+        let rows = Arc::new(self.materialize()?);
+        let sharing = self.sharing.as_ref().expect("checked above");
+        sharing.store.offer(&sharing.key, &rows);
+        Ok(Rows::Stored { rows, next: 0 })
+    }
 }
 
 impl Executor for DerivedScan {
     fn next(&mut self) -> Result<Option<Tuple>> {
         if self.rows.is_none() {
-            let buffer = self.materialize()?;
-            self.rows = Some(buffer.into_iter());
+            self.rows = Some(self.fill()?);
         }
-        Ok(self.rows.as_mut().unwrap().next())
+        match self.rows.as_mut().expect("filled above") {
+            Rows::Owned(rows) => Ok(rows.next()),
+            Rows::Stored { rows, next } => {
+                let row = rows.get(*next).cloned();
+                *next += usize::from(row.is_some());
+                Ok(row)
+            }
+        }
     }
 
     fn schema(&self) -> &Schema {
@@ -97,10 +172,13 @@ impl Executor for DerivedScan {
 
     fn explain(&self, indent: usize) -> String {
         // Matches `PhysOp::DerivedScan`'s IR rendering: `DerivedScan(alias)`
-        // header, then the materialized subplan indented one level.
+        // header, then the materialized subplan indented one level (when it
+        // is built and not yet run).
         let pad = "  ".repeat(indent);
         let mut out = format!("{pad}DerivedScan({})\n", self.alias);
-        out.push_str(&self.child.explain(indent + 1));
+        if let Some(SharedChild::Built(child)) = &self.child {
+            out.push_str(&child.explain(indent + 1));
+        }
         out
     }
 }

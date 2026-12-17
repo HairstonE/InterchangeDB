@@ -46,7 +46,7 @@ pub use operators::limit::Limit;
 pub use operators::one_row::OneRow;
 pub use operators::pk_lookup::PkLookup;
 pub use operators::projection::Projection;
-pub use operators::recursive_union::{RecursiveUnion, WorkTableScan};
+pub use operators::recursive_union::{recursive_union_executions, RecursiveUnion, WorkTableScan};
 pub use operators::row_number::RowNumber;
 pub use operators::seq_scan::SeqScan;
 pub use operators::sort::{Sort, SortDir};

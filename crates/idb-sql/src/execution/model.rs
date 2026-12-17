@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use crate::catalog::{Catalog, Schema};
 use crate::common::Result;
-use crate::execution::build::{build_executor_with_subqueries, TableCache, TableSource};
+use crate::execution::build::{
+    build_executor_with_subqueries, SharingSource, TableCache, TableSource,
+};
 use crate::execution::Tuple;
 use crate::sql::ir::cast::take_cast_fault;
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
@@ -147,6 +149,39 @@ impl ExecModel {
             ExecModel::Volcano => Volcano.execute(plan, engine, catalog, subqueries, correlated),
             ExecModel::Push => {
                 crate::execution::push::Push.execute(plan, engine, catalog, subqueries, correlated)
+            }
+        }
+    }
+
+    /// `execute` for a plan that writes nothing (DB-62): within this one
+    /// execution, derived tables with equal shareable plans are computed
+    /// once and their rows reused. The caller vouches that no write of the
+    /// statement happens while the plan runs: it is a SELECT, or a read the
+    /// statement finishes before its first write.
+    pub fn execute_read<E, CatE>(
+        &self,
+        plan: &PhysOp,
+        engine: &Arc<E>,
+        catalog: &Catalog<CatE>,
+        subqueries: &[InSubquerySet],
+        correlated: &[CorrelatedEvaluator],
+    ) -> Result<(Schema, Vec<Tuple>)>
+    where
+        E: StorageEngine + 'static,
+        CatE: StorageEngine,
+    {
+        assert!(
+            !matches!(
+                plan,
+                PhysOp::Insert { .. } | PhysOp::Update { .. } | PhysOp::Delete { .. }
+            ),
+            "a write plan shares no derived table"
+        );
+        let source = SharingSource::new(catalog);
+        match self {
+            ExecModel::Volcano => execute_volcano(plan, engine, &source, subqueries, correlated),
+            ExecModel::Push => {
+                crate::execution::push::execute_push(plan, engine, &source, subqueries, correlated)
             }
         }
     }

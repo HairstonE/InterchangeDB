@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 
 use crate::catalog::{Catalog, Schema};
 use crate::common::{Error, Result};
+use crate::execution::operators::derived_scan::SharedChild;
 use crate::execution::operators::recursive_union::{StepSource, WorkSlot};
 use crate::execution::{
     AggregateFn, Compute, Delete, DerivedScan, Executor, Filter, HashAggregate, HashJoin,
@@ -63,6 +64,13 @@ pub(crate) trait TableSource {
     /// have one: there the step is rebuilt every round, while the join's
     /// inner table cannot change within the statement.
     fn kept_hash_table(&self, _key: &str) -> Option<KeptHashTable> {
+        None
+    }
+
+    /// The statement's store of derived table results (DB-62). Only the
+    /// source a SELECT's execution builds through has one; a recursive
+    /// step's sources and a correlated subquery's `TableCache` do not.
+    fn derived_store(&self) -> Option<Arc<DerivedStore>> {
         None
     }
 }
@@ -112,6 +120,154 @@ impl<CatE: StorageEngine> TableSource for TableCache<CatE> {
             .lock()
             .insert(name.to_string(), resolved.clone());
         Ok(resolved)
+    }
+}
+
+/// Most rows the store of one statement holds, over all its entries: 2^20.
+/// A result that does not fit is not stored, and each use runs its plan.
+pub(crate) const MAX_STORED_DERIVED_ROWS: usize = 1 << 20;
+
+/// What the store of one statement execution holds.
+#[derive(Default)]
+struct StoreState {
+    /// Every table the statement resolved, for the uses built late.
+    tables: HashMap<String, TableFacts>,
+    /// The keys of the derived plans whose first use is built.
+    built: std::collections::HashSet<Vec<u8>>,
+    /// The complete rows of each derived plan that has run, by key.
+    rows: HashMap<Vec<u8>, Arc<Vec<Tuple>>>,
+    /// The rows in `rows`, at most `MAX_STORED_DERIVED_ROWS`.
+    stored_row_count: usize,
+}
+
+/// The results of the derived tables of one statement execution (DB-62).
+/// A derived plan's key is its bincode encoding: `PhysOp` round-trips
+/// through serde exactly (floats by their bits, text by its bytes), so two
+/// plans with equal keys are equal plans, every literal included.
+///
+/// It is also the table source of a use built late: such a use has the plan
+/// of a use built earlier, whose build resolved its tables through
+/// `SharingSource`, which records them here. (A derived table inside that
+/// plan that was itself built late has the plan of an earlier first build,
+/// whose tables were recorded the same way.)
+pub struct DerivedStore {
+    state: Mutex<StoreState>,
+}
+
+impl DerivedStore {
+    /// Mark `key` built; true for its first use only.
+    fn first_build(&self, key: &[u8]) -> bool {
+        self.state.lock().built.insert(key.to_vec())
+    }
+
+    /// The complete rows of the plan with `key`, if a use has stored them.
+    pub(crate) fn rows(&self, key: &[u8]) -> Option<Arc<Vec<Tuple>>> {
+        self.state.lock().rows.get(key).cloned()
+    }
+
+    /// Store the complete rows of the plan with `key`, unless they pass the
+    /// store's bound. Only a materialization that ran to its end calls this.
+    pub(crate) fn offer(&self, key: &[u8], rows: &Arc<Vec<Tuple>>) {
+        let mut state = self.state.lock();
+        assert!(!state.rows.contains_key(key), "a stored plan ran again");
+        if state.stored_row_count + rows.len() > MAX_STORED_DERIVED_ROWS {
+            return;
+        }
+        state.stored_row_count += rows.len();
+        state.rows.insert(key.to_vec(), rows.clone());
+    }
+}
+
+impl TableSource for Arc<DerivedStore> {
+    fn resolve(&self, name: &str) -> Result<TableFacts> {
+        self.state.lock().tables.get(name).cloned().ok_or_else(|| {
+            Error::Internal(format!(
+                "a shared derived plan reads table '{name}' that no earlier build did"
+            ))
+        })
+    }
+
+    fn derived_store(&self) -> Option<Arc<DerivedStore>> {
+        Some(self.clone())
+    }
+}
+
+/// The table source of one SELECT's execution (DB-62): resolves through
+/// `parent` and records each table in a store that lives as long as it.
+pub(crate) struct SharingSource<'a> {
+    parent: &'a dyn TableSource,
+    store: Arc<DerivedStore>,
+}
+
+impl<'a> SharingSource<'a> {
+    pub(crate) fn new(parent: &'a dyn TableSource) -> Self {
+        Self {
+            parent,
+            store: Arc::new(DerivedStore {
+                state: Mutex::new(StoreState::default()),
+            }),
+        }
+    }
+}
+
+impl TableSource for SharingSource<'_> {
+    fn resolve(&self, name: &str) -> Result<TableFacts> {
+        let resolved = self.parent.resolve(name)?;
+        let mut state = self.store.state.lock();
+        state.tables.insert(name.to_string(), resolved.clone());
+        Ok(resolved)
+    }
+
+    // The push model's own scans need no index list, as with the catalog.
+    fn schema(&self, name: &str) -> Result<Arc<Schema>> {
+        self.parent.schema(name)
+    }
+
+    fn derived_store(&self) -> Option<Arc<DerivedStore>> {
+        Some(self.store.clone())
+    }
+}
+
+/// The key of a derived plan whose result every equal plan of the statement
+/// may share, or `None` when it must run at each use (DB-62): it reads an
+/// enclosing row or a statement slot (`OuterRef`, `Parameter`, a subquery
+/// slot, a correlated form), a work table it does not own, calls a volatile
+/// function, or writes. The walk is over the plan's serde form, so it sees
+/// every expression of every operator; a name in a text literal can only
+/// refuse a plan, never admit one. A plan that cannot be encoded (a decimal
+/// wider than 18 digits) is not shared.
+fn share_key(plan: &PhysOp) -> Option<Vec<u8>> {
+    let tree = serde_json::to_value(plan).ok()?;
+    if !shareable(&tree, false) {
+        return None;
+    }
+    bincode::serialize(plan).ok()
+}
+
+/// `share_key`'s walk; `in_step` is true inside the step of a recursive
+/// union of the plan, where a `WorkTableScan` reads that union's own rows.
+/// Recursion is bounded by the plan's depth, which the binder bounds.
+fn shareable(node: &serde_json::Value, in_step: bool) -> bool {
+    use serde_json::Value as Json;
+    match node {
+        // `?next_value` (a serial default) is volatile, as `nextval` is in
+        // Postgres. `now()` and `version()` are stable within a statement;
+        // every other function is immutable.
+        Json::String(text) => text != "NextValue",
+        Json::Array(items) => items.iter().all(|item| shareable(item, in_step)),
+        Json::Object(fields) => fields.iter().all(|(name, value)| match name.as_str() {
+            "OuterRef" | "Parameter" | "SubqueryResult" | "InSubquery" | "CorrelatedScalar"
+            | "CorrelatedExists" | "Insert" | "Update" | "Delete" => false,
+            "WorkTableScan" => in_step,
+            "RecursiveUnion" => match value {
+                Json::Object(union) => union
+                    .iter()
+                    .all(|(field, part)| shareable(part, in_step || field.as_str() == "step")),
+                _ => false,
+            },
+            _ => shareable(value, in_step),
+        }),
+        Json::Null | Json::Bool(_) | Json::Number(_) => true,
     }
 }
 
@@ -217,11 +373,35 @@ where
             // in a DerivedScan carrying the alias-named output schema. No
             // catalog lookup — the schema travels in the IR (a derived table
             // has no catalog entry).
-            let child = build_executor(subplan, engine, catalog)?;
-            Ok(Box::new(DerivedScan::new(
+            let shared = catalog
+                .derived_store()
+                .and_then(|store| Some((share_key(subplan)?, store)));
+            let Some((key, store)) = shared else {
+                let child = build_executor(subplan, engine, catalog)?;
+                return Ok(Box::new(DerivedScan::new(
+                    alias.clone(),
+                    child,
+                    schema.clone(),
+                )));
+            };
+            // DB-62: the first use builds now, as an unshared one would; a
+            // later use builds only if it runs before the rows are stored
+            // (or they did not fit). It needs no statement slot: its plan
+            // reads none (`share_key`).
+            let child = if store.first_build(&key) {
+                SharedChild::Built(build_executor(subplan, engine, catalog)?)
+            } else {
+                let (plan, engine, source) = ((**subplan).clone(), engine.clone(), store.clone());
+                SharedChild::Later(Box::new(move || {
+                    build_executor_with_subqueries(&plan, &engine, &source, &[], &[])
+                }))
+            };
+            Ok(Box::new(DerivedScan::shared(
                 alias.clone(),
-                child,
                 schema.clone(),
+                child,
+                store,
+                key,
             )))
         }
         PhysOp::Filter { input, predicate } => {
@@ -645,6 +825,79 @@ mod tests {
         };
         let exec = build_executor(&plan, &engine, &catalog).unwrap();
         assert_eq!(drain(exec).len(), 2);
+    }
+
+    // DB-62, the sharing rule, on small plans: a `Compute` of one
+    // expression over one row, and recursive unions. HOW: each accepted
+    // plan must get a key and each refused one none (a work table read
+    // outside every step of the plan is an enclosing union's); the key must
+    // tell apart literals that SQL calls equal but print differently (1.0
+    // and 1.00, 0 and -0).
+    #[test]
+    fn share_key_refuses_what_must_run_at_each_use() {
+        use crate::sql::ir::function::FunctionId;
+        use crate::types::{ColumnType, Decimal, Float8};
+        let compute = |expr: Expression| PhysOp::Compute {
+            input: Box::new(PhysOp::OneRow),
+            exprs: vec![expr],
+        };
+        let literal = |value: Value| compute(Expression::Literal(value));
+        let work = PhysOp::WorkTableScan {
+            alias: "w".into(),
+            schema: vec![],
+        };
+        let union = |step: PhysOp| PhysOp::RecursiveUnion {
+            alias: "w".into(),
+            start: Box::new(PhysOp::OneRow),
+            step: Box::new(step),
+            schema: vec![],
+        };
+        for accepted in [
+            literal(Value::Int32(1)),
+            union(work.clone()),
+            union(union(work.clone())),
+        ] {
+            assert!(share_key(&accepted).is_some(), "{accepted:?}");
+        }
+        for refused in [
+            work.clone(),
+            PhysOp::RecursiveUnion {
+                alias: "w".into(),
+                start: Box::new(work),
+                step: Box::new(PhysOp::OneRow),
+                schema: vec![],
+            },
+            compute(Expression::OuterRef {
+                slot: 0,
+                ty: ColumnType::Int32,
+            }),
+            compute(Expression::Parameter(0)),
+            compute(Expression::SubqueryResult(0)),
+            compute(Expression::Function {
+                id: FunctionId::NextValue,
+                args: vec![],
+            }),
+            PhysOp::Insert {
+                table: "t".into(),
+                rows: vec![],
+            },
+        ] {
+            assert!(share_key(&refused).is_none(), "{refused:?}");
+        }
+        let decimal =
+            |mantissa, scale| Value::Decimal(Decimal::from_i64_with_scale(mantissa, scale));
+        assert_ne!(
+            share_key(&literal(decimal(10, 1))),
+            share_key(&literal(decimal(100, 2)))
+        );
+        assert_ne!(
+            share_key(&literal(Value::Float8(Float8(0.0)))),
+            share_key(&literal(Value::Float8(Float8(-0.0))))
+        );
+        assert_eq!(
+            share_key(&literal(Value::Int32(1))),
+            share_key(&literal(Value::Int32(1)))
+        );
     }
 
     // Recursion + predicate compilation: Filter over SeqScan keeps only the

@@ -137,6 +137,10 @@ pub struct Session<E: StorageEngine + 'static> {
     /// per statement for its kept plan, and once more per outer row the kept
     /// plan cannot take (DB-57). Read by `correlated_plan_count`.
     correlated_plans: Arc<AtomicU64>,
+    /// Whether a read shares the result of a derived table that appears
+    /// several times with one plan (DB-62). Always on but for tests, which
+    /// turn it off to compare against unshared execution.
+    share_derived: bool,
 }
 
 impl<E: StorageEngine + 'static> Session<E> {
@@ -152,6 +156,7 @@ impl<E: StorageEngine + 'static> Session<E> {
             planner: Planner::default(),
             execution_model: ExecModel::default(),
             correlated_plans: Arc::new(AtomicU64::new(0)),
+            share_derived: true,
         }
     }
 
@@ -159,6 +164,12 @@ impl<E: StorageEngine + 'static> Session<E> {
     /// query (DB-57): the proof that a statement plans each one once.
     pub fn correlated_plan_count(&self) -> u64 {
         self.correlated_plans.load(Ordering::Relaxed)
+    }
+
+    /// Test switch: turn off (or back on) the sharing of derived table
+    /// results within a statement (DB-62), so a test can compare the two.
+    pub fn set_derived_sharing(&mut self, on: bool) {
+        self.share_derived = on;
     }
 
     /// Swap the planner strategy for subsequent statements. Defaults to
@@ -452,13 +463,7 @@ impl<E: StorageEngine + 'static> Session<E> {
     {
         match physical {
             PhysicalPlan::Query(physop) => {
-                let (schema, rows) = self.execution_model.execute(
-                    &physop,
-                    engine,
-                    &self.catalog,
-                    subqueries,
-                    correlated,
-                )?;
+                let (schema, rows) = self.execute_query(&physop, engine, subqueries, correlated)?;
                 if is_select_shape {
                     Ok(QueryResult::Rows { schema, rows })
                 } else {
@@ -474,6 +479,38 @@ impl<E: StorageEngine + 'static> Session<E> {
                 "session: unexpected physical plan in run_physical: {:?}",
                 kind_name(&other)
             ))),
+        }
+    }
+
+    /// Run one physical plan of the statement. A plan that writes nothing
+    /// shares its derived tables' results (DB-62): it is the SELECT itself,
+    /// or a read (a subquery, the source of an INSERT ... SELECT or of a
+    /// joined write) that runs to its end before the statement's first
+    /// write, so no use of a derived table can see a write of the statement.
+    /// Every use reads through the one engine handle of the statement: in a
+    /// transaction, one snapshot.
+    /// NOTE (DB-62): outside a transaction a read sees the latest committed
+    /// state at each scan (`AUTO_COMMIT`), so two unshared uses could see
+    /// different commits; shared uses read one run, so they agree.
+    fn execute_query<H>(
+        &self,
+        physop: &PhysOp,
+        engine: &Arc<H>,
+        subqueries: &[InSubquerySet],
+        correlated: &[CorrelatedEvaluator],
+    ) -> Result<(Schema, Vec<Tuple>)>
+    where
+        H: StorageEngine + 'static,
+    {
+        let writes = matches!(
+            physop,
+            PhysOp::Insert { .. } | PhysOp::Update { .. } | PhysOp::Delete { .. }
+        );
+        let model = self.execution_model;
+        if self.share_derived && !writes {
+            model.execute_read(physop, engine, &self.catalog, subqueries, correlated)
+        } else {
+            model.execute(physop, engine, &self.catalog, subqueries, correlated)
         }
     }
 
@@ -787,13 +824,7 @@ impl<E: StorageEngine + 'static> Session<E> {
         let physical = self.planner.plan(resolved, &self.catalog)?;
         match physical {
             PhysicalPlan::Query(physop) => {
-                let (_schema, rows) = self.execution_model.execute(
-                    &physop,
-                    engine,
-                    &self.catalog,
-                    &in_sets,
-                    &correlated,
-                )?;
+                let (_schema, rows) = self.execute_query(&physop, engine, &in_sets, &correlated)?;
                 Ok(rows)
             }
             other => Err(Error::SqlParse(format!(

@@ -1,0 +1,169 @@
+# DB-62: within one statement, a derived table (a view, a CTE, a subquery in
+# FROM) that appears several times with the same plan is computed once and
+# its rows are reused. Sharing must never change an answer: every expected
+# value below was read from Postgres 18 with the same statements on TEMP
+# tables and TEMP views (this engine refuses TEMP views, so the file makes
+# plain ones).
+
+statement ok
+CREATE TABLE dt (id INT PRIMARY KEY, g INT, v INT)
+
+statement ok
+INSERT INTO dt VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, 3, 50)
+
+statement ok
+CREATE VIEW dv AS SELECT g, SUM(v) AS s FROM dt GROUP BY g
+
+# A view used twice: a self-join.
+query III
+SELECT a.g, a.s, b.s FROM dv a JOIN dv b ON a.g = b.g ORDER BY 1
+----
+1 30 30
+2 70 70
+3 50 50
+
+# A view used three times: the branches of a UNION ALL.
+query II
+SELECT g, s FROM dv UNION ALL SELECT g, s FROM dv UNION ALL SELECT g, s FROM dv ORDER BY 1, 2
+----
+1 30
+1 30
+1 30
+2 70
+2 70
+2 70
+3 50
+3 50
+3 50
+
+# A view in FROM and in a scalar subquery, and in FROM and in an IN subquery.
+query I
+SELECT g FROM dv WHERE s > (SELECT MIN(s) FROM dv) ORDER BY 1
+----
+2
+3
+
+query I
+SELECT g FROM dv WHERE g IN (SELECT g FROM dv WHERE s > 50) ORDER BY 1
+----
+2
+
+# A CTE used twice.
+query II
+WITH c AS (SELECT g, COUNT(*) AS n FROM dt GROUP BY g) SELECT x.g, y.n FROM c x, c y WHERE x.g = y.g ORDER BY 1
+----
+1 2
+2 2
+3 1
+
+# A view that holds a recursive CTE, used twice and three times.
+statement ok
+CREATE VIEW rv AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r
+
+query II
+SELECT a.n, b.n FROM rv a JOIN rv b ON a.n = b.n + 1 ORDER BY 1
+----
+2 1
+3 2
+4 3
+5 4
+
+query III
+SELECT a.n, b.n, c.n FROM rv a JOIN rv b ON a.n = b.n JOIN rv c ON c.n = a.n * 2 ORDER BY 1
+----
+1 1 2
+2 2 4
+
+# Nested views: each use of nv holds two uses of dv.
+statement ok
+CREATE VIEW nv AS SELECT a.g, a.s + b.s AS t FROM dv a JOIN dv b ON a.g = b.g
+
+query III
+SELECT x.g, x.t, y.t FROM nv x JOIN nv y ON x.g = y.g ORDER BY 1
+----
+1 60 60
+2 140 140
+3 100 100
+
+# A view under a LIMIT that stops early, used again without the LIMIT: the
+# second use must read every row.
+query II
+SELECT x.g, y.g FROM (SELECT g FROM dv ORDER BY g LIMIT 1) x CROSS JOIN dv y ORDER BY 2
+----
+1 1
+1 2
+1 3
+
+query II
+SELECT x.n, y.n FROM (SELECT * FROM rv LIMIT 2) x, rv y WHERE x.n = y.n ORDER BY 1
+----
+1 1
+2 2
+
+# A use with a filter on top against a use without.
+query II
+SELECT a.g, b.s FROM (SELECT * FROM dv WHERE s > 40) a, dv b WHERE a.g = b.g ORDER BY 1
+----
+2 70
+3 50
+
+# Two derived tables that differ in one literal only must not share.
+query II
+SELECT a.n, b.n FROM (SELECT COUNT(*) AS n FROM dt WHERE v > 10) a, (SELECT COUNT(*) AS n FROM dt WHERE v > 20) b
+----
+4 3
+
+query TT
+SELECT a.x, b.x FROM (SELECT 1.0 AS x) a, (SELECT 1.00 AS x) b
+----
+1.0 1.00
+
+query RR
+SELECT a.x, b.x FROM (SELECT CAST('-0' AS DOUBLE PRECISION) AS x) a, (SELECT CAST('0' AS DOUBLE PRECISION) AS x) b
+----
+-0 0
+
+# A view read by correlated subqueries: each outer row runs the subquery
+# with its own values. (A FROM subquery that names an outer column, a
+# LATERAL one, is refused by this engine's binder, so the view's own plan is
+# uncorrelated here; the correlation is above it.)
+query I
+SELECT d1.id FROM dt d1 WHERE EXISTS (SELECT 1 FROM dv z WHERE z.g = d1.g AND z.s > d1.v + 25) ORDER BY 1
+----
+3
+4
+
+query II
+SELECT d1.id, (SELECT MAX(z.s) FROM dv z WHERE z.g = d1.g) FROM dt d1 ORDER BY 1
+----
+1 30
+2 30
+3 70
+4 70
+5 50
+
+# A view of the table the statement writes, used twice in the source of an
+# INSERT ... SELECT: both uses read the table as it was before the statement.
+statement ok
+CREATE TABLE it (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO it VALUES (1, 1), (2, 2)
+
+statement ok
+CREATE VIEW iv AS SELECT MAX(id) AS m FROM it
+
+statement ok
+INSERT INTO it SELECT a.m + b.m, a.m FROM iv a, iv b
+
+statement ok
+INSERT INTO it SELECT m + 10, 0 FROM iv UNION ALL SELECT m + 20, 0 FROM iv
+
+query II
+SELECT * FROM it ORDER BY id
+----
+1 1
+2 2
+4 2
+14 0
+24 0

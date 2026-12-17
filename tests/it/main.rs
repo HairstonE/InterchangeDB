@@ -54,6 +54,7 @@ mod db46_test;
 mod ddl_durability_test;
 mod deadlock_test;
 mod decode_fuzz_test;
+mod derived_once_test;
 mod derived_table_test;
 mod deterministic_test;
 mod disk_manager_conformance;

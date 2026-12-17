@@ -34,6 +34,17 @@ pub(crate) const MAX_WORK_TABLE_ROWS: usize = 1 << 20;
 /// Most rows one recursive query may produce in total: 2^24.
 pub(crate) const MAX_RECURSIVE_ROWS: usize = 1 << 24;
 
+thread_local! {
+    static EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many recursive unions this thread has started to run (DB-62): a
+/// statement runs on its session's thread, so a test reads this before and
+/// after one to count the ray walks it executed.
+pub fn recursive_union_executions() -> u64 {
+    EXECUTIONS.with(|count| count.get())
+}
+
 /// The rows the step's `WorkTableScan` reads; the `RecursiveUnion` fills it
 /// before each round.
 pub type WorkSlot = Arc<Mutex<Vec<Tuple>>>;
@@ -143,6 +154,7 @@ impl RecursiveUnion {
     fn begin_round(&mut self) -> Result<()> {
         if !self.started {
             self.started = true;
+            EXECUTIONS.with(|count| count.set(count.get() + 1));
             self.current = self.start.take();
         } else if self.next_work.is_empty() {
             self.done = true;

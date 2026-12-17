@@ -1,0 +1,370 @@
+# A correlated EXISTS / NOT EXISTS on equality keys runs as a hash semi join /
+# anti join (DB-60). Golden path 3, and path 2: `exists_join_test.rs` runs
+# this file under every planner and both execution models.
+#
+# The binder rewrites a WHERE conjunct `[NOT] EXISTS (subquery)` into a semi
+# (anti) join when the subquery is a plain SELECT over one table whose WHERE
+# is a conjunction of `<inner expression> = <outer expression>` key parts and
+# conditions on the inner table alone. Every other form keeps the per-row
+# path; the "do not qualify" section below checks that those still answer
+# right. NOT EXISTS keeps an outer row whose key is NULL (`x = NULL` is never
+# true), unlike NOT IN.
+#
+# Every expected value below was produced by PostgreSQL 18.6 (`psql -At`) on
+# TEMP tables with the same rows; NULL renders as NULL.
+#
+# Data:
+#   o (outer): (id, a, b, n, fx, fy, k)
+#     1 1 10 1.00 0.2 0.4 x | 2 2 20 2.50 1.6 1.2 y | 3 3 30 3.00 2.4 0.4 zz
+#     4 NULL 10 NULL NULL 1.0 NULL | 5 1 NULL 1.50 0.6 1.4 x | 6 7 70 7.00 2.9 2.9 q
+#   i (inner): (id, a, b, tile, s)
+#     1 1 10 # x | 2 1 10 . x | 3 2 21 # y | 4 NULL 30 # zz | 5 3 NULL . NULL
+#     6 5 50 # w
+#   e, z: empty
+#   grid: 3 x 3 tiles, PRIMARY KEY (x, y); walls at (2,0) (1,1) (0,2)
+#   p: (pid, oid, w) 100 1 5 | 101 2 6 | 102 3 7 | 103 5 8 | 104 6 9 | 105 1 0
+
+statement ok
+CREATE TABLE o (id INT PRIMARY KEY, a INT, b INT, n NUMERIC(6,2), fx DOUBLE PRECISION, fy DOUBLE PRECISION, k VARCHAR(4))
+
+statement ok
+INSERT INTO o VALUES (1, 1, 10, 1.00, 0.2, 0.4, 'x'), (2, 2, 20, 2.50, 1.6, 1.2, 'y'), (3, 3, 30, 3.00, 2.4, 0.4, 'zz'), (4, NULL, 10, NULL, NULL, 1.0, NULL), (5, 1, NULL, 1.50, 0.6, 1.4, 'x'), (6, 7, 70, 7.00, 2.9, 2.9, 'q')
+
+statement ok
+CREATE TABLE i (id INT PRIMARY KEY, a INT, b BIGINT, tile VARCHAR(1), s CHAR(2))
+
+statement ok
+INSERT INTO i VALUES (1, 1, 10, '#', 'x'), (2, 1, 10, '.', 'x'), (3, 2, 21, '#', 'y'), (4, NULL, 30, '#', 'zz'), (5, 3, NULL, '.', NULL), (6, 5, 50, '#', 'w')
+
+statement ok
+CREATE TABLE e (a INT, b INT)
+
+statement ok
+CREATE TABLE z (id INT PRIMARY KEY, a INT)
+
+statement ok
+CREATE TABLE grid (x INT, y INT, tile VARCHAR(1), PRIMARY KEY (x, y))
+
+statement ok
+INSERT INTO grid VALUES (0, 0, '.'), (1, 0, '.'), (2, 0, '#'), (0, 1, '.'), (1, 1, '#'), (2, 1, '.'), (0, 2, '#'), (1, 2, '.'), (2, 2, '.')
+
+statement ok
+CREATE TABLE p (pid INT PRIMARY KEY, oid INT, w INT)
+
+statement ok
+INSERT INTO p VALUES (100, 1, 5), (101, 2, 6), (102, 3, 7), (103, 5, 8), (104, 6, 9), (105, 1, 0)
+
+# ---- one key: EXISTS keeps an outer row once, NOT EXISTS the rest ----------
+# i has two rows with a = 1, so the semi join must not repeat outer rows 1 and 5.
+# Outer row 4 has a NULL key: EXISTS drops it.
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.a = o.a) ORDER BY id
+----
+1
+2
+3
+5
+
+# NOT EXISTS keeps the NULL-key row 4: `i.a = NULL` is never true.
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.a = o.a) ORDER BY id
+----
+4
+6
+
+# ---- two key columns -------------------------------------------------------
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.a = o.a AND i.b = o.b) ORDER BY id
+----
+1
+
+# The key parts written in either order and on either side.
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE o.b = i.b AND o.a = i.a) ORDER BY id
+----
+2
+3
+4
+5
+6
+
+# ---- the DOOMbench form: CAST keys over float8, plus an inner-only filter ---
+# Walls at (2,0) and (1,1) are hit by rows 3 and 5. Row 4's fx is NULL.
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM grid WHERE grid.x = CAST(o.fx AS INT) AND grid.y = CAST(o.fy AS INT) AND grid.tile = '#') ORDER BY id
+----
+3
+5
+
+# NOT EXISTS keeps row 4 (NULL key) and row 6 (off the grid).
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM grid m WHERE m.x = CAST(o.fx AS INT) AND m.y = CAST(o.fy AS INT) AND m.tile = '#') ORDER BY id
+----
+1
+2
+4
+6
+
+# ---- inner-only filter beside the key ----------------------------------------
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.a = o.a AND i.tile = '#') ORDER BY id
+----
+1
+2
+5
+
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.tile = '#' AND i.a = o.a) ORDER BY id
+----
+3
+4
+6
+
+# ---- NULL inner keys: i.b is NULL in row 5 and i.a in row 4 ------------------
+# Outer row 4 has b = 10 and matches; outer row 5's b is NULL.
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.b = o.b) ORDER BY id
+----
+1
+3
+4
+
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.b = o.b) ORDER BY id
+----
+2
+5
+6
+
+# ---- the outer row is emitted as it is ---------------------------------------
+query II
+SELECT o.id, o.a FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.a = o.a) ORDER BY o.id
+----
+1 1
+2 2
+3 3
+5 1
+
+# SELECT * in the subquery, under an aggregate.
+query I
+SELECT COUNT(*) FROM o WHERE EXISTS (SELECT * FROM i WHERE i.a = o.a)
+----
+4
+
+# ---- empty inner table ----------------------------------------------------------
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM e WHERE e.a = o.a) ORDER BY id
+----
+
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM e WHERE e.a = o.a) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+
+# ---- empty outer table ----------------------------------------------------------
+query I
+SELECT id FROM z WHERE EXISTS (SELECT 1 FROM i WHERE i.a = z.a) ORDER BY id
+----
+
+query I
+SELECT id FROM z WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.a = z.a) ORDER BY id
+----
+
+# ---- mixed number types: int = numeric(6,2), bigint = int expression ---------
+# 1.00 matches 1 and 3.00 matches 3; 2.50 and 1.50 match nothing.
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.a = o.n) ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE o.n = i.a) ORDER BY id
+----
+2
+4
+5
+6
+
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.b = o.a * 10) ORDER BY id
+----
+1
+3
+5
+
+# ---- text keys: char(2) = varchar(4) ------------------------------------------
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.s = o.k) ORDER BY id
+----
+1
+2
+3
+5
+
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.s = o.k) ORDER BY id
+----
+4
+6
+
+# ---- forms that do not qualify keep the per-row path --------------------------
+# A non-equality.
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.a < o.a) ORDER BY id
+----
+2
+3
+6
+
+# An OR.
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.a = o.a OR i.b = o.b) ORDER BY id
+----
+6
+
+# A key over both sides.
+query I
+SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.a + o.a = 4) ORDER BY id
+----
+1
+2
+3
+5
+
+# A non-equality beside a key.
+query I
+SELECT id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.a = o.a AND i.b > o.b) ORDER BY id
+----
+1
+3
+4
+5
+6
+
+# NOT around EXISTS is not a NOT EXISTS conjunct.
+query I
+SELECT id FROM o WHERE NOT (EXISTS (SELECT 1 FROM i WHERE i.a = o.a)) ORDER BY id
+----
+4
+6
+
+# ---- beside other WHERE conjuncts and beside joins ----------------------------
+query I
+SELECT id FROM o WHERE o.b >= 10 AND EXISTS (SELECT 1 FROM i WHERE i.a = o.a) AND o.id <> 2 ORDER BY id
+----
+1
+3
+
+# After an inner join with a WHERE on the joined table.
+query II
+SELECT o.id, p.pid FROM o JOIN p ON p.oid = o.id WHERE p.w > 0 AND NOT EXISTS (SELECT 1 FROM i WHERE i.a = o.a AND i.tile = '#') ORDER BY o.id, p.pid
+----
+3 102
+6 104
+
+# Two in one query, a semi join and an anti join, keyed on different tables.
+query II
+SELECT o.id, p.pid FROM o, p WHERE p.oid = o.id AND EXISTS (SELECT 1 FROM i WHERE i.a = o.a) AND NOT EXISTS (SELECT 1 FROM i WHERE i.b = p.w * 10) ORDER BY o.id, p.pid
+----
+1 105
+2 101
+3 102
+5 103
+
+# After a LEFT JOIN: the key is the padded side's column, NULL for rows 1 and 4.
+query II
+SELECT o.id, p.pid FROM o LEFT JOIN p ON p.oid = o.id AND p.w > 5 WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.a = p.oid) ORDER BY o.id, p.pid
+----
+1 NULL
+4 NULL
+6 104
+
+# Beside a correlated scalar subquery, which keeps the per-row path.
+query I
+SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.a = o.a) AND o.b = (SELECT MAX(b) FROM i WHERE i.a = o.a) ORDER BY o.id
+----
+1
+
+# In a derived table.
+query I
+SELECT d.id FROM (SELECT id, a FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.a = o.a)) d ORDER BY d.id
+----
+4
+6
+
+# ---- in the step of a WITH RECURSIVE -----------------------------------------
+# The raytrace's form: a walk stops at a wall.
+query II
+WITH RECURSIVE walk AS (SELECT id, fx, fy, 0 AS steps FROM o WHERE fx IS NOT NULL UNION ALL SELECT w.id, w.fx + 0.5, w.fy, w.steps + 1 FROM walk w WHERE w.steps < 4 AND NOT EXISTS (SELECT 1 FROM grid g WHERE g.x = CAST(w.fx AS INT) AND g.y = CAST(w.fy AS INT) AND g.tile = '#')) SELECT id, steps FROM walk ORDER BY id, steps
+----
+1 0
+1 1
+1 2
+1 3
+2 0
+2 1
+2 2
+2 3
+2 4
+3 0
+5 0
+6 0
+6 1
+6 2
+6 3
+6 4
+
+# Two anti joins on the same inner table and keys in one step share one kept
+# hash table (both build it in the first round). Rows from Postgres 18.
+query II
+WITH RECURSIVE walk AS (SELECT id, fx, fy, 0 AS steps FROM o WHERE fx IS NOT NULL UNION ALL SELECT w.id, w.fx + 0.5, w.fy, w.steps + 1 FROM walk w WHERE w.steps < 4 AND NOT EXISTS (SELECT 1 FROM grid g WHERE g.x = CAST(w.fx AS INT) AND g.y = CAST(w.fy AS INT) AND g.tile = '#') AND NOT EXISTS (SELECT 1 FROM grid g WHERE g.x = CAST(w.fx + 0.5 AS INT) AND g.y = CAST(w.fy AS INT) AND g.tile = '#')) SELECT id, steps FROM walk ORDER BY id, steps
+----
+1 0
+1 1
+1 2
+2 0
+2 1
+2 2
+2 3
+2 4
+3 0
+5 0
+6 0
+6 1
+6 2
+6 3
+6 4
+
+# EXISTS on an expression of the work table's columns.
+query III
+WITH RECURSIVE walk AS (SELECT id, a, 0 AS steps FROM o WHERE a IS NOT NULL UNION ALL SELECT w.id, w.a + 1, w.steps + 1 FROM walk w WHERE w.steps < 3 AND EXISTS (SELECT 1 FROM i WHERE i.a = w.a + 1)) SELECT id, a, steps FROM walk ORDER BY id, steps
+----
+1 1 0
+1 2 1
+1 3 2
+2 2 0
+2 3 1
+3 3 0
+5 1 0
+5 2 1
+5 3 2
+6 7 0
+
+# ---- a key expression that fails ---------------------------------------------
+# Row 2's CAST is out of range; the inner table is not empty: an error, as in
+# Postgres 18's hash anti join.
+statement error out of range
+SELECT id FROM o WHERE o.id <> 6 AND NOT EXISTS (SELECT 1 FROM grid m WHERE m.x = CAST(o.fx * 1e10 AS INT) AND m.tile = '#') ORDER BY id
+
+# Rows the WHERE drops first are never probed: no error.
+query I
+SELECT id FROM o WHERE o.b < 15 AND NOT EXISTS (SELECT 1 FROM grid m WHERE m.x = CAST(o.fx * 1e10 AS INT) AND m.tile = '#') ORDER BY id
+----
+1
+4

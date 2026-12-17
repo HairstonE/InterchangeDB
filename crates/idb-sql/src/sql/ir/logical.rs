@@ -393,6 +393,16 @@ impl TableFunctionCall {
 pub enum JoinKind {
     Inner,
     LeftOuter,
+    /// A correlated `EXISTS` on equality keys (DB-60): each left row once if
+    /// any right row matches. The output is the left columns only. A join of
+    /// this kind (or `Anti`) is put by the binder after every other join of
+    /// its SELECT, and its ON reads the right table at the offset where the
+    /// left tuple ends, as an inner join's would.
+    Semi,
+    /// A correlated `NOT EXISTS` on equality keys (DB-60): each left row once
+    /// if no right row matches, a left row with a NULL key included. Left
+    /// columns only, placed and keyed as `Semi`.
+    Anti,
 }
 
 /// One JOIN clause attached to a SELECT. The right side is always a
@@ -1192,7 +1202,7 @@ impl AggregateSpec {
 
     /// Call `f` on every runtime subquery slot in this aggregate's
     /// expressions; see `LogicalPlan::for_each_subquery_slot`.
-    fn for_each_subquery_slot(&mut self, f: &mut dyn FnMut(SubquerySlice, &mut usize)) {
+    pub(crate) fn for_each_subquery_slot(&mut self, f: &mut dyn FnMut(SubquerySlice, &mut usize)) {
         match self {
             AggregateSpec::CountStar => {}
             AggregateSpec::Count { arg, .. }

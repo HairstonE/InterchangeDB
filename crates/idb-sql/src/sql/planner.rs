@@ -525,6 +525,46 @@ where
         }
 
         let next: PhysOp = match join_kind {
+            // DB-60: a correlated `[NOT] EXISTS` the binder made a join. The
+            // binder put it after every other join and checked that each ON
+            // conjunct is a hash key part or reads the right table only.
+            JoinKind::Semi | JoinKind::Anti => {
+                let on = on.expect("the binder gives a semi or anti join an ON");
+                let (inner_preds, keyed): (Vec<Predicate>, Vec<Predicate>) =
+                    flatten_conjuncts(on).into_iter().partition(|c| {
+                        let mut cols = Vec::new();
+                        referenced_columns(c, &mut cols);
+                        cols.iter().all(|&col| col >= right_range.start)
+                    });
+                let keys = and_all(keyed)
+                    .and_then(|p| extract_equi_join_keys(&p, outer_offset, &tuple_types))
+                    .expect("the binder checked the key parts");
+                assert!(
+                    keys.residual.is_none(),
+                    "every outer conjunct is a key part"
+                );
+                // The WHERE's other conjuncts run first: a row they drop is
+                // never probed, so its key is not evaluated (as in Postgres,
+                // which filters below the join).
+                if let Some(pred) = and_all(std::mem::take(&mut residual)) {
+                    current = PhysOp::Filter {
+                        input: Box::new(current),
+                        predicate: pred,
+                    };
+                }
+                let inner_leaf = build_right_leaf(
+                    inner_preds,
+                    &right_schema,
+                    &right_table,
+                    &right_indexes,
+                    right_range.start,
+                    &derived_leaves,
+                );
+                // The output is the outer tuple: the right columns go.
+                tuple_types.truncate(outer_offset);
+                current = keys.into_hash_join(current, inner_leaf, join_kind);
+                continue;
+            }
             // LEFT OUTER (H3b): only two algorithms are candidates —
             // hash-outer (with a residual ON) when equi conjuncts are
             // extractable, else NLJ-outer running the full ON per pair. INLJ
@@ -855,7 +895,7 @@ fn extract_equi_join_keys(
 /// end of the inner). Each side must reference a column, be evaluable on its
 /// own row (`hashable_key_expr`), and have a static type whose pair with the
 /// other side's hashes exactly as `=` compares (`hash_comparable`).
-fn key_pair(
+pub(crate) fn key_pair(
     pred: &Predicate,
     outer_offset: usize,
     types: &[ColumnType],
@@ -1551,6 +1591,15 @@ where
     for join in joins {
         let right = resolve_relation_schema(&join.right_table, derived, catalog)?;
         let start = end;
+        // A semi or anti join's right columns are not in its output (DB-60),
+        // so the next join's columns start where they did.
+        if matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
+            ranges.push(TableRange {
+                start,
+                end: start + right.columns.len(),
+            });
+            continue;
+        }
         end = start + right.columns.len();
         ranges.push(TableRange { start, end });
     }

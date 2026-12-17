@@ -20,9 +20,9 @@ use crate::common::{Error, Result};
 use crate::execution::operators::recursive_union::{StepSource, WorkSlot};
 use crate::execution::{
     AggregateFn, Compute, Delete, DerivedScan, Executor, Filter, HashAggregate, HashJoin,
-    IndexNestedLoopJoin, IndexScan, Insert, JoinPredicate, KeyFn, Limit, MergeJoin, NestedLoopJoin,
-    OneRow, PkLookup, Projection, RecursiveUnion, SeqScan, SetExpr, Sort, SortDir, Tuple, Update,
-    WorkTableScan,
+    IndexNestedLoopJoin, IndexScan, Insert, JoinPredicate, KeptHashTable, KeyFn, Limit, MergeJoin,
+    NestedLoopJoin, OneRow, PkLookup, Projection, RecursiveUnion, SeqScan, SetExpr, Sort, SortDir,
+    Tuple, Update, WorkTableScan,
 };
 use crate::layout::RowLayout;
 use crate::sql::ir::expr::{
@@ -56,6 +56,14 @@ pub(crate) trait TableSource {
         Err(Error::Internal(
             "WorkTableScan built outside a recursive step".into(),
         ))
+    }
+
+    /// Where the semi or anti join named `key` keeps its hash table for the
+    /// rest of the statement (DB-60). Only the rounds of a recursive step
+    /// have one: there the step is rebuilt every round, while the join's
+    /// inner table cannot change within the statement.
+    fn kept_hash_table(&self, _key: &str) -> Option<KeptHashTable> {
+        None
     }
 }
 
@@ -285,6 +293,9 @@ where
                 JoinKind::LeftOuter => Ok(Box::new(NestedLoopJoin::new_left_outer(
                     outer_ex, inner_ex, pred_fn,
                 )?)),
+                JoinKind::Semi | JoinKind::Anti => {
+                    unreachable!("a semi or anti join is planned as a hash join")
+                }
             }
         }
         PhysOp::IndexNestedLoopJoin {
@@ -312,10 +323,30 @@ where
             residual,
         } => {
             let outer_ex = build_executor(outer, engine, catalog)?;
-            let inner_ex = build_executor(inner, engine, catalog)?;
             let compile_keys = |keys: &[Expression]| -> Vec<KeyFn> {
                 keys.iter().map(|k| k.clone().compile()).collect()
             };
+            if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+                // The inner reads one base table, never the work table, so a
+                // table kept across the rounds of a recursive step is the
+                // table each round would build. Same inner plan and keys,
+                // same table: the pair names the slot.
+                assert!(residual.is_none() && reads_one_table(inner));
+                let kept = catalog.kept_hash_table(&format!("{inner:?} {inner_keys:?}"));
+                let inner_ex = match kept.as_ref().and_then(|k| k.get()) {
+                    Some(_) => None,
+                    None => Some(build_executor(inner, engine, catalog)?),
+                };
+                return Ok(Box::new(HashJoin::semi_or_anti(
+                    outer_ex,
+                    inner_ex,
+                    compile_keys(outer_keys),
+                    compile_keys(inner_keys),
+                    *kind,
+                    kept,
+                )));
+            }
+            let inner_ex = build_executor(inner, engine, catalog)?;
             // Compile the residual ON (compound-ON conjuncts beyond the
             // hashed key) over the concatenated pair, same coordinates as the
             // NLJ predicate above.
@@ -469,6 +500,16 @@ where
             let child = build_executor(input, engine, catalog)?;
             Ok(Box::new(Delete::new(tbl, child)))
         }
+    }
+}
+
+/// Whether `plan` reads one base table: a scan or a key lookup, under
+/// filters only (the inner of a semi or anti join, DB-60).
+fn reads_one_table(plan: &PhysOp) -> bool {
+    match plan {
+        PhysOp::Filter { input, .. } => reads_one_table(input),
+        PhysOp::SeqScan { .. } | PhysOp::PkLookup { .. } | PhysOp::IndexScan { .. } => true,
+        _ => false,
     }
 }
 

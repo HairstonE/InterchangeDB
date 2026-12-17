@@ -68,6 +68,7 @@ type BoundSelectItems = (
 );
 
 mod cte;
+mod exists_join;
 mod insert_select;
 mod joined_write;
 mod table_function;
@@ -1342,6 +1343,23 @@ impl<E: StorageEngine> Binder<E> {
             columns: input_columns,
             primary_key: vec![],
         };
+
+        // DB-60: a correlated `[NOT] EXISTS` on equality keys becomes a semi
+        // or anti join, after every FROM item (`input` is already typed).
+        let (mut filter, mut having) = (filter, having);
+        exists_join::exists_as_joins(
+            exists_join::SelectParts {
+                joins: &mut joins,
+                filter: &mut filter,
+                having: &mut having,
+                select_list: &mut select_list,
+                aggregates: &mut aggregates,
+                correlated: &mut ctx.correlated_subqueries,
+                derived: &derived,
+                input_types: &input.column_types(),
+            },
+            &self.catalog,
+        )?;
 
         let plan = LogicalPlan::Select {
             table: table_name,

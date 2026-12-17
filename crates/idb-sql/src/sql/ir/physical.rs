@@ -131,7 +131,9 @@ pub enum PhysOp {
     /// `o_comment NOT LIKE …`) — evaluated per candidate pair over the
     /// concatenated `outer || inner` tuple; a `LeftOuter` probe that finds no
     /// surviving pair emits the left row padded with NULLs. `None` for a bare
-    /// equi join (inner, or a single-conjunct outer ON).
+    /// equi join (inner, or a single-conjunct outer ON). `Semi` / `Anti`
+    /// (DB-60) emit outer rows only and never carry a residual; their `inner`
+    /// is one table's scan or lookup, optionally filtered.
     HashJoin {
         outer: Box<PhysOp>,
         inner: Box<PhysOp>,
@@ -306,6 +308,8 @@ impl PhysOp {
                 let marker = match kind {
                     JoinKind::Inner => "",
                     JoinKind::LeftOuter => "(outer)",
+                    JoinKind::Semi => "(semi)",
+                    JoinKind::Anti => "(anti)",
                 };
                 format!(
                     "{pad}NestedLoopJoin{marker}\n{}{}",
@@ -334,6 +338,8 @@ impl PhysOp {
                 let marker = match kind {
                     JoinKind::Inner => "",
                     JoinKind::LeftOuter => "left_outer, ",
+                    JoinKind::Semi => "semi, ",
+                    JoinKind::Anti => "anti, ",
                 };
                 let keys = match (outer_keys.as_slice(), inner_keys.as_slice()) {
                     ([Expression::Column(outer_key)], [Expression::Column(inner_key)]) => {

@@ -157,9 +157,10 @@ SELECT d_id FROM dept WHERE EXISTS (SELECT * FROM emp WHERE e_dept = d_id AND e_
 # ---- EXPLAIN renders the correlated template under a Subquery header -------
 # The outer Filter carries the CorrelatedExists (not printed in the Filter
 # label); the inner template — capped at LIMIT 1, its `OuterRef` shown as
-# `outer0` — renders under `Subquery[0]:`, never executed.
+# `outer0` — renders under `Subquery[0]:`, never executed. The correlation
+# is a non-equality: an equality key makes it a semi join (DB-60, below).
 query T
-EXPLAIN SELECT d_id FROM dept WHERE EXISTS (SELECT * FROM emp WHERE e_dept = d_id)
+EXPLAIN SELECT d_id FROM dept WHERE EXISTS (SELECT * FROM emp WHERE e_dept >= d_id)
 ----
 Projection([0])
 Filter
@@ -167,4 +168,14 @@ SeqScan(dept)
 Subquery[0]:
 Limit(1)
 Filter
+SeqScan(emp)
+
+# On an equality key the EXISTS is a hash semi join, and no template is left
+# to render (DB-60).
+query T
+EXPLAIN SELECT d_id FROM dept WHERE EXISTS (SELECT * FROM emp WHERE e_dept = d_id)
+----
+Projection([0])
+HashJoin(semi, outer_key=0, inner_key=1)
+SeqScan(dept)
 SeqScan(emp)

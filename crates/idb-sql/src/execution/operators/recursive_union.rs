@@ -15,6 +15,9 @@
 //! work. The tables are resolved once, by a trial build when the operator is
 //! made (one more such build, with an empty work table), so a round touches no
 //! catalog. Recorded lever: reuse the non-recursive subtrees across rounds.
+//! One such reuse exists (DB-60): a semi or anti join keeps its hash table in
+//! the `ReplaySource`, so the step builds it in the first round that has an
+//! outer row and every later round probes it without reading its table.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
 use crate::execution::build::TableSource;
-use crate::execution::{Executor, Tuple};
+use crate::execution::{Executor, KeptHashTable, Tuple};
 use crate::table::IndexHandle;
 
 /// Most rows one round may hold in memory (the work table): 2^20.
@@ -224,6 +227,7 @@ impl<'a> StepSource<'a> {
         ReplaySource {
             tables: self.tables.into_inner(),
             slot: self.slot,
+            hash_tables: Mutex::default(),
         }
     }
 }
@@ -246,6 +250,9 @@ impl TableSource for StepSource<'_> {
 pub(crate) struct ReplaySource {
     tables: HashMap<String, Resolved>,
     slot: WorkSlot,
+    /// The semi and anti joins' hash tables (DB-60), one per distinct join of
+    /// the step, so the map is bounded by the step's plan.
+    hash_tables: Mutex<HashMap<String, KeptHashTable>>,
 }
 
 impl TableSource for ReplaySource {
@@ -259,6 +266,11 @@ impl TableSource for ReplaySource {
 
     fn work_slot(&self) -> Result<WorkSlot> {
         Ok(self.slot.clone())
+    }
+
+    fn kept_hash_table(&self, key: &str) -> Option<KeptHashTable> {
+        let mut hash_tables = self.hash_tables.lock().expect("hash table lock");
+        Some(hash_tables.entry(key.to_string()).or_default().clone())
     }
 }
 

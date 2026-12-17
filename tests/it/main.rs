@@ -62,6 +62,7 @@ mod drop_table_reopen_test;
 mod dst_recovery_test;
 mod elle_history_test;
 mod engine_conformance;
+mod exists_join_test;
 mod explain_goldens;
 mod fault_injection_test;
 mod float_test;

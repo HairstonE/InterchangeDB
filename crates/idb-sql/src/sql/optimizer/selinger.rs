@@ -229,10 +229,18 @@ fn maybe_reorder<CatE: StorageEngine>(
             // handles derived leaves). Explicit, matching the outer-join bail.
             // No joins, or an `ON` we can't model as a clean equi-join graph →
             // also leave textual order for P14.13a to lower.
-            let graph = if !derived.is_empty() || joins.is_empty() {
+            // DB-60: the semi and anti joins trail the others (binder
+            // invariant) and keep their place; the joins before them reorder.
+            let semi_count = joins
+                .iter()
+                .rev()
+                .take_while(|j| matches!(j.kind, JoinKind::Semi | JoinKind::Anti))
+                .count();
+            let reorderable = &joins[..joins.len() - semi_count];
+            let graph = if !derived.is_empty() || reorderable.is_empty() {
                 None
             } else {
-                build_join_graph(&table, &joins, filter.as_ref(), catalog, stats)?
+                build_join_graph(&table, reorderable, filter.as_ref(), catalog, stats)?
             };
             let Some(graph) = graph else {
                 return Ok(LogicalPlan::Select {
@@ -284,9 +292,14 @@ fn maybe_reorder<CatE: StorageEngine>(
                     limit,
                 });
             }
+            let semis = joins[joins.len() - semi_count..]
+                .iter()
+                .map(|j| Ok((j.clone(), catalog.get_table(&j.right_table)?.columns.len())))
+                .collect::<Result<Vec<_>>>()?;
             Ok(rewrite_select(
                 &graph,
                 &best.order,
+                semis,
                 scalar_subqueries,
                 in_subqueries,
                 correlated_subqueries,
@@ -502,6 +515,7 @@ fn flatten_join_order(order: &JoinOrder) -> (RelId, Vec<(RelId, Vec<usize>)>) {
 fn rewrite_select(
     graph: &JoinGraph,
     order: &JoinOrder,
+    semis: Vec<(JoinClause, usize)>,
     scalar_subqueries: Vec<LogicalPlan>,
     in_subqueries: Vec<LogicalPlan>,
     correlated_subqueries: Vec<LogicalPlan>,
@@ -533,6 +547,21 @@ fn rewrite_select(
             // on any outer join), so every rewritten join is Inner.
             kind: JoinKind::Inner,
         });
+    }
+    // DB-60: each semi or anti join after them, its ON remapped as though
+    // its table were one more relation, last in both orders (its columns stay
+    // where the outer tuple ends). `width` is its table's column count.
+    for (mut semi, width) in semis {
+        let widths: Vec<usize> = graph.widths.iter().copied().chain([width]).collect();
+        let order: Vec<usize> = physical_order
+            .iter()
+            .copied()
+            .chain([graph.widths.len()])
+            .collect();
+        semi.on = semi
+            .on
+            .map(|on| ColumnRemap::new(&widths, &order).apply_predicate(on));
+        new_joins.push(semi);
     }
 
     // Coordinate rule (see LogicalPlan::Select): with aggregates present,

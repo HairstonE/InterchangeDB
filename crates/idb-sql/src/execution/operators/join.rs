@@ -211,6 +211,7 @@ impl Executor for NestedLoopJoin {
         let marker = match self.kind {
             JoinKind::Inner => "",
             JoinKind::LeftOuter => "(outer)",
+            JoinKind::Semi | JoinKind::Anti => unreachable!("a nested loop is inner or outer"),
         };
         let mut out = format!("{}NestedLoopJoin{}\n", pad, marker);
         out.push_str(&self.outer.explain(indent + 1));
@@ -409,6 +410,14 @@ impl<E: crate::storage::StorageEngine + 'static, L: crate::layout::DataLayout> J
 /// row.
 pub type KeyFn = Box<dyn Fn(&Tuple) -> Value + Send>;
 
+/// A hash join's build side: the inner rows by key. A semi or anti join
+/// keeps the keys only, each with an empty row list (DB-60).
+pub type HashTable = std::collections::HashMap<Vec<Value>, Vec<crate::execution::Tuple>>;
+
+/// Where a semi or anti join in a recursive step keeps the table it built in
+/// one round for the later rounds of the same statement (DB-60).
+pub type KeptHashTable = Arc<std::sync::OnceLock<Arc<HashTable>>>;
+
 /// Equi-join via hash table. The `inner` side is fully materialized into
 /// a `HashMap<Vec<Value>, Vec<Tuple>>` keyed by the inner key parts; the
 /// `outer` side is then iterated and each outer row probes the table
@@ -425,7 +434,10 @@ pub type KeyFn = Box<dyn Fn(&Tuple) -> Value + Send>;
 ///   inner expr` conjuncts (DB-55; the planner proves each pair of key types
 ///   hashes as `=` compares). Extra ON conjuncts ride the `residual` (H3b);
 ///   a fully non-equi ON falls back to `NestedLoopJoin`.
-/// - **Inner and LEFT OUTER** (`kind`); no RIGHT/FULL.
+/// - **Inner, LEFT OUTER, semi and anti** (`kind`); no RIGHT/FULL. A semi
+///   join emits an outer row once when its key is in the table; an anti join
+///   emits it when its key is not, a key with a NULL part included (DB-60:
+///   `x = NULL` is never true, so `NOT EXISTS` holds).
 /// - **NULL-skipping.** A NULL in any key part never matches (standard SQL
 ///   equi-join semantics). The `HashMap` uses `Value`'s own `Hash` (derived
 ///   in P13.3) on the `join_key_normalized` form of each part.
@@ -444,13 +456,26 @@ pub type KeyFn = Box<dyn Fn(&Tuple) -> Value + Send>;
 /// and returns 0 rows without error when the inner is empty; only its nested
 /// loop gives rows without the error. So an error appears here only where a
 /// Postgres hash join gives it too.
+///
+/// NOTE (DB-60, the same rule for semi and anti joins): the per-row
+/// `[NOT] EXISTS` these replace stops at its first matching inner row, so it
+/// may never evaluate a failing inner key or inner filter that the build
+/// here evaluates on every inner row; Postgres 18's hash semi join raises
+/// there too (`invalid input syntax for type integer`). One difference, kept
+/// on purpose: with an empty build side an anti join emits every outer row
+/// without evaluating its key, as the per-row form did, where Postgres 18's
+/// hash anti join still evaluates the key and raises `integer out of range`
+/// for a CAST that fails. So the join gives no error that Postgres does not.
 pub struct HashJoin {
     schema: Arc<Schema>,
     outer: Box<dyn Executor>,
     /// The build side until the first outer row arrives; `None` once the
-    /// hash table is built.
+    /// hash table is built, or from the start when `kept` holds it.
     inner: Option<Box<dyn Executor>>,
-    inner_table: std::collections::HashMap<Vec<Value>, Vec<crate::execution::Tuple>>,
+    inner_table: Arc<HashTable>,
+    /// A semi or anti join in a recursive step: the statement's table for
+    /// this join, built by the first round that has an outer row.
+    kept: Option<KeptHashTable>,
     outer_keys: Vec<KeyFn>,
     inner_keys: Vec<KeyFn>,
     kind: JoinKind,
@@ -505,6 +530,7 @@ impl HashJoin {
     ) -> Self {
         assert!(!outer_keys.is_empty(), "a hash join needs a key");
         assert_eq!(outer_keys.len(), inner_keys.len());
+        assert!(matches!(kind, JoinKind::Inner | JoinKind::LeftOuter));
         let right_width = inner.schema().columns.len();
         let right_nullable = matches!(kind, JoinKind::LeftOuter);
         let schema = Arc::new(concat_schemas(
@@ -516,7 +542,8 @@ impl HashJoin {
             schema,
             outer,
             inner: Some(inner),
-            inner_table: std::collections::HashMap::new(),
+            inner_table: Arc::default(),
+            kept: None,
             outer_keys,
             inner_keys,
             kind,
@@ -529,14 +556,70 @@ impl HashJoin {
         }
     }
 
+    /// Semi (`EXISTS`) or anti (`NOT EXISTS`) join on key parts
+    /// `outer_keys[i] = inner_keys[i]` (DB-60), emitting outer rows only.
+    /// `kept` is the statement's table for this join in a recursive step:
+    /// when it holds one, `inner` is `None` (never built) and the table is
+    /// probed as it is; otherwise the first `next()` builds from `inner` and
+    /// stores the table there for the later rounds.
+    pub fn semi_or_anti(
+        outer: Box<dyn Executor>,
+        inner: Option<Box<dyn Executor>>,
+        outer_keys: Vec<KeyFn>,
+        inner_keys: Vec<KeyFn>,
+        kind: JoinKind,
+        kept: Option<KeptHashTable>,
+    ) -> Self {
+        assert!(!outer_keys.is_empty(), "a hash join needs a key");
+        assert_eq!(outer_keys.len(), inner_keys.len());
+        assert!(matches!(kind, JoinKind::Semi | JoinKind::Anti));
+        let built = kept.as_ref().and_then(|k| k.get()).cloned();
+        assert_eq!(
+            inner.is_none(),
+            built.is_some(),
+            "build once, from one side"
+        );
+        Self {
+            schema: Arc::new(outer.schema().clone()),
+            outer,
+            inner,
+            inner_table: built.unwrap_or_default(),
+            kept,
+            outer_keys,
+            inner_keys,
+            kind,
+            residual: None,
+            right_width: 0,
+            current_outer: None,
+            matches_for_current: Vec::new(),
+            match_cursor: 0,
+            emitted_current: false,
+        }
+    }
+
     /// Drain the build side into the hash table, skipping rows with a NULL
-    /// key part (SQL equi-join: NULL never matches).
+    /// key part (SQL equi-join: NULL never matches). A semi or anti join
+    /// keeps the keys only, and hands its table to `kept` if it has one.
     fn build_table(&mut self, mut inner: Box<dyn Executor>) -> Result<()> {
         assert!(self.inner_table.is_empty());
+        let keys_only = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
+        let mut table = HashTable::new();
         while let Some(row) = inner.next()? {
             if let Some(key) = join_key(&self.inner_keys, &row) {
-                self.inner_table.entry(key).or_default().push(row);
+                let rows = table.entry(key).or_default();
+                if !keys_only {
+                    rows.push(row);
+                }
             }
+        }
+        self.inner_table = Arc::new(table);
+        if let Some(kept) = &self.kept {
+            assert!(keys_only);
+            // Two joins of one step with the same inner plan and keys share
+            // the slot and may both build in the first round: the tables are
+            // equal (same table, same snapshot), so the first one stored is
+            // the one both keep.
+            self.inner_table = kept.get_or_init(|| self.inner_table.clone()).clone();
         }
         Ok(())
     }
@@ -603,6 +686,17 @@ impl Executor for HashJoin {
             if let Some(inner) = self.inner.take() {
                 self.build_table(inner)?;
             }
+            // Semi / anti (DB-60): the row once if its key is in the table
+            // (semi) or not (anti); an empty table or a NULL part is "not".
+            if matches!(self.kind, JoinKind::Semi | JoinKind::Anti) {
+                let found = !self.inner_table.is_empty()
+                    && join_key(&self.outer_keys, &row)
+                        .is_some_and(|key| self.inner_table.contains_key(&key));
+                if found == (self.kind == JoinKind::Semi) {
+                    return Ok(Some(row));
+                }
+                continue;
+            }
             // An empty build side matches nothing, so the outer key is not
             // evaluated (see the NOTE on the struct); a NULL key part matches
             // nothing either. A LEFT OUTER row still pads (the empty
@@ -630,6 +724,8 @@ impl Executor for HashJoin {
         let marker = match self.kind {
             JoinKind::Inner => "",
             JoinKind::LeftOuter => "left_outer, ",
+            JoinKind::Semi => "semi, ",
+            JoinKind::Anti => "anti, ",
         };
         let mut out = format!(
             "{}HashJoin({}key_parts={}, build_size={})\n",
@@ -1208,5 +1304,110 @@ mod merge_join_tests {
             1,
         );
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod semi_anti_tests {
+    use super::*;
+    use crate::execution::test_util::VecExecutor;
+    use crate::types::ColumnType;
+
+    fn exec(rows: &[Option<i32>]) -> Box<dyn Executor> {
+        let schema = Schema {
+            name: "side".into(),
+            table_id: TableId(0),
+            columns: vec![ColumnDef {
+                name: "k".into(),
+                ty: ColumnType::Int32,
+                nullable: true,
+                default: None,
+            }],
+            primary_key: vec![],
+        };
+        let rows = rows
+            .iter()
+            .map(|k| vec![k.map(Value::Int32).unwrap_or(Value::Null)])
+            .collect();
+        Box::new(VecExecutor::new(schema, rows))
+    }
+
+    fn key() -> Vec<KeyFn> {
+        vec![Box::new(|row: &Tuple| row[0].clone())]
+    }
+
+    fn drain(mut join: HashJoin) -> Vec<Option<i32>> {
+        let mut out = Vec::new();
+        while let Some(row) = join.next().unwrap() {
+            assert_eq!(row.len(), 1, "outer columns only");
+            out.push(match row[0] {
+                Value::Int32(k) => Some(k),
+                _ => None,
+            });
+        }
+        out
+    }
+
+    // Plain per-operator test (DB-60). HOW: outer keys 1, 2, NULL, 1 against
+    // an inner with 1 twice and a NULL. Semi emits each matching outer row
+    // once (no duplicate from the two inner 1s); anti emits the rest, the
+    // NULL-key row included.
+    #[test]
+    fn semi_emits_matches_once_and_anti_keeps_null_keys() {
+        let (outer, inner) = (
+            &[Some(1), Some(2), None, Some(1)],
+            &[Some(1), None, Some(1)],
+        );
+        let semi = HashJoin::semi_or_anti(
+            exec(outer),
+            Some(exec(inner)),
+            key(),
+            key(),
+            JoinKind::Semi,
+            None,
+        );
+        assert_eq!(drain(semi), [Some(1), Some(1)]);
+        let anti = HashJoin::semi_or_anti(
+            exec(outer),
+            Some(exec(inner)),
+            key(),
+            key(),
+            JoinKind::Anti,
+            None,
+        );
+        assert_eq!(drain(anti), [Some(2), None]);
+    }
+
+    // Plain per-operator test of the cross-round table (DB-60). HOW: the first
+    // join builds into an empty kept slot; a second join over the same slot is
+    // made with no inner at all and probes the stored table (the same `Arc`),
+    // so a recursive step's later rounds read no inner row.
+    #[test]
+    fn a_kept_table_is_built_once_and_probed_by_the_next_round() {
+        let kept = KeptHashTable::default();
+        let first = HashJoin::semi_or_anti(
+            exec(&[Some(3)]),
+            Some(exec(&[Some(3), Some(4)])),
+            key(),
+            key(),
+            JoinKind::Anti,
+            Some(kept.clone()),
+        );
+        assert_eq!(drain(first), []);
+        let built = kept
+            .get()
+            .expect("the first round stored its table")
+            .clone();
+        assert_eq!(built.len(), 2);
+        let second = HashJoin::semi_or_anti(
+            exec(&[Some(4), Some(5)]),
+            None,
+            key(),
+            key(),
+            JoinKind::Anti,
+            Some(kept.clone()),
+        );
+        assert_eq!(drain(second), [Some(5)]);
+        assert!(Arc::ptr_eq(&built, kept.get().unwrap()));
     }
 }

@@ -31,6 +31,8 @@ fn correlated_plan_once_slt_runs_under_every_configuration() {
 
 // HOW: 40 outer rows, each probing a two-column primary key through CASTs of
 // its own values (the DOOMbench raytrace form), 4 of them with a NULL value.
+// Each EXISTS is wrapped in `NOT (...)` so it stays a per-row subquery: a bare
+// one on these keys is a semi or anti join since DB-60, which plans nothing.
 // The template plans once; the 4 NULL rows cannot key the lookup and each
 // plans on its own, as before DB-57. A second statement runs the same form in
 // the step of a recursive CTE: one plan for every round.
@@ -64,8 +66,8 @@ fn a_correlated_subquery_plans_once_per_statement() {
 
             let before = session.correlated_plan_count();
             let rows = rows_of(session.execute(
-                "SELECT id FROM pts WHERE EXISTS (SELECT 1 FROM grid \
-                 WHERE x = CAST(fx AS INT) AND y = CAST(fy AS INT) AND tile = '#')",
+                "SELECT id FROM pts WHERE NOT (NOT EXISTS (SELECT 1 FROM grid \
+                 WHERE x = CAST(fx AS INT) AND y = CAST(fy AS INT) AND tile = '#'))",
             ));
             // (1, 0) and (0, 1) are walls: ids with id % 4 in {1, 2}, less
             // ids 9 and 29, whose fx is NULL.
@@ -80,8 +82,8 @@ fn a_correlated_subquery_plans_once_per_statement() {
             let rows = rows_of(session.execute(
                 "WITH RECURSIVE walk AS (SELECT id, fx, fy, 0 AS steps FROM pts WHERE id < 8 \
                  UNION ALL SELECT w.id, w.fx + 0.25, w.fy, w.steps + 1 FROM walk w \
-                 WHERE w.steps < 3 AND NOT EXISTS (SELECT 1 FROM grid g \
-                 WHERE g.x = CAST(w.fx AS INT) AND g.y = CAST(w.fy AS INT) AND g.tile = '#')) \
+                 WHERE w.steps < 3 AND NOT (EXISTS (SELECT 1 FROM grid g \
+                 WHERE g.x = CAST(w.fx AS INT) AND g.y = CAST(w.fy AS INT) AND g.tile = '#'))) \
                  SELECT id, steps FROM walk",
             ));
             assert!(rows > 8, "{config}: the walk takes steps");

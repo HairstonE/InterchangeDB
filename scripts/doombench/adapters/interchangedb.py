@@ -8,6 +8,11 @@ Environment:
   IDB_PGSERVER  path to the `idb-pgserver` binary (required).
   IDB_PRESET    engine preset name (default `default`, in memory: the server
                 opens scratch databases only, so every start is a clean one).
+  IDB_SYNC      `none` (default) or `durable`. With `durable`, every commit
+                syncs the log, as Postgres does by default.
+  IDB_SCRATCH_DIR  directory for the server's scratch files (the log). The
+                default is the system temp directory, often tmpfs, where a
+                sync costs nothing: set this to a real disk for `durable`.
 
 Two facts that a reader of the numbers must know:
 
@@ -29,6 +34,8 @@ from .base import DBAdapter
 
 PGSERVER = os.environ.get("IDB_PGSERVER", "")
 PRESET = os.environ.get("IDB_PRESET", "default")
+SYNC = os.environ.get("IDB_SYNC", "none")
+SCRATCH_DIR = os.environ.get("IDB_SCRATCH_DIR", "")
 
 CLIENT_SIDE_NOTE = (
     "[interchangedb] parameters are bound on the client (psycopg.ClientCursor): "
@@ -45,11 +52,17 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def server_command(binary, port, preset):
-    """The argument list that starts the server on `port`."""
+def server_command(binary, port, preset, sync="none", scratch_dir=""):
+    """The argument list that starts the server on `port`. The sync and
+    scratch flags are added only when they differ from the server defaults."""
     if not binary:
         raise RuntimeError("IDB_PGSERVER is not set: give the path of the idb-pgserver binary")
-    return [binary, "--listen", f"127.0.0.1:{port}", "--preset", preset]
+    command = [binary, "--listen", f"127.0.0.1:{port}", "--preset", preset]
+    if sync != "none":
+        command += ["--sync", sync]
+    if scratch_dir:
+        command += ["--scratch-dir", scratch_dir]
+    return command
 
 
 class Adapter(DBAdapter):
@@ -68,7 +81,7 @@ class Adapter(DBAdapter):
         self.stop()
         self.port = free_port()
         self.process = subprocess.Popen(
-            server_command(PGSERVER, self.port, PRESET),
+            server_command(PGSERVER, self.port, PRESET, SYNC, SCRATCH_DIR),
             stdout=subprocess.DEVNULL,
         )
 

@@ -279,6 +279,17 @@ impl AnySession {
 /// The directory is removed when the `OpenDb` and every session taken from it
 /// are gone.
 pub fn open_scratch(preset: &'static Preset, sync_mode: SyncMode) -> Result<OpenDb> {
+    open_scratch_in(preset, sync_mode, None)
+}
+
+/// Like `open_scratch`, but the private directory is created inside `parent`
+/// when it is given. The default parent is the system temp directory, which
+/// is often tmpfs, where a log sync costs nothing.
+pub fn open_scratch_in(
+    preset: &'static Preset,
+    sync_mode: SyncMode,
+    parent: Option<&Path>,
+) -> Result<OpenDb> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("idb-scratch-");
     // tempfile uses the default (umask) mode otherwise, which is world-readable.
@@ -287,7 +298,10 @@ pub fn open_scratch(preset: &'static Preset, sync_mode: SyncMode) -> Result<Open
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    let scratch = Arc::new(Scratch(Some(builder.tempdir()?)));
+    let scratch = Arc::new(Scratch(Some(match parent {
+        Some(parent) => builder.tempdir_in(parent)?,
+        None => builder.tempdir()?,
+    })));
     // A file system may ignore the requested mode (FAT does); do not open a
     // database in a directory other users can read.
     #[cfg(unix)]

@@ -587,7 +587,15 @@ class DriverTest(unittest.TestCase):
         runner = FakeRunner()
         code, _, _ = run_main(self.argv + ["--dry-run"], self.root, runner)
         self.assertEqual(code, 0)
-        self.assertEqual([c[0][:3] for c in runner.calls], [["python3", "-m", "unittest"]])
+        self.assertEqual([c[0][:3] for c in runner.calls], [["python3", "-m", "unittest"]] * 2)
+
+    def test_pyunit_runs_factory_and_doombench_tests(self):
+        # The stage must list both test directories, so a failure in either one fails the stage.
+        stage(self.root, "scripts/x.py")
+        runner = FakeRunner()
+        run_main(self.argv + ["--dry-run"], self.root, runner)
+        directories = [c[0][c[0].index("-s") + 1] for c in runner.calls]
+        self.assertEqual(directories, ["scripts/factory", "scripts/doombench"])
 
     def test_code_gate_order_and_slots(self):
         Path(self.root, "teeth").mkdir()

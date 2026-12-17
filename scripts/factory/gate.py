@@ -453,7 +453,10 @@ def plugin_slot(name):
 GATES = [
     command_gate(
         "pyunit",
-        [["python3", "-m", "unittest", "discover", "-s", "scripts/factory", "-p", "test_*.py"]],
+        [
+            ["python3", "-m", "unittest", "discover", "-s", "scripts/factory", "-p", "test_*.py"],
+            ["python3", "-m", "unittest", "discover", "-s", "scripts/doombench", "-p", "test_*.py"],
+        ],
         TIMEOUT_FAST_S,
         applies=lambda changed, tier: tier == "scripts"
         or (tier == "code" and any(p.startswith("scripts/") for p in changed)),

@@ -1,0 +1,75 @@
+{
+  "task": 287,
+  "message": "F-21: the gate's Python test stage also runs the DOOMbench script tests",
+  "parent": "1ee29300b947080db37d304af3c55a080a83e172",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/gate.py",
+    "scripts/factory/test_gate.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 43.1,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py"
+    }
+  ],
+  "seconds_total": 43.1,
+  "started_at": "2026-12-17T22:00:24Z",
+  "finished_at": "2026-12-17T22:01:08Z",
+  "diff_stat": {
+    "files": 2,
+    "insertions": 13,
+    "deletions": 2
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-17T21:59:56+00:00",
+      "to": "2026-12-17T22:01:08+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 12,
+          "output": 3712,
+          "cache_write_5m": 0,
+          "cache_write_1h": 5544,
+          "cache_read": 1294682,
+          "responses": 5,
+          "usd": 0.4962164
+        },
+        "claude-sonnet-5-5": {
+          "input": 8,
+          "output": 3139,
+          "cache_write_5m": 37740,
+          "cache_write_1h": 0,
+          "cache_read": 150358,
+          "responses": 4,
+          "usd": 0.1407918
+        }
+      },
+      "usd": 0.6370082
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.6370082,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      287
+    ],
+    "tested_tree": "182bb32026fc5cc91cc7a33033a8ff794cd8f29c",
+    "position": 1
+  }
+}

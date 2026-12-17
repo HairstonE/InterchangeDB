@@ -18,7 +18,7 @@ interchangedb = { path = ".." }
 # `server-api` only: no TLS backend, so no aws-lc-rs. An SSLRequest is
 # answered with refusal and the client continues in clear text.
 pgwire = { version = "0.43", default-features = false, features = ["server-api"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
 sqlparser = { version = "0.55", default-features = false, features = ["std"] }
 async-trait = "0.1"
 futures = "0.3"

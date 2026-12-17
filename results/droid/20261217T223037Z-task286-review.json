@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-17T22:30:37Z",
+  "finished_at": "2026-12-17T22:31:12Z",
+  "model": "claude-opus-5-5",
+  "task": 286,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 18746,
+    "stop_reason": "end_turn",
+    "session_id": "3e74ecee-d38d-4a49-b39e-3ca1674b1798",
+    "total_cost_usd": 0.1463046,
+    "usage": {
+      "input_tokens": 6,
+      "cache_creation_input_tokens": 12692,
+      "cache_read_input_tokens": 26823,
+      "output_tokens": 1969,
+      "output_tokens_details": {
+        "thinking_tokens": 1212
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 12692,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 881,
+          "cache_read_input_tokens": 12936,
+          "cache_creation_input_tokens": 3066,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 3066
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 6,
+        "outputTokens": 1969,
+        "cacheReadInputTokens": 26823,
+        "cacheCreationInputTokens": 12692,
+        "webSearchRequests": 0,
+        "costUSD": 0.1463046,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 1212,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 12692,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 5,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"minor\", \"file\": \"pgserver/src/main.rs\", \"line\": 108, \"summary\": \"The SIGTERM and SIGINT handlers are installed only after the startup line is printed, so a signal sent right after a client reads the line can still hit the default action, which kills the process and leaks the scratch directory.\", \"failure_scenario\": \"The adapter, or sigterm_without_connection_removes_scratch_dir, reads the 'listening on' line and sends SIGTERM at once. If the signal lands between the println at line 93 and the signal() calls at lines 108-111, the default disposition ends the process. Exit status is None, and the idb-scratch-* directory remains. The window is microseconds, so the test is unlikely to flake. The fix is cheap: install the handlers before the println.\"}]}",
+    "ttft_ms": 4029,
+    "type": "result",
+    "duration_ms": 19178,
+    "uuid": "112592db-a888-44cb-a33c-548eb6594af0",
+    "ttft_stream_ms": 965,
+    "time_to_request_ms": 317,
+    "first_content_frame_ms": 965,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

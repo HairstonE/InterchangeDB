@@ -71,8 +71,8 @@ impl Server {
         self.listener.local_addr()
     }
 
-    /// Accept connections forever; there is no shutdown signal yet, so the
-    /// process ends only when it is killed.
+    /// Accept connections forever. The caller stops it by dropping the
+    /// future (the binary does so on SIGTERM or SIGINT).
     ///
     /// At most `connections_max` connections are served at once. A further
     /// connection is still accepted, so the client gets a readable FATAL error

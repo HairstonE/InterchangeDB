@@ -86,3 +86,77 @@ fn unknown_sync_value_exits_with_code_2() {
         .expect("run server");
     assert_eq!(status.code(), Some(2));
 }
+
+/// Sends `signal_name` ("TERM" or "INT") with `kill`, so no libc dependency.
+fn send_signal(child: &Child, signal_name: &str) {
+    let status = Command::new("kill")
+        .arg(format!("-{signal_name}"))
+        .arg(child.id().to_string())
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill -{signal_name} failed");
+}
+
+/// Waits up to 10 seconds for the child to exit and returns its exit code.
+fn wait_for_exit(child: &mut Child) -> Option<i32> {
+    for _ in 0..200 {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            return status.code();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.kill().expect("kill hung server");
+    child.wait().expect("reap server");
+    panic!("server did not exit after the signal");
+}
+
+/// Starts the server, optionally leaves a client connected with a table
+/// created, sends the signal, and checks exit code 0 and an empty scratch dir.
+async fn stop_by_signal(signal_name: &str, connected: bool) {
+    let parent = tempfile::tempdir().expect("parent dir");
+    let path = parent.path().to_str().unwrap();
+    let (mut child, port) = spawn(&["--scratch-dir", path]);
+    assert_eq!(scratch_entries(parent.path()), 1, "scratch dir exists");
+
+    // The client stays alive until after the process has exited.
+    let _client = if connected {
+        let config = format!("host=127.0.0.1 port={port} user=a password=b dbname=c");
+        let (client, connection) = tokio_postgres::connect(&config, NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(connection);
+        client
+            .simple_query("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+            .await
+            .expect("create");
+        Some(client)
+    } else {
+        None
+    };
+
+    send_signal(&child, signal_name);
+    assert_eq!(wait_for_exit(&mut child), Some(0), "clean exit code");
+    assert_eq!(
+        scratch_entries(parent.path()),
+        0,
+        "no idb-scratch-* entry is left"
+    );
+}
+
+/// Covers: SIGTERM with an open connection removes the scratch directory.
+#[tokio::test]
+async fn sigterm_with_open_connection_removes_scratch_dir() {
+    stop_by_signal("TERM", true).await;
+}
+
+/// Covers: SIGINT with an open connection removes the scratch directory.
+#[tokio::test]
+async fn sigint_with_open_connection_removes_scratch_dir() {
+    stop_by_signal("INT", true).await;
+}
+
+/// Covers: SIGTERM with no connection removes the scratch directory.
+#[tokio::test]
+async fn sigterm_without_connection_removes_scratch_dir() {
+    stop_by_signal("TERM", false).await;
+}

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use idb_pgserver::Server;
 use interchangedb::preset::{open_scratch_in, Preset};
 use interchangedb::wal::SyncMode;
+use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str = "usage: idb-pgserver [--listen <addr:port>] [--preset <name>] \
 [--connections-max <n>] [--sync <none|durable>] [--scratch-dir <path>]";
@@ -69,9 +70,12 @@ async fn main() -> ExitCode {
     // NOTE: presets open scratch databases only (no --data-dir): file-backed
     // open waits on tracker tasks Q-56 and Q-57. The default is NoSync, as the
     // doombench binary does. With `--sync durable`, every commit syncs the log,
-    // but table pages stay in memory and the scratch directory is removed at
-    // exit, so the server still cannot reopen a database. `--scratch-dir`
+    // but table pages stay in memory and the scratch directory is removed on a
+    // clean stop, so the server still cannot reopen a database. `--scratch-dir`
     // puts the log on a chosen disk: the default temp directory is often tmpfs.
+    // NOTE: the directory is removed on a clean stop (SIGTERM or SIGINT), not
+    // on SIGKILL, which no process can handle: a killed server leaks its
+    // `idb-scratch-*` directory.
     let database = match open_scratch_in(preset, arguments.sync, arguments.scratch_dir.as_deref()) {
         Ok(database) => database,
         Err(error) => {
@@ -96,5 +100,25 @@ async fn main() -> ExitCode {
         },
         arguments.connections_max
     );
-    match server.run().await {}
+    // Either signal ends `run`. Returning from main then drops the runtime,
+    // which drops every open connection task (and its database handle), so
+    // the last `Arc` to the scratch directory goes and the directory is
+    // removed even while a client is connected. No grace wait: a client
+    // that is mid-statement is cut off, which is fine for a scratch server.
+    let (mut terminate, mut interrupt) = match (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) {
+        (Ok(terminate), Ok(interrupt)) => (terminate, interrupt),
+        (Err(error), _) | (_, Err(error)) => {
+            eprintln!("install signal handlers: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    tokio::select! {
+        never = server.run() => match never {},
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+    ExitCode::SUCCESS
 }

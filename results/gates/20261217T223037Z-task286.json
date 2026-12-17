@@ -1,0 +1,203 @@
+{
+  "task": 286,
+  "message": "DB-67: idb-pgserver stops cleanly on SIGTERM and SIGINT and removes its scratch directory",
+  "parent": "4621dc42d0af2f752ed6f9aa9760aff6be9be644",
+  "tier": "code",
+  "changed_paths": [
+    "pgserver/Cargo.toml",
+    "pgserver/src/lib.rs",
+    "pgserver/src/main.rs",
+    "pgserver/tests/binary.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 35.8,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 4.6,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 59.0,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 287.1,
+      "command": "cargo test -p idb-pgserver --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-sql, idb-storage, idb-txn, idb-wal, interchangedb, testkit",
+      "packages": {
+        "ran": [
+          "idb-pgserver"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-sql",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal",
+          "interchangedb",
+          "testkit"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 250.9,
+      "command": "cargo test -p idb-pgserver --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-sql, idb-storage, idb-txn, idb-wal, interchangedb, testkit",
+      "packages": {
+        "ran": [
+          "idb-pgserver"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-sql",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal",
+          "interchangedb",
+          "testkit"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 638.6,
+  "started_at": "2026-12-17T22:30:37Z",
+  "finished_at": "2026-12-17T22:41:15Z",
+  "diff_stat": {
+    "files": 4,
+    "insertions": 104,
+    "deletions": 6
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-17T22:01:22+00:00",
+      "to": "2026-12-17T22:41:15+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 24,
+          "output": 8632,
+          "cache_write_5m": 0,
+          "cache_write_1h": 16773,
+          "cache_read": 2407035,
+          "responses": 9,
+          "usd": 1.095247
+        },
+        "claude-opus-5-5": {
+          "input": 42,
+          "output": 6907,
+          "cache_write_5m": 14006,
+          "cache_write_1h": 0,
+          "cache_read": 6126022,
+          "responses": 21,
+          "usd": 1.4335424
+        },
+        "claude-sonnet-5-5": {
+          "input": 202,
+          "output": 43184,
+          "cache_write_5m": 161195,
+          "cache_write_1h": 0,
+          "cache_read": 8487926,
+          "responses": 100,
+          "usd": 1.6840241
+        }
+      },
+      "usd": 4.2128135
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 6,
+          "output": 1969,
+          "cache_write_5m": 12692,
+          "cache_write_1h": 0,
+          "cache_read": 26823,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.10822860000000001
+        }
+      },
+      "usd": 0.10822860000000001,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 4.3210421000000006,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "pgserver/src/main.rs",
+        "line": 108,
+        "summary": "The SIGTERM and SIGINT handlers are installed only after the startup line is printed, so a signal sent right after a client reads the line can still hit the default action, which kills the process and leaks the scratch directory.",
+        "failure_scenario": "The adapter, or sigterm_without_connection_removes_scratch_dir, reads the 'listening on' line and sends SIGTERM at once. If the signal lands between the println at line 93 and the signal() calls at lines 108-111, the default disposition ends the process. Exit status is None, and the idb-scratch-* directory remains. The window is microseconds, so the test is unlikely to flake. The fix is cheap: install the handlers before the println."
+      }
+    ],
+    "droid_file": "results/droid/20261217T223037Z-task286-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.1463046,
+    "input_tokens": 6,
+    "output_tokens": 1969
+  },
+  "perf": null,
+  "batch": {
+    "tasks": [
+      286
+    ],
+    "tested_tree": "564aa8268336aaa9cb43dc7ce0256f000d65f0c8",
+    "position": 1
+  }
+}

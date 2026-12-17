@@ -1,0 +1,33 @@
+diff --git a/src/database.rs b/src/database.rs
+--- a/src/database.rs
++++ b/src/database.rs
+@@ -644,29 +644,6 @@
+             let value_len = value.as_ref().map_or(0, Vec::len);
+             self.engine.check_entry_size(key.len(), value_len)?;
+         }
+-        // A checkpoint between two records would start recovery inside the
+-        // statement; one between the commit and the engine writes would skip
+-        // rows that no flush saw (review finding 2).
+-        let _gate = self.checkpoint_gate.read();
+-        let txn_id = self.begin_txn(TxnMode::ReadWrite)?;
+-        for (key, value) in &rows {
+-            let prev_lsn = txn_mgr.last_lsn(txn_id)?;
+-            let mut record = match value {
+-                Some(value) => {
+-                    LogRecord::txn_put(txn_id.0, prev_lsn, key.clone(), value.clone(), None)
+-                }
+-                None => LogRecord::txn_delete(txn_id.0, prev_lsn, key.clone(), None),
+-            };
+-            let lsn = match wal.append(&mut record) {
+-                Ok(lsn) => lsn,
+-                Err(error) => {
+-                    self.txn_abort(txn_id)?;
+-                    return Err(error);
+-                }
+-            };
+-            txn_mgr.update_last_lsn(txn_id, lsn)?;
+-        }
+-        self.commit_txn(txn_id)?;
+         for (key, value) in &rows {
+             match value {
+                 Some(value) => self.engine.put(key, value)?,

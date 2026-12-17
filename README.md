@@ -39,15 +39,22 @@ InterchangeDB is a library. Open a database, then speak SQL through a
 use std::{path::Path, sync::Arc};
 use interchangedb::{
     buffer::BufferPoolManager, catalog::Catalog, database::Database,
-    engines::btree::BTreeEngine, session::{QueryResult, Session},
-    storage::FileDiskManager,
+    default_index_opener, engines::btree::BTreeEngine,
+    session::{QueryResult, Session}, storage::FileDiskManager,
 };
 
 // Set up: pages on disk → buffer pool → B+Tree engine → database + WAL.
-let disk = FileDiskManager::create("data/db.pages")?;
+let disk = FileDiskManager::open_or_create("data/db.pages")?;
 let engine = BTreeEngine::new(BufferPoolManager::new(512, disk))?;
 let database = Arc::new(Database::open(Path::new("data"), engine)?);
-let catalog = Arc::new(Catalog::open(database.engine_arc().clone())?);
+// The catalog writes table definitions through the database's log, so they
+// survive a restart like the rows do.
+let catalog = Arc::new(Catalog::open_logged(
+    database.engine_arc().clone(),
+    database.clone(),
+    "data/indexes".into(),
+    default_index_opener(),
+)?);
 let mut session = Session::new(database, catalog);
 
 // Make a table and query it.

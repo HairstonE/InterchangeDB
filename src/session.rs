@@ -278,8 +278,13 @@ impl<E: StorageEngine + 'static> Session<E> {
             self.transaction_start_micros = wall_clock_micros();
         }
         crate::sql::ir::function::set_transaction_start_micros(self.transaction_start_micros);
-        let catalog = self.catalog.clone();
+        // Weak: the thread-local outlives this session, and a logged catalog
+        // holds the database, whose directory lock must go with the session.
+        let catalog = Arc::downgrade(&self.catalog);
         crate::sql::ir::function::set_counter_source(std::rc::Rc::new(move |table_id, column| {
+            let catalog = catalog
+                .upgrade()
+                .ok_or_else(|| Error::Internal("counter source outlived its session".into()))?;
             catalog.next_counter_value(crate::catalog::TableId(table_id), column)
         }));
         match logical {
@@ -1085,32 +1090,36 @@ impl<E: StorageEngine + 'static> Session<E> {
             );
             plain.assert_unique_feasible(&columns, &name)?;
         }
-        let index_id = self.catalog.create_index(crate::catalog::IndexDef {
+        let def = crate::catalog::IndexDef {
             name,
             table_id: schema.table_id,
             columns,
             unique,
             backend,
+        };
+        // Q-56: the backfill runs inside the catalog call, before the
+        // definition is made durable, so a crash during it leaves no index.
+        self.catalog.create_index_filled(def, |index_id| {
+            let handles = self.catalog.indexes_for_table(schema.table_id, &schema)?;
+            let new_index: Vec<_> = handles.into_iter().filter(|h| h.id == index_id).collect();
+            assert_eq!(
+                new_index.len(),
+                1,
+                "created index must resolve to exactly one handle"
+            );
+            let backfill_table = crate::table::Table::with_indexes(
+                Arc::new(txn_engine),
+                schema.clone(),
+                crate::layout::RowLayout,
+                new_index,
+            );
+            backfill_table.backfill_indexes().map(|_| ())
         })?;
 
-        let handles = self.catalog.indexes_for_table(schema.table_id, &schema)?;
-        let new_index: Vec<_> = handles.into_iter().filter(|h| h.id == index_id).collect();
-        assert_eq!(
-            new_index.len(),
-            1,
-            "created index must resolve to exactly one handle"
-        );
-        let backfill_table = crate::table::Table::with_indexes(
-            Arc::new(txn_engine),
-            schema,
-            crate::layout::RowLayout,
-            new_index,
-        );
-        backfill_table.backfill_indexes()?;
-
-        // Same durability posture as ANALYZE: catalog/index writes don't
-        // go through the WAL, so flush before returning.
-        self.catalog.engine().flush()?;
+        // An unlogged catalog is flushed, as before Q-56.
+        if !self.catalog.is_logged() {
+            self.catalog.engine().flush()?;
+        }
         Ok(QueryResult::Ack)
     }
 

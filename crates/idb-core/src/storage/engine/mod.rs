@@ -116,6 +116,16 @@ pub trait StorageEngine: Send + Sync {
         Ok(())
     }
 
+    /// Refuse an entry of this size without writing anything. A writer that
+    /// logs before it writes the engine asks first, so the log never holds a
+    /// put the engine refuses for size. Default: no limit.
+    ///
+    /// NOTE: pulled forward from the Q-78 spike (same text) for Q-56, whose
+    /// catalog log needs it; Q-78 adds the `TxnEngine` caller.
+    fn check_entry_size(&self, _key_len: usize, _value_len: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Retrieve a value by key.
     ///
     /// Returns `Ok(Some(value))` if found, `Ok(None)` if not found,

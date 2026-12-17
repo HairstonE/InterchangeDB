@@ -39,3 +39,4 @@ Q-74	cargo test --release --test it q74_ -j 2	600
 Q-74b	cargo test --release --test it q74_swapped_records -j 2	600
 Q-74c	cargo test --release --test it q74_damaged_record_before_sync -j 2	600
 Q-74d	cargo test --release --test it q74_foreign_file -j 2	600
+Q-56	cargo test --release --test it q56_table_survives_a_process_abort -j 2	600

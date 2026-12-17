@@ -14,13 +14,15 @@
 //! `next_user_table_id` and `next_index_id` are `AtomicU32` for fast
 //! pre-allocation without holding the mutex while encoding system rows.
 //!
-//! # No transactional DDL in V2
+//! # Durability (Q-56)
 //!
-//! `create_table` is committed when the system rows are written. A crash
-//! between writing `__sys_tables` and `__sys_columns` would leave a partial
-//! table — this is acceptable for V2 because DDL runs outside user
-//! transactions and is not expected to interleave with concurrent crash.
-//! Phase 11+ may revisit if this becomes a real concern.
+//! Every catalog statement collects its rows (`RowRecorder`) and writes them
+//! as one unit. A catalog opened with `open_logged` hands them to a
+//! `CatalogLog`, which logs them as one transaction (one log sync) before the
+//! engine writes, so a statement survives a close without a checkpoint and a
+//! crash leaves all of it or none. `open` and `open_persistent` write the raw
+//! engine: nothing survives a close without a checkpoint (scratch databases
+//! and tests).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -56,9 +58,85 @@ pub struct IndexHandle {
     pub key_types: Vec<ColumnType>,
 }
 
+/// One catalog row change: `Some(value)` is a put, `None` a delete.
+pub type CatalogRow = (Vec<u8>, Option<Vec<u8>>);
+
+/// Where a logged catalog makes a statement's rows durable (Q-56). The rows of
+/// one statement arrive together; on return they are durable in the log as one
+/// unit and applied to the catalog's engine.
+///
+/// NOTE: the scratch presets (`preset::open_scratch`, never reopened) and the
+/// `tpch` and `tpcc` binaries (a fresh directory per run) keep the unlogged
+/// catalog: no log record and no sync per DDL statement there.
+pub trait CatalogLog: Send + Sync {
+    fn commit_rows(&self, rows: Vec<CatalogRow>) -> Result<()>;
+}
+
+/// Collects the rows of one statement instead of applying them. The system
+/// table writers only put and delete; any other call is a programming error.
+struct RowRecorder(Mutex<Vec<CatalogRow>>);
+
+impl StorageEngine for RowRecorder {
+    fn name(&self) -> &'static str {
+        "row-recorder"
+    }
+    fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>> {
+        unreachable!("catalog row writers do not read")
+    }
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.0.lock().push((key.to_vec(), Some(value.to_vec())));
+        Ok(())
+    }
+    fn delete(&self, key: &[u8]) -> Result<()> {
+        self.0.lock().push((key.to_vec(), None));
+        Ok(())
+    }
+    fn scan_range(
+        &self,
+        _start: std::ops::Bound<Vec<u8>>,
+        _end: std::ops::Bound<Vec<u8>>,
+    ) -> Box<dyn crate::storage::ScanIterator + '_> {
+        unreachable!("catalog row writers do not scan")
+    }
+    fn status(&self) -> crate::storage::StorageStatus {
+        unreachable!("catalog row writers do not ask for status")
+    }
+    fn flush(&self) -> Result<()> {
+        unreachable!("catalog row writers do not flush")
+    }
+}
+
+/// Write the rows that `record` produces as one unit: through `log` when there
+/// is one, straight to `engine` otherwise.
+fn write_rows<E: StorageEngine>(
+    engine: &E,
+    log: Option<&Arc<dyn CatalogLog>>,
+    record: impl FnOnce(&RowRecorder) -> Result<()>,
+) -> Result<()> {
+    let recorder = RowRecorder(Mutex::new(Vec::new()));
+    record(&recorder)?;
+    let rows = recorder.0.into_inner();
+    assert!(!rows.is_empty(), "a catalog statement writes a row");
+    match log {
+        Some(log) => log.commit_rows(rows),
+        None => {
+            for (key, value) in &rows {
+                match value {
+                    Some(value) => engine.put(key, value)?,
+                    None => engine.delete(key)?,
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Public-facing catalog handle.
 pub struct Catalog<E: StorageEngine> {
     engine: Arc<E>,
+    /// Logged write path (Q-56); `None` writes the raw engine. Reads always
+    /// use `engine`.
+    log: Option<Arc<dyn CatalogLog>>,
     /// All DDL acquires this first, then performs engine writes and cache
     /// updates. Reads never touch it.
     ddl_mutex: Mutex<()>,
@@ -157,24 +235,42 @@ impl<E: StorageEngine> Catalog<E> {
     /// for tests that want full control via `register_index_engine`. For
     /// production use, `open_persistent` re-instantiates index engines
     /// from `__sys_indexes` on reopen.
+    ///
+    /// Unlogged: DDL is lost at a close without a checkpoint. A database
+    /// with a log opens its catalog with `open_logged`.
     pub fn open(engine: Arc<E>) -> Result<Self> {
-        Self::open_inner(engine, None, None)
+        Self::open_inner(engine, None, None, None)
     }
 
     /// Same as `open`, but with auto-allocation of per-index storage
     /// engines rooted at `index_data_dir`. On reopen, every index in
     /// `__sys_indexes` is rebuilt against `<index_data_dir>/idx_<id>`
     /// using its persisted `backend` choice.
+    ///
+    /// Unlogged, as `open`; a database with a log uses `open_logged`.
     pub fn open_persistent(
         engine: Arc<E>,
         index_data_dir: PathBuf,
         index_opener: IndexEngineOpener,
     ) -> Result<Self> {
-        Self::open_inner(engine, Some(index_data_dir), Some(index_opener))
+        Self::open_inner(engine, None, Some(index_data_dir), Some(index_opener))
+    }
+
+    /// The catalog of a file-backed database with a log (Q-56): as
+    /// `open_persistent`, but every statement's rows go through `log` as one
+    /// transaction, so DDL survives a close without a checkpoint.
+    pub fn open_logged(
+        engine: Arc<E>,
+        log: Arc<dyn CatalogLog>,
+        index_data_dir: PathBuf,
+        index_opener: IndexEngineOpener,
+    ) -> Result<Self> {
+        Self::open_inner(engine, Some(log), Some(index_data_dir), Some(index_opener))
     }
 
     fn open_inner(
         engine: Arc<E>,
+        log: Option<Arc<dyn CatalogLog>>,
         index_data_dir: Option<PathBuf>,
         index_opener: Option<IndexEngineOpener>,
     ) -> Result<Self> {
@@ -184,7 +280,9 @@ impl<E: StorageEngine> Catalog<E> {
             "index_data_dir and index_opener travel together"
         );
         if !is_initialized(&*engine)? {
-            initialize_system_tables(&*engine)?;
+            write_rows(&*engine, log.as_ref(), |rows| {
+                initialize_system_tables(rows)
+            })?;
         }
         let tables = load_system_tables(&*engine)?;
         let views: HashMap<String, StoredView> = read_all_views(&*engine)?
@@ -216,7 +314,9 @@ impl<E: StorageEngine> Catalog<E> {
         let next_table = mark_table.max(max_user_id + 1);
         let next_index = mark_index.max(max_index_id + 1);
         if (next_table, next_index) != (mark_table, mark_index) {
-            write_id_marks(&*engine, next_table, next_index)?;
+            write_rows(&*engine, log.as_ref(), |rows| {
+                write_id_marks(rows, next_table, next_index)
+            })?;
         }
 
         // P12.3: repopulate per-index engines if we have a data dir.
@@ -232,6 +332,7 @@ impl<E: StorageEngine> Catalog<E> {
 
         Ok(Self {
             engine,
+            log,
             ddl_mutex: Mutex::new(()),
             tables: RwLock::new(tables),
             next_user_table_id: AtomicU32::new(next_table),
@@ -244,8 +345,9 @@ impl<E: StorageEngine> Catalog<E> {
         })
     }
 
-    /// Hand out the next id of the table id space (tables and views), with
-    /// its mark persisted first. Called under `ddl_mutex`.
+    /// Hand out the next id of the table id space (tables and views). The
+    /// caller writes the id marks (`record_id_marks`) in the same statement
+    /// as the rows that use the id. Called under `ddl_mutex`.
     fn allocate_table_id(&self) -> Result<TableId> {
         let id = self.next_user_table_id.fetch_add(1, Ordering::SeqCst);
         if id >= FIRST_SYSTEM_TABLE_ID {
@@ -254,14 +356,29 @@ impl<E: StorageEngine> Catalog<E> {
                 id
             )));
         }
-        // The mark goes first: a crash between the two writes strands an id,
-        // never hands one out twice.
-        write_id_marks(
-            &*self.engine,
-            id + 1,
-            self.next_index_id.load(Ordering::SeqCst),
-        )?;
         Ok(TableId(id))
+    }
+
+    /// Record the current id marks into a statement's rows, so they become
+    /// durable together with the rows that use the ids. Called under
+    /// `ddl_mutex`, which keeps both counters still.
+    fn record_id_marks(&self, rows: &RowRecorder) -> Result<()> {
+        write_id_marks(
+            rows,
+            self.next_user_table_id.load(Ordering::SeqCst),
+            self.next_index_id.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Write one statement's rows (see `write_rows`).
+    fn write_rows(&self, record: impl FnOnce(&RowRecorder) -> Result<()>) -> Result<()> {
+        write_rows(&*self.engine, self.log.as_ref(), record)
+    }
+
+    /// Whether statements go through a log (`open_logged`). Unlogged callers
+    /// flush the engine where they need durability.
+    pub fn is_logged(&self) -> bool {
+        self.log.is_some()
     }
 
     /// The view called `name`, if there is one.
@@ -309,7 +426,12 @@ impl<E: StorageEngine> Catalog<E> {
                 (id, parts)
             }
         };
-        let parts = write_view_rows(&*self.engine, id, &def, old_parts)?;
+        let mut parts = 0;
+        self.write_rows(|rows| {
+            self.record_id_marks(rows)?;
+            parts = write_view_rows(rows, id, &def, old_parts)?;
+            Ok(())
+        })?;
         let name = def.name.clone();
         self.views.write().insert(
             name,
@@ -337,8 +459,14 @@ impl<E: StorageEngine> Catalog<E> {
                 .ok_or_else(|| Error::SqlParse(format!("view \"{name}\" does not exist")))?;
             doomed.push((name, stored.id, stored.parts));
         }
-        for (name, id, parts) in doomed {
-            delete_view_rows(&*self.engine, id, parts)?;
+        // One statement, one unit: every view of the list goes or none.
+        self.write_rows(|rows| {
+            for (_, id, parts) in &doomed {
+                delete_view_rows(rows, *id, *parts)?;
+            }
+            Ok(())
+        })?;
+        for (name, _, _) in doomed {
             let removed = self.views.write().remove(name);
             assert!(removed.is_some(), "the view was present under the DDL lock");
         }
@@ -390,9 +518,11 @@ impl<E: StorageEngine> Catalog<E> {
         schema.name = name.clone();
         schema.table_id = table_id;
 
-        // Persist into __sys_tables and __sys_columns. (Internal helpers in
-        // system_tables that take a Schema and write the corresponding rows.)
-        crate::catalog::system_tables::write_user_table_rows(&*self.engine, &schema)?;
+        // The id marks, __sys_tables and __sys_columns, as one unit.
+        self.write_rows(|rows| {
+            self.record_id_marks(rows)?;
+            crate::catalog::system_tables::write_user_table_rows(rows, &schema)
+        })?;
 
         self.tables.write().insert(name, Arc::new(schema));
         Ok(table_id)
@@ -426,13 +556,12 @@ impl<E: StorageEngine> Catalog<E> {
             .ok_or_else(|| Error::Internal("counter overflow".into()))?;
         if value > state.mark {
             let new_mark = value.saturating_add(COUNTER_CHUNK - 1);
-            crate::catalog::system_tables::write_counter_mark(
-                &*self.engine,
-                table_id,
-                column,
-                new_mark,
-            )?;
-            self.engine.flush()?;
+            self.write_rows(|rows| {
+                crate::catalog::system_tables::write_counter_mark(rows, table_id, column, new_mark)
+            })?;
+            if self.log.is_none() {
+                self.engine.flush()?;
+            }
             state.mark = new_mark;
         }
         state.last_issued = value;
@@ -480,16 +609,21 @@ impl<E: StorageEngine> Catalog<E> {
         refuse_dependents(&self.view_dependents(name), "table", name)?;
 
         let handles = self.indexes_for_table(schema.table_id, &schema)?;
+        // The index definitions, table, column, and counter rows as one unit.
+        self.write_rows(|rows| {
+            for handle in &handles {
+                crate::catalog::system_tables::delete_index_row(rows, handle.id)?;
+            }
+            crate::catalog::system_tables::delete_user_table_rows(rows, &schema)?;
+            crate::catalog::system_tables::delete_counter_marks(
+                rows,
+                schema.table_id,
+                schema.columns.len(),
+            )
+        })?;
         for handle in &handles {
-            crate::catalog::system_tables::delete_index_row(&*self.engine, handle.id)?;
             self.index_engines.write().remove(&handle.id);
         }
-        crate::catalog::system_tables::delete_user_table_rows(&*self.engine, &schema)?;
-        crate::catalog::system_tables::delete_counter_marks(
-            &*self.engine,
-            schema.table_id,
-            schema.columns.len(),
-        )?;
         self.counters
             .lock()
             .retain(|(table_id, _), _| *table_id != schema.table_id.0);
@@ -508,6 +642,24 @@ impl<E: StorageEngine> Catalog<E> {
     /// written to `__sys_indexes` but no engine is allocated — tests are
     /// expected to call `register_index_engine` themselves.
     pub fn create_index(&self, def: IndexDef) -> Result<IndexId> {
+        self.create_index_filled(def, |_| Ok(()))
+    }
+
+    /// `create_index`, with `fill` (the backfill of `CREATE INDEX`) run while
+    /// the index is visible to this process's readers and writers and before
+    /// its definition is made durable. So a crash during the fill leaves no
+    /// definition over an incomplete index (Q-56 review finding 3). If `fill`
+    /// fails, the definition is removed again and only the id marks are kept,
+    /// so the used id is never handed out again.
+    ///
+    /// NOTE: the definition row is written raw to the engine first, because
+    /// writers find indexes by reading those rows. A checkpoint during the
+    /// fill can flush it, as on `main` before Q-56; Q-57 replaces this.
+    pub fn create_index_filled(
+        &self,
+        def: IndexDef,
+        fill: impl FnOnce(IndexId) -> Result<()>,
+    ) -> Result<IndexId> {
         let _guard = self.ddl_mutex.lock();
 
         // Index names are unique across the catalog (matches Postgres).
@@ -518,18 +670,22 @@ impl<E: StorageEngine> Catalog<E> {
 
         let id = self.next_index_id.fetch_add(1, Ordering::SeqCst);
         let index_id = IndexId(id);
-        write_id_marks(
-            &*self.engine,
-            self.next_user_table_id.load(Ordering::SeqCst),
-            id + 1,
-        )?;
-        crate::catalog::system_tables::write_index_row(&*self.engine, index_id, &def)?;
-
         if let (Some(dir), Some(opener)) = (&self.index_data_dir, &self.index_opener) {
             let idx_engine = opener(def.backend, index_id, dir)?;
             self.index_engines.write().insert(index_id, idx_engine);
         }
+        crate::catalog::system_tables::write_index_row(&*self.engine, index_id, &def)?;
 
+        if let Err(error) = fill(index_id) {
+            crate::catalog::system_tables::delete_index_row(&*self.engine, index_id)?;
+            self.index_engines.write().remove(&index_id);
+            self.write_rows(|rows| self.record_id_marks(rows))?;
+            return Err(error);
+        }
+        self.write_rows(|rows| {
+            self.record_id_marks(rows)?;
+            crate::catalog::system_tables::write_index_row(rows, index_id, &def)
+        })?;
         Ok(index_id)
     }
 
@@ -566,7 +722,9 @@ impl<E: StorageEngine> Catalog<E> {
         table_id: TableId,
         stats: &crate::catalog::system_tables::TableStats,
     ) -> Result<()> {
-        crate::catalog::system_tables::write_table_stats(&*self.engine, table_id, stats)
+        self.write_rows(|rows| {
+            crate::catalog::system_tables::write_table_stats(rows, table_id, stats)
+        })
     }
 
     /// Persist a column-level statistics row for `(table_id, column_id)`.
@@ -576,7 +734,31 @@ impl<E: StorageEngine> Catalog<E> {
         column_id: u32,
         stats: &crate::catalog::system_tables::ColumnStats,
     ) -> Result<()> {
-        crate::catalog::system_tables::write_column_stats(&*self.engine, table_id, column_id, stats)
+        self.write_rows(|rows| {
+            crate::catalog::system_tables::write_column_stats(rows, table_id, column_id, stats)
+        })
+    }
+
+    /// Persist what `ANALYZE` computed for one table, as one unit: the
+    /// table row and one row per column (`columns[i]` is column `i`).
+    pub fn put_stats(
+        &self,
+        table_id: TableId,
+        table: &crate::catalog::system_tables::TableStats,
+        columns: &[crate::catalog::system_tables::ColumnStats],
+    ) -> Result<()> {
+        self.write_rows(|rows| {
+            crate::catalog::system_tables::write_table_stats(rows, table_id, table)?;
+            for (column_id, stats) in columns.iter().enumerate() {
+                crate::catalog::system_tables::write_column_stats(
+                    rows,
+                    table_id,
+                    column_id as u32,
+                    stats,
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Look up the table-level statistics row for `table_id`. `None` if

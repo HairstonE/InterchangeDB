@@ -24,6 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::buffer::BufferPoolManager;
+use crate::catalog::{CatalogLog, CatalogRow};
 use crate::common::Error;
 use crate::common::Result;
 use crate::engines::btree::BTreeEngine;
@@ -50,6 +51,10 @@ pub struct Database<E: StorageEngine> {
     engine: Arc<E>,
     wal: Option<Arc<Wal>>,
     txn_manager: Option<Arc<TransactionManager>>,
+    /// Q-56: a catalog statement (`commit_rows`) holds it shared from its
+    /// first log record to its last engine write; `checkpoint` holds it
+    /// exclusive. So no checkpoint falls inside a catalog statement.
+    checkpoint_gate: idb_core::sync::RwLock<()>,
 }
 
 /// B-tree backed database (point-lookup optimized).
@@ -102,6 +107,7 @@ impl<E: StorageEngine> Database<E> {
             engine: Arc::new(engine),
             wal: None,
             txn_manager: None,
+            checkpoint_gate: idb_core::sync::RwLock::new(()),
         }
     }
 
@@ -234,6 +240,7 @@ impl<E: StorageEngine> Database<E> {
             engine: Arc::new(engine),
             wal: Some(Arc::new(wal)),
             txn_manager: Some(Arc::new(txn_mgr)),
+            checkpoint_gate: idb_core::sync::RwLock::new(()),
         })
     }
 
@@ -362,6 +369,7 @@ impl<E: StorageEngine> Database<E> {
         let Some(ref wal) = self.wal else {
             return Ok(());
         };
+        let _gate = self.checkpoint_gate.write();
 
         // Step 1: Flush engine data to disk.
         self.engine.flush()?;
@@ -616,6 +624,55 @@ impl<E: StorageEngine> Database<E> {
         txn_mgr.lock_manager().release_all(txn_id);
         txn_mgr.abort(txn_id)?;
 
+        Ok(())
+    }
+}
+
+/// Q-56: the rows of one catalog statement are logged as ONE transaction
+/// (Begin, one `TxnPut` or `TxnDelete` per row with the raw catalog key,
+/// Commit), and written to the engine only after the commit is durable.
+/// Recovery redoes the rows of committed transactions only, so a crash leaves
+/// all of a statement or none. The commit is the statement's one log sync.
+impl<E: StorageEngine> CatalogLog for Database<E> {
+    fn commit_rows(&self, rows: Vec<CatalogRow>) -> Result<()> {
+        assert!(!rows.is_empty(), "a catalog statement writes a row");
+        let txn_mgr = self.txn_manager.as_ref().ok_or(Error::TxnNotSupported)?;
+        let wal = self.wal.as_ref().ok_or(Error::TxnNotSupported)?;
+        // A row the engine would refuse must never reach the log: recovery
+        // would retry it and fail at every open (review finding 1).
+        for (key, value) in &rows {
+            let value_len = value.as_ref().map_or(0, Vec::len);
+            self.engine.check_entry_size(key.len(), value_len)?;
+        }
+        // A checkpoint between two records would start recovery inside the
+        // statement; one between the commit and the engine writes would skip
+        // rows that no flush saw (review finding 2).
+        let _gate = self.checkpoint_gate.read();
+        let txn_id = self.begin_txn(TxnMode::ReadWrite)?;
+        for (key, value) in &rows {
+            let prev_lsn = txn_mgr.last_lsn(txn_id)?;
+            let mut record = match value {
+                Some(value) => {
+                    LogRecord::txn_put(txn_id.0, prev_lsn, key.clone(), value.clone(), None)
+                }
+                None => LogRecord::txn_delete(txn_id.0, prev_lsn, key.clone(), None),
+            };
+            let lsn = match wal.append(&mut record) {
+                Ok(lsn) => lsn,
+                Err(error) => {
+                    self.txn_abort(txn_id)?;
+                    return Err(error);
+                }
+            };
+            txn_mgr.update_last_lsn(txn_id, lsn)?;
+        }
+        self.commit_txn(txn_id)?;
+        for (key, value) in &rows {
+            match value {
+                Some(value) => self.engine.put(key, value)?,
+                None => self.engine.delete(key)?,
+            }
+        }
         Ok(())
     }
 }

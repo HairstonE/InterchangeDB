@@ -164,7 +164,7 @@ impl StorageEngine for BTreeEngine {
         self.tree().get(key)
     }
 
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+    fn check_entry_size(&self, key_len: usize, value_len: usize) -> Result<()> {
         // Q-16: reject single entries that won't fit in a leaf page.
         // Leaf budget = PAGE_SIZE − LEAF_HEADER_SIZE (33) − tombstone area
         // (MAX_TOMBSTONES × 2 = 16) − per-entry length prefixes (key_len:u16
@@ -176,9 +176,15 @@ impl StorageEngine for BTreeEngine {
             - crate::engines::btree::node::LEAF_HEADER_SIZE
             - crate::engines::btree::node::MAX_TOMBSTONES * 2
             - 4;
-        if key.len() + value.len() > LEAF_BUDGET {
-            return Err(crate::common::Error::ValueTooLarge(value.len()));
+        // Saturating: a huge length is a refusal, not an overflow.
+        if key_len.saturating_add(value_len) > LEAF_BUDGET {
+            return Err(crate::common::Error::ValueTooLarge(value_len));
         }
+        Ok(())
+    }
+
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.check_entry_size(key.len(), value.len())?;
         let tree = self.tree();
         let inserted = tree.insert(key, value)?;
 

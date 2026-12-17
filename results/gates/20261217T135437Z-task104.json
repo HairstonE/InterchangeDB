@@ -1,0 +1,200 @@
+{
+  "task": 104,
+  "message": "Q-56: catalog changes go through the log in one transaction per statement",
+  "parent": "d1dba54ecd7b576922f24fd714eb66880c3242ba",
+  "tier": "code",
+  "changed_paths": [
+    "README.md",
+    "crates/idb-core/src/storage/engine/mod.rs",
+    "crates/idb-sql/src/catalog/manager.rs",
+    "crates/idb-sql/src/catalog/mod.rs",
+    "crates/idb-sql/src/sql/optimizer/stats.rs",
+    "crates/idb-storage/src/engines/btree/engine.rs",
+    "src/database.rs",
+    "src/session.rs",
+    "teeth/guards.tsv",
+    "teeth/patches/Q-56.patch",
+    "tests/it/ddl_durability_test.rs",
+    "tests/it/main.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 66.3,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.3,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 38.2,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1682.4,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1299.9,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "pass",
+      "seconds": 522.3,
+      "command": "cargo test --release --features shuttle --test it shuttle -j 2"
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1646.3,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-40; teeth/run.sh Q-37; teeth/run.sh Q-42; teeth/run.sh Q-36; teeth/run.sh Q-66; teeth/run.sh Q-76; teeth/run.sh Q-63; teeth/run.sh T-4; teeth/run.sh Q-56"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 5257.8,
+  "started_at": "2026-12-17T13:54:37Z",
+  "finished_at": "2026-12-17T15:22:15Z",
+  "diff_stat": {
+    "files": 12,
+    "insertions": 1169,
+    "deletions": 93
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-17T06:56:02+00:00",
+      "to": "2026-12-17T15:22:15+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 122,
+          "output": 52721,
+          "cache_write_5m": 0,
+          "cache_write_1h": 267609,
+          "cache_read": 7782167,
+          "responses": 51,
+          "usd": 7.9479934000000005
+        },
+        "claude-sonnet-5-5": {
+          "input": 242,
+          "output": 100901,
+          "cache_write_5m": 387039,
+          "cache_write_1h": 0,
+          "cache_read": 11695552,
+          "responses": 117,
+          "usd": 3.1466467000000002
+        },
+        "claude-opus-5-5": {
+          "input": 522,
+          "output": 187030,
+          "cache_write_5m": 555526,
+          "cache_write_1h": 0,
+          "cache_read": 54484721,
+          "responses": 257,
+          "usd": 17.417262200000003
+        }
+      },
+      "usd": 28.511902300000003
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 24,
+          "output": 6872,
+          "cache_write_5m": 67564,
+          "cache_write_1h": 0,
+          "cache_read": 606561,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.5966682
+        }
+      },
+      "usd": 0.5966682,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 29.108570500000003,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/catalog/manager.rs",
+        "line": 663,
+        "summary": "create_index_filled now runs the CREATE INDEX backfill while holding ddl_mutex, so a long backfill blocks every other DDL statement (CREATE/DROP TABLE, views, other CREATE INDEX) of all sessions until it ends.",
+        "failure_scenario": "Session A runs CREATE INDEX on a table with millions of rows; for the whole backfill, session B's CREATE TABLE waits on ddl_mutex. Before the diff the mutex was released before the backfill. The result is correct; only availability suffers."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-core/src/storage/engine/mod.rs",
+        "line": 125,
+        "summary": "Only the B+Tree implements check_entry_size; the LSM engine uses the default (no limit), so an LSM-side size refusal of a catalog row after the durable commit would not be caught before logging (the task lists this as not verified).",
+        "failure_scenario": "On LSM, a catalog row larger than an LSM limit (for example over 65535 bytes) would be logged and committed, then refused by engine.put; recovery would retry it at every open. Whether LSM refuses such rows was not verified; this is a gap the task already states, not something the diff adds."
+      }
+    ],
+    "droid_file": "results/droid/20261217T135438Z-task104-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.7993602000000001,
+    "input_tokens": 24,
+    "output_tokens": 6872
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      104
+    ],
+    "tested_tree": "ad6a6dd91b628b7f57b2c9973e918cefa553b101",
+    "position": 1
+  }
+}

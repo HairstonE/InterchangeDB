@@ -267,11 +267,9 @@ pub fn analyze_table<CatE: StorageEngine, E: StorageEngine>(
         }
     }
 
-    // Persist table-level row count.
-    catalog.put_table_stats(table_id, &TableStats { row_count })?;
-
-    // Persist per-column NDV + null count + histogram (when applicable).
+    // Per-column NDV + null count + histogram (when applicable).
     const NUM_BUCKETS: usize = 16;
+    let mut column_stats = Vec::with_capacity(schema.columns.len());
     for (col_idx, col_def) in schema.columns.iter().enumerate() {
         let ndv = distinct[col_idx].len() as i64;
         let null_count = null_counts[col_idx];
@@ -284,21 +282,20 @@ pub fn analyze_table<CatE: StorageEngine, E: StorageEngine>(
             }
             _ => (HISTOGRAM_KIND_NONE, Vec::new()),
         };
-        catalog.put_column_stats(
-            table_id,
-            col_idx as u32,
-            &ColumnStats {
-                ndv,
-                null_count,
-                histogram_kind,
-                histogram_blob,
-            },
-        )?;
+        column_stats.push(ColumnStats {
+            ndv,
+            null_count,
+            histogram_kind,
+            histogram_blob,
+        });
     }
 
-    // Flush the writes so they survive a crash before the next
-    // ANALYZE/use. Catalog writes don't go through WAL.
-    catalog.engine().flush()?;
+    // Q-56: the table row and every column row as one unit. A logged catalog
+    // makes them durable; an unlogged one is flushed, as before.
+    catalog.put_stats(table_id, &TableStats { row_count }, &column_stats)?;
+    if !catalog.is_logged() {
+        catalog.engine().flush()?;
+    }
     Ok(())
 }
 

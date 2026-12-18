@@ -1,0 +1,87 @@
+{
+  "task": 292,
+  "message": "DB-72: first valid DOOMbench score",
+  "parent": "0fd24915f7ba0ba9110db1dc67785a8edd13afe2",
+  "tier": "docs",
+  "changed_paths": [
+    "docs/doombench-results.md"
+  ],
+  "gates": [],
+  "seconds_total": 0.0,
+  "started_at": "2026-12-18T05:18:34Z",
+  "finished_at": "2026-12-18T05:18:34Z",
+  "diff_stat": {
+    "files": 1,
+    "insertions": 100,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-17T22:41:24+00:00",
+      "to": "2026-12-18T05:18:34+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 104,
+          "output": 25658,
+          "cache_write_5m": 0,
+          "cache_write_1h": 313764,
+          "cache_read": 4561936,
+          "responses": 43,
+          "usd": 6.9597632
+        },
+        "claude-opus-5-5": {
+          "input": 278,
+          "output": 60260,
+          "cache_write_5m": 166169,
+          "cache_write_1h": 0,
+          "cache_read": 34790277,
+          "responses": 139,
+          "usd": 8.9952124
+        },
+        "claude-sonnet-5-5": {
+          "input": 260,
+          "output": 60845,
+          "cache_write_5m": 168011,
+          "cache_write_1h": 0,
+          "cache_read": 24521331,
+          "responses": 127,
+          "usd": 3.4811306
+        }
+      },
+      "usd": 19.4361062
+    },
+    "droid": {
+      "runs": 4,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 44,
+          "output": 15534,
+          "cache_write_5m": 101918,
+          "cache_write_1h": 0,
+          "cache_read": 469660,
+          "runs": 4,
+          "factory_credits": 0,
+          "usd": 0.914378
+        }
+      },
+      "usd": 0.914378,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 20.3504842,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      292
+    ],
+    "tested_tree": "2c03801e09a9ce8da9545c2f38a299a2fdf4e4c7",
+    "position": 1
+  }
+}

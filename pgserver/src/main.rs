@@ -90,16 +90,6 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    println!(
-        "idb-pgserver listening on {} (preset {}, sync {}, up to {} connections)",
-        server.local_addr().expect("bound socket has an address"),
-        arguments.preset,
-        match arguments.sync {
-            SyncMode::NoSync => "none",
-            SyncMode::Durable => "durable",
-        },
-        arguments.connections_max
-    );
     // Either signal ends `run`. Returning from main then drops the runtime,
     // which drops every open connection task (and its database handle), so
     // the last `Arc` to the scratch directory goes and the directory is
@@ -115,6 +105,18 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The handlers are installed before the "listening" line, because a
+    // caller may send a signal as soon as it reads that line.
+    println!(
+        "idb-pgserver listening on {} (preset {}, sync {}, up to {} connections)",
+        server.local_addr().expect("bound socket has an address"),
+        arguments.preset,
+        match arguments.sync {
+            SyncMode::NoSync => "none",
+            SyncMode::Durable => "durable",
+        },
+        arguments.connections_max
+    );
     tokio::select! {
         never = server.run() => match never {},
         _ = terminate.recv() => {}

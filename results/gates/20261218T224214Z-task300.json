@@ -1,0 +1,163 @@
+{
+  "task": 300,
+  "message": "DB-76: base table scans in a recursive step are read once per statement",
+  "parent": "559b87956ac21ee4cc0bb5b962c7382e3273277e",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/mod.rs",
+    "crates/idb-sql/src/execution/model.rs",
+    "crates/idb-sql/src/execution/operators/recursive_union.rs",
+    "crates/idb-sql/src/execution/operators/seq_scan.rs",
+    "src/session.rs",
+    "tests/it/kept_scans_test.rs",
+    "tests/it/main.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 37.6,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 50.0,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 591.2,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p idb-txn -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "idb-txn",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 633.5,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p idb-txn -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "idb-txn",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "pass",
+      "seconds": 415.9,
+      "command": "cargo test --release --features shuttle --test it shuttle -j 2"
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1043.2,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4; teeth/run.sh T-4b; teeth/run.sh Q-56"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 2774.7,
+  "started_at": "2026-12-18T22:42:14Z",
+  "finished_at": "2026-12-18T23:31:44Z",
+  "diff_stat": {
+    "files": 8,
+    "insertions": 384,
+    "deletions": 14
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-18T23:31:44+00:00",
+      "to": "2026-12-18T23:31:44+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {},
+      "usd": 0.0
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.0,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [],
+    "droid_file": "results/droid/20261218T224525Z-task300-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.34159259999999997,
+    "input_tokens": 14,
+    "output_tokens": 3712
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      302,
+      300
+    ],
+    "tested_tree": "d99c9f531ed9eced0815efd9ace2818f0eb71094",
+    "position": 2
+  }
+}

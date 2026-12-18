@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
-use crate::execution::build::TableSource;
-use crate::execution::{Executor, KeptHashTable, Tuple};
+use crate::execution::build::{TableSource, MAX_STORED_DERIVED_ROWS};
+use crate::execution::{Executor, KeptHashTable, KeptScans, Tuple};
 use crate::table::IndexHandle;
 
 /// Most rows one round may hold in memory (the work table): 2^20.
@@ -229,14 +229,24 @@ pub(crate) struct StepSource<'a> {
     parent: &'a dyn TableSource,
     tables: RefCell<HashMap<String, Resolved>>,
     slot: WorkSlot,
+    /// Handed on to the `ReplaySource`, so the trial build's scans are the
+    /// rounds' first.
+    kept_scans: Option<KeptScans>,
 }
 
 impl<'a> StepSource<'a> {
     pub(crate) fn new(parent: &'a dyn TableSource) -> Self {
+        // NOTE (DB-76): only a read-only execution keeps scans, and only
+        // when its switch is on: the parent has a store exactly then.
+        let kept_scans = parent
+            .derived_store()
+            .filter(|store| store.keeps_base_scans())
+            .map(|_| KeptScans::new(MAX_STORED_DERIVED_ROWS));
         Self {
             parent,
             tables: RefCell::new(HashMap::new()),
             slot: WorkSlot::default(),
+            kept_scans,
         }
     }
 
@@ -249,6 +259,7 @@ impl<'a> StepSource<'a> {
             tables: self.tables.into_inner(),
             slot: self.slot,
             hash_tables: Mutex::default(),
+            kept_scans: self.kept_scans,
         }
     }
 }
@@ -265,6 +276,10 @@ impl TableSource for StepSource<'_> {
     fn work_slot(&self) -> Result<WorkSlot> {
         Ok(self.slot.clone())
     }
+
+    fn kept_scans(&self) -> Option<&KeptScans> {
+        self.kept_scans.as_ref()
+    }
 }
 
 /// The tables the trial build resolved, for the rounds.
@@ -274,6 +289,11 @@ pub(crate) struct ReplaySource {
     /// The semi and anti joins' hash tables (DB-60), one per distinct join of
     /// the step, so the map is bounded by the step's plan.
     hash_tables: Mutex<HashMap<String, KeptHashTable>>,
+    /// The base tables the step scans, kept across rounds (DB-76). A step's
+    /// `SeqScan` reads no work table and takes no parameter, so a round's
+    /// scan returns what the first one did: the statement has one snapshot
+    /// and, being read-only, writes nothing.
+    kept_scans: Option<KeptScans>,
 }
 
 impl TableSource for ReplaySource {
@@ -287,6 +307,10 @@ impl TableSource for ReplaySource {
 
     fn work_slot(&self) -> Result<WorkSlot> {
         Ok(self.slot.clone())
+    }
+
+    fn kept_scans(&self) -> Option<&KeptScans> {
+        self.kept_scans.as_ref()
     }
 
     fn kept_hash_table(&self, key: &str) -> Option<KeptHashTable> {

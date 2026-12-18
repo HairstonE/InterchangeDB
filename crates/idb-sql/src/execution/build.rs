@@ -21,9 +21,9 @@ use crate::execution::operators::derived_scan::SharedChild;
 use crate::execution::operators::recursive_union::{StepSource, WorkSlot};
 use crate::execution::{
     AggregateFn, Compute, Delete, DerivedScan, Executor, Filter, HashAggregate, HashJoin,
-    IndexNestedLoopJoin, IndexScan, Insert, JoinPredicate, KeptHashTable, KeyFn, Limit, MergeJoin,
-    NestedLoopJoin, OneRow, PkLookup, Projection, RecursiveUnion, SeqScan, SetExpr, Sort, SortDir,
-    Tuple, Update, WorkTableScan,
+    IndexNestedLoopJoin, IndexScan, Insert, JoinPredicate, KeptHashTable, KeptScans, KeyFn, Limit,
+    MergeJoin, NestedLoopJoin, OneRow, PkLookup, Projection, RecursiveUnion, SeqScan, SetExpr,
+    Sort, SortDir, Tuple, Update, WorkTableScan,
 };
 use crate::layout::RowLayout;
 use crate::sql::ir::expr::{
@@ -64,6 +64,13 @@ pub(crate) trait TableSource {
     /// have one: there the step is rebuilt every round, while the join's
     /// inner table cannot change within the statement.
     fn kept_hash_table(&self, _key: &str) -> Option<KeptHashTable> {
+        None
+    }
+
+    /// Where a recursive step keeps the rows of its base table scans for the
+    /// rest of the statement (DB-76); `None` where a scan reads its table
+    /// each time it is built.
+    fn kept_scans(&self) -> Option<&KeptScans> {
         None
     }
 
@@ -145,6 +152,9 @@ struct StoreState {
     rows: HashMap<Vec<u8>, Arc<Vec<Tuple>>>,
     /// The rows in `rows`, at most `MAX_STORED_DERIVED_ROWS`.
     stored_row_count: usize,
+    /// Whether the recursive steps of the statement keep their base table
+    /// scans (DB-76).
+    keep_base_scans: bool,
     /// The id of each derived plan's key that a larger plan's key holds in
     /// its place (DB-69). Equal keys get one id for the whole statement.
     interned: HashMap<Vec<u8>, u32>,
@@ -171,6 +181,10 @@ pub struct DerivedStore {
 }
 
 impl DerivedStore {
+    pub(crate) fn keeps_base_scans(&self) -> bool {
+        self.state.lock().keep_base_scans
+    }
+
     /// Mark `key` built; true for its first use only.
     fn first_build(&self, key: &[u8]) -> bool {
         self.state.lock().built.insert(key.to_vec())
@@ -281,11 +295,14 @@ pub(crate) struct SharingSource<'a> {
 impl<'a> SharingSource<'a> {
     /// A source for the execution of `plan`: its derived tables' keys and
     /// use counts are computed here, once (DB-69).
-    pub(crate) fn new(parent: &'a dyn TableSource, plan: &PhysOp) -> Self {
+    pub(crate) fn new(parent: &'a dyn TableSource, plan: &PhysOp, keep_base_scans: bool) -> Self {
         let source = Self {
             parent,
             store: Arc::new(DerivedStore {
-                state: Mutex::new(StoreState::default()),
+                state: Mutex::new(StoreState {
+                    keep_base_scans,
+                    ..StoreState::default()
+                }),
             }),
             memo: KeyMemo::default(),
         };
@@ -624,7 +641,10 @@ where
     match plan {
         PhysOp::SeqScan { table } => {
             let (tbl, _indexes) = resolve_table(table, engine, catalog)?;
-            Ok(Box::new(SeqScan::new(&*tbl)?))
+            match catalog.kept_scans() {
+                Some(kept) => Ok(Box::new(kept.scan(table, &*tbl)?)),
+                None => Ok(Box::new(SeqScan::new(&*tbl)?)),
+            }
         }
         PhysOp::IndexScan {
             table,

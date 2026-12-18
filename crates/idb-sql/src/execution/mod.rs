@@ -50,7 +50,7 @@ pub use operators::recursive_union::{
     recursive_union_executions, recursive_union_rows, RecursiveUnion, WorkTableScan,
 };
 pub use operators::row_number::RowNumber;
-pub use operators::seq_scan::SeqScan;
+pub use operators::seq_scan::{seq_scan_table_reads, KeptScans, SeqScan};
 pub use operators::sort::{Sort, SortDir};
 pub use operators::table_function::TableFunctionScan;
 pub use operators::union_all::UnionAll;

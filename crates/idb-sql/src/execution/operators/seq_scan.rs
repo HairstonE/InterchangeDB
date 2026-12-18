@@ -22,7 +22,10 @@
 //! holds the Arc, or (b) restructure `DataLayout::scan_table` to return
 //! an owned-state iterator.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::catalog::Schema;
 use crate::common::Result;
@@ -31,28 +34,107 @@ use crate::layout::DataLayout;
 use crate::storage::StorageEngine;
 use crate::table::Table;
 
+thread_local! {
+    static TABLE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a `SeqScan` on this thread has read its table from the
+/// engine (DB-76): a test reads it around a statement to count the scans a
+/// recursive step made, as opposed to the ones it answered from kept rows.
+pub fn seq_scan_table_reads() -> u64 {
+    TABLE_READS.with(|count| count.get())
+}
+
+enum Rows {
+    Owned(std::vec::IntoIter<Tuple>),
+    /// Rows kept by `KeptScans`, and the index of the next one to give.
+    Kept(Arc<Vec<Tuple>>, usize),
+}
+
 /// Volcano leaf operator: yields every row of a table in PK order.
 pub struct SeqScan {
     schema: Arc<Schema>,
-    rows: std::vec::IntoIter<Tuple>,
+    rows: Rows,
 }
 
 impl SeqScan {
     /// Construct a SeqScan over `table`. Performs the full scan and
     /// collects the rows. Cost is paid once, here.
     pub fn new<E: StorageEngine, L: DataLayout>(table: &Table<E, L>) -> Result<Self> {
+        TABLE_READS.with(|count| count.set(count.get() + 1));
         let rows = table.scan()?;
         let schema = Arc::new(table.schema().clone());
         Ok(Self {
             schema,
-            rows: rows.into_iter(),
+            rows: Rows::Owned(rows.into_iter()),
         })
+    }
+}
+
+/// The rows of the base tables a recursive step reads, kept across its rounds
+/// (DB-76). The owner vouches that the tables cannot change while it lives:
+/// one read-only statement execution. The rows of all its tables together are
+/// at most `limit`; a table that would pass it is read again by each round.
+pub struct KeptScans {
+    limit: usize,
+    state: Mutex<KeptState>,
+}
+
+#[derive(Default)]
+struct KeptState {
+    rows: HashMap<String, Arc<Vec<Tuple>>>,
+    row_count: usize,
+}
+
+impl KeptScans {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            state: Mutex::default(),
+        }
+    }
+
+    /// A `SeqScan` over `table`, which the plan names `name`: the kept rows
+    /// if an earlier call kept them, else a read of the table, kept if it fits.
+    pub fn scan<E: StorageEngine, L: DataLayout>(
+        &self,
+        name: &str,
+        table: &Table<E, L>,
+    ) -> Result<SeqScan> {
+        if let Some(rows) = self.state.lock().rows.get(name).cloned() {
+            let schema = Arc::new(table.schema().clone());
+            return Ok(SeqScan {
+                schema,
+                rows: Rows::Kept(rows, 0),
+            });
+        }
+        let mut scan = SeqScan::new(table)?;
+        let Rows::Owned(rows) = &mut scan.rows else {
+            unreachable!("a new scan owns its rows")
+        };
+        let mut state = self.state.lock();
+        if state.row_count + rows.len() > self.limit {
+            return Ok(scan);
+        }
+        state.row_count += rows.len();
+        let rows = Arc::new(std::mem::take(rows).collect::<Vec<_>>());
+        let first = state.rows.insert(name.to_string(), rows.clone());
+        assert!(first.is_none(), "a kept table was read again");
+        scan.rows = Rows::Kept(rows, 0);
+        Ok(scan)
     }
 }
 
 impl Executor for SeqScan {
     fn next(&mut self) -> Result<Option<Tuple>> {
-        Ok(self.rows.next())
+        Ok(match &mut self.rows {
+            Rows::Owned(rows) => rows.next(),
+            Rows::Kept(rows, next) => {
+                let row = rows.get(*next).cloned();
+                *next += usize::from(row.is_some());
+                row
+            }
+        })
     }
 
     fn schema(&self) -> &Schema {
@@ -158,5 +240,32 @@ mod tests {
         let op = SeqScan::new(&table).unwrap();
         assert_eq!(op.schema().name, "account");
         assert_eq!(op.schema().columns.len(), 2);
+    }
+
+    // DB-76, the bound (path 1, unit): with a limit of 3 rows, a 2-row table
+    // is kept (the second scan reads nothing), and a second table that would
+    // take the total past 3 is not (each scan of it reads again).
+    #[test]
+    fn kept_scans_stay_within_their_limit() {
+        let (small, _dir) = fresh_table();
+        small.insert(&row(1, 10)).unwrap();
+        small.insert(&row(2, 20)).unwrap();
+        let (big, _dir2) = fresh_table();
+        big.insert(&row(1, 10)).unwrap();
+        big.insert(&row(2, 20)).unwrap();
+        let kept = KeptScans::new(3);
+        let reads = seq_scan_table_reads();
+        for _ in 0..3 {
+            let mut scan = kept.scan("small", &small).unwrap();
+            assert_eq!(scan.next().unwrap(), Some(row(1, 10)));
+            assert_eq!(scan.next().unwrap(), Some(row(2, 20)));
+            assert_eq!(scan.next().unwrap(), None);
+        }
+        assert_eq!(seq_scan_table_reads() - reads, 1);
+        for _ in 0..3 {
+            let mut scan = kept.scan("big", &big).unwrap();
+            assert_eq!(scan.next().unwrap(), Some(row(1, 10)));
+        }
+        assert_eq!(seq_scan_table_reads() - reads, 4);
     }
 }

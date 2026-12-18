@@ -165,6 +165,7 @@ impl ExecModel {
         catalog: &Catalog<CatE>,
         subqueries: &[InSubquerySet],
         correlated: &[CorrelatedEvaluator],
+        keep_base_scans: bool,
     ) -> Result<(Schema, Vec<Tuple>)>
     where
         E: StorageEngine + 'static,
@@ -177,7 +178,7 @@ impl ExecModel {
             ),
             "a write plan shares no derived table"
         );
-        let source = SharingSource::new(catalog, plan);
+        let source = SharingSource::new(catalog, plan, keep_base_scans);
         match self {
             ExecModel::Volcano => execute_volcano(plan, engine, &source, subqueries, correlated),
             ExecModel::Push => {

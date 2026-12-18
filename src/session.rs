@@ -148,6 +148,10 @@ pub struct Session<E: StorageEngine + 'static> {
     /// several times with one plan (DB-62). Always on but for tests, which
     /// turn it off to compare against unshared execution.
     share_derived: bool,
+    /// Whether a recursive step keeps the rows of its base table scans
+    /// across rounds (DB-76). Always on but for tests. NOTE: it changes how
+    /// a plan is run, not how it is built, so it is not in `plan_config`.
+    keep_base_scans: bool,
     /// `planner_fingerprint` of `planner`, kept so a statement does not hash
     /// the planner's parameters at every execution (DB-70).
     planner_fingerprint: u64,
@@ -173,6 +177,7 @@ impl<E: StorageEngine + 'static> Session<E> {
             execution_model: ExecModel::default(),
             correlated_plans: Arc::new(AtomicU64::new(0)),
             share_derived: true,
+            keep_base_scans: true,
             planner_fingerprint: planner_fingerprint(&Planner::default()),
             plan_cache_enabled: true,
             scalars_baked: AtomicU64::new(0),
@@ -216,6 +221,12 @@ impl<E: StorageEngine + 'static> Session<E> {
     /// results within a statement (DB-62), so a test can compare the two.
     pub fn set_derived_sharing(&mut self, on: bool) {
         self.share_derived = on;
+    }
+
+    /// Test switch: turn off (or back on) the keeping of base table scans
+    /// across the rounds of a recursive step (DB-76).
+    pub fn set_keep_base_scans(&mut self, on: bool) {
+        self.keep_base_scans = on;
     }
 
     /// Test switch: turn off (or back on) the push of a filter on a derived
@@ -671,7 +682,14 @@ impl<E: StorageEngine + 'static> Session<E> {
         );
         let model = self.execution_model;
         if self.share_derived && !writes {
-            model.execute_read(physop, engine, &self.catalog, subqueries, correlated)
+            model.execute_read(
+                physop,
+                engine,
+                &self.catalog,
+                subqueries,
+                correlated,
+                self.keep_base_scans,
+            )
         } else {
             model.execute(physop, engine, &self.catalog, subqueries, correlated)
         }

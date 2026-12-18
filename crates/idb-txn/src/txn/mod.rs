@@ -25,6 +25,7 @@ pub mod gc;
 pub mod isolation;
 pub mod lock_manager;
 pub mod mvcc;
+pub mod snapshot_registry;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -35,6 +36,7 @@ use crate::wal::Lsn;
 use idb_core::sync::{AtomicU64, Ordering};
 use idb_core::sync::{Mutex, RwLock};
 pub use lock_manager::{LockManager, LockMode};
+use snapshot_registry::{Horizon, SnapshotGuard, SnapshotRegistry};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -273,6 +275,9 @@ pub struct TransactionManager {
     checkpoint_ts: AtomicU64,
     /// The concurrency-control protocol (isolation level). Default: SI.
     policy: Arc<dyn IsolationPolicy>,
+    /// Live snapshots, for cleanup (DB-63). Lock order: `active_txns`, then
+    /// this registry's mutex.
+    snapshots: SnapshotRegistry,
 }
 
 impl Default for TransactionManager {
@@ -301,6 +306,7 @@ impl TransactionManager {
             aborted_txns: RwLock::new(HashSet::new()),
             checkpoint_ts: AtomicU64::new(Timestamp::ZERO.0),
             policy,
+            snapshots: SnapshotRegistry::new(),
         }
     }
 
@@ -342,7 +348,9 @@ impl TransactionManager {
 
         let id = TxnId::new(self.next_txn_id.fetch_add(1, Ordering::SeqCst));
 
-        let begin_ts = self.ts_oracle.next();
+        // Read committed too: a transaction is registered by its `begin_ts`
+        // for its whole life (DB-63 owner decision 8).
+        let begin_ts = self.snapshots.register(|| Ok(self.ts_oracle.next()))?;
         let snapshot = Snapshot { read_ts: begin_ts };
 
         let txn = Transaction::new(id, mode, start_lsn, begin_ts, snapshot);
@@ -358,6 +366,7 @@ impl TransactionManager {
             .get_mut(&txn_id)
             .ok_or(Error::TxnNotActive(txn_id.0))?;
         txn.state = TxnState::Committed;
+        self.snapshots.unregister(txn.begin_ts);
         active.remove(&txn_id);
         Ok(())
     }
@@ -374,6 +383,7 @@ impl TransactionManager {
             .get_mut(&txn_id)
             .ok_or(Error::TxnNotActive(txn_id.0))?;
         txn.state = TxnState::Aborted;
+        self.snapshots.unregister(txn.begin_ts);
         self.aborted_txns.write().insert(txn_id);
         active.remove(&txn_id);
         Ok(())
@@ -420,6 +430,30 @@ impl TransactionManager {
             .values()
             .map(|txn| txn.begin_ts)
             .collect()
+    }
+
+    /// What cleanup may not pass (DB-63): the oracle peek, sampled first,
+    /// and every live snapshot.
+    pub fn horizon(&self) -> Horizon {
+        self.snapshots.horizon(|| self.ts_oracle.peek())
+    }
+
+    /// Register the snapshot of a read outside a transaction
+    /// (`AUTO_COMMIT`), for as long as the returned guard lives (DB-63 bug 3).
+    ///
+    /// The active mutex is held as `begin` holds it: `assign_commit_ts` draws
+    /// a commit timestamp and publishes it in the committed map under that
+    /// mutex, so no statement snapshot falls between the two. The policy's
+    /// auto-commit read view reads only the oracle and the checkpoint mark,
+    /// so it takes no lock here.
+    ///
+    /// NOTE: design section 1 names only the registry mutex for a statement
+    /// snapshot; section 3 relies on registration sharing the mutex that
+    /// `assign_commit_ts` holds. Taking the active mutex here meets both.
+    pub fn statement_snapshot(&self) -> Result<SnapshotGuard<'_>> {
+        let _active = self.active_txns.lock();
+        self.snapshots
+            .register_guard(|| Ok(self.policy.read_view(TxnId::AUTO_COMMIT, self)?.read_ts))
     }
 
     /// Peek at the next transaction ID without consuming it.

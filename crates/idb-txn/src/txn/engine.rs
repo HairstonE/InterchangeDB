@@ -20,7 +20,8 @@ use crate::common::{Error, Result};
 use crate::storage::{ScanIterator, StorageEngine, StorageStatus};
 use crate::txn::isolation::{VersionRef, VisibilityView};
 use crate::txn::mvcc::{self, MvccValue};
-use crate::txn::{LockMode, Timestamp, TransactionManager, TxnId, TxnMode};
+use crate::txn::snapshot_registry::SnapshotGuard;
+use crate::txn::{LockMode, Snapshot, Timestamp, TransactionManager, TxnId, TxnMode};
 use crate::wal::{LogRecord, Wal};
 
 /// One transaction's view of the storage engine.
@@ -80,6 +81,25 @@ impl<E: StorageEngine> TxnEngine<E> {
         Ok(versions)
     }
 
+    /// The read view of this handle's transaction. A read outside a
+    /// transaction also registers its snapshot (DB-63 bug 3), for as long as
+    /// the returned guard lives; a transaction is registered by `begin`.
+    fn read_view(&self) -> Result<(Snapshot, Option<SnapshotGuard<'_>>)> {
+        if self.txn_id == TxnId::AUTO_COMMIT {
+            let guard = self.txn_mgr.statement_snapshot()?;
+            let snapshot = Snapshot {
+                read_ts: guard.read_ts(),
+            };
+            Ok((snapshot, Some(guard)))
+        } else {
+            let snapshot = self
+                .txn_mgr
+                .policy()
+                .read_view(self.txn_id, &self.txn_mgr)?;
+            Ok((snapshot, None))
+        }
+    }
+
     /// Run the isolation policy's per-write check for `user_key`. Scans the
     /// key's versions and hands them to `on_write` along with the read-side
     /// view; the policy decides whether to reject (e.g. SI first-committer-wins).
@@ -121,7 +141,8 @@ impl<E: StorageEngine> StorageEngine for TxnEngine<E> {
     /// uncommitted, checkpoint watermark) is acquired once and lent via the view.
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let policy = self.txn_mgr.policy();
-        let snapshot = policy.read_view(self.txn_id, &self.txn_mgr)?;
+        // The guard holds the snapshot registered for the whole call.
+        let (snapshot, _guard) = self.read_view()?;
         let committed = self.txn_mgr.committed_txns_read();
         let known = self.txn_mgr.known_not_committed();
         let view = VisibilityView {
@@ -226,8 +247,8 @@ impl<E: StorageEngine> StorageEngine for TxnEngine<E> {
         end_bound: std::ops::Bound<Vec<u8>>,
     ) -> Box<dyn ScanIterator + '_> {
         let policy = self.txn_mgr.policy();
-        let snapshot = match policy.read_view(self.txn_id, &self.txn_mgr) {
-            Ok(s) => s,
+        let (snapshot, guard) = match self.read_view() {
+            Ok(view) => view,
             Err(e) => return Box::new(std::iter::once(Err(e))),
         };
         // Own committed/known/snapshot so the iterator can outlive this call
@@ -254,7 +275,10 @@ impl<E: StorageEngine> StorageEngine for TxnEngine<E> {
         // `policy` is borrowed from `*self`; the closure captures it plus the
         // owned snapshot/committed/known and rebuilds the (cheap, borrow-only)
         // view per call. `move` so the closure owns its captures.
+        // The closure also owns the snapshot guard, so the snapshot stays
+        // registered as long as the streaming scan lives.
         let visible = move |txn_id: TxnId, ts: Timestamp| {
+            let _registered = &guard;
             let view = VisibilityView {
                 committed: &committed,
                 known_uncommitted: &known,

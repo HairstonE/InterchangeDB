@@ -102,12 +102,6 @@ pub fn gc_collect<E: StorageEngine>(
             stats.keys_processed += 1;
         }
 
-        // Above watermark — always keep (could be visible to active snapshots).
-        if version_ts >= low_water_mark {
-            continue;
-        }
-
-        // Below watermark. Determine if this version is committed.
         let mvcc_val = match decode_mvcc_value(encoded_value) {
             Ok(v) => v,
             Err(_) => continue,
@@ -118,18 +112,41 @@ pub fn gc_collect<E: StorageEngine>(
             MvccValue::Tombstone { txn_id } => *txn_id,
         };
 
-        // Pre-checkpoint heuristic ("assume committed") is overridden by
-        // definitive evidence the writer aborted or never committed.
-        let is_committed = !non_committed.contains(&version_txn_id)
-            && (committed_txns.contains_key(&version_txn_id) || version_ts <= checkpoint_ts);
+        // DB-63 bug 1: a reader sees a version by its writer's COMMIT
+        // timestamp, which is above the write timestamp in the key. So the
+        // watermark is compared with the commit timestamp. The pre-checkpoint
+        // heuristic ("assume committed", commit = write timestamp) is
+        // overridden by definitive evidence the writer aborted or never
+        // committed, as in `mvcc::is_visible`.
+        let commit_ts = if non_committed.contains(&version_txn_id) {
+            None
+        } else {
+            match committed_txns.get(&version_txn_id) {
+                Some(commit_ts) => Some(*commit_ts),
+                None if version_ts <= checkpoint_ts => Some(version_ts),
+                None => None,
+            }
+        };
 
-        // Uncommitted/aborted version below watermark — always remove.
-        if !is_committed {
+        let Some(commit_ts) = commit_ts else {
+            // Not committed. At or above the watermark the writer may still
+            // be running: keep. Below it the writer aborted or never
+            // committed (a running writer's begin is registered, so its
+            // writes are above the watermark): remove.
+            if version_ts >= low_water_mark {
+                continue;
+            }
             keys_to_delete.push(encoded_key.clone());
             match &mvcc_val {
                 MvccValue::Tombstone { .. } => stats.tombstones_removed += 1,
                 _ => stats.versions_removed += 1,
             }
+            continue;
+        };
+
+        // Committed at or above the watermark — keep (a live snapshot or a
+        // later one may read it).
+        if commit_ts >= low_water_mark {
             continue;
         }
 

@@ -80,3 +80,55 @@ pub fn apply<E: StorageEngine>(engine: &E, ops: &[Op]) {
 pub fn snapshot<E: StorageEngine>(engine: &E) -> Vec<(Vec<u8>, Vec<u8>)> {
     engine.scan(..).map(|r| r.unwrap()).collect()
 }
+
+/// One step of a transactional op stream (DB-63, verification path 4). A
+/// `slot` names one of a few transactions that are open at the same time.
+/// Every generated stream is valid: an op on an empty slot, a `Begin` on an
+/// open one, or a write that would wait on another slot's lock is a no-op
+/// for both the database and the model that checks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxnOp {
+    Begin(usize),
+    Put(usize, Vec<u8>, Vec<u8>),
+    Delete(usize, Vec<u8>),
+    Commit(usize),
+    Abort(usize),
+    /// A single-statement write outside any slot (begin, put, commit).
+    AutoPut(Vec<u8>, Vec<u8>),
+    /// A point read in the slot's transaction; outside a transaction when
+    /// the slot is empty.
+    Read(usize, Vec<u8>),
+    /// A full streaming scan in the slot's transaction (outside a transaction
+    /// when the slot is empty). After this many rows, every key is written
+    /// twice outside any slot and cleanup runs; then the scan finishes.
+    ScanWithCleanup(usize, usize),
+    /// Cleanup (`Database::gc`).
+    Cleanup,
+}
+
+/// A proptest strategy for [`TxnOp`] streams up to `max_len` ops over
+/// `key_space` keys and `slots` transaction slots. Key `i` is `i + 1` bytes
+/// long, so every key sits in its own length bucket of the version key space,
+/// and a streaming scan opens a fresh engine scan per key.
+pub fn txn_op_strategy(
+    max_len: usize,
+    key_space: usize,
+    slots: usize,
+) -> impl Strategy<Value = Vec<TxnOp>> {
+    let key = (0..key_space).prop_map(|k| vec![b'k'; k + 1]);
+    let value = any::<u8>().prop_map(|v| format!("v{v}").into_bytes());
+    let slot = 0..slots;
+    let op = prop_oneof![
+        2 => slot.clone().prop_map(TxnOp::Begin),
+        4 => (slot.clone(), key.clone(), value.clone())
+            .prop_map(|(s, k, v)| TxnOp::Put(s, k, v)),
+        1 => (slot.clone(), key.clone()).prop_map(|(s, k)| TxnOp::Delete(s, k)),
+        2 => slot.clone().prop_map(TxnOp::Commit),
+        1 => slot.clone().prop_map(TxnOp::Abort),
+        2 => (key.clone(), value).prop_map(|(k, v)| TxnOp::AutoPut(k, v)),
+        3 => (slot.clone(), key).prop_map(|(s, k)| TxnOp::Read(s, k)),
+        1 => (slot, 0..key_space).prop_map(|(s, n)| TxnOp::ScanWithCleanup(s, n)),
+        2 => Just(TxnOp::Cleanup),
+    ];
+    prop::collection::vec(op, 0..max_len)
+}

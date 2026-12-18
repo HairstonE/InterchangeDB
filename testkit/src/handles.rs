@@ -31,4 +31,11 @@ impl<T> Built<T> {
     pub fn get_mut(&mut self) -> &mut T {
         &mut self.item
     }
+
+    /// The subject and its backing directory, for a caller that must own the
+    /// subject (`Database<E>` takes its engine by value). The caller keeps the
+    /// directory alive as long as the subject.
+    pub fn into_parts(self) -> (T, Option<TempDir>) {
+        (self.item, self._dir)
+    }
 }

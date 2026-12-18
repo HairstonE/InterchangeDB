@@ -1,0 +1,219 @@
+{
+  "task": 294,
+  "message": "DB-63: snapshot registry and three cleanup bug fixes",
+  "parent": "0757b1c157bd726a9f58f9c4d2048624242c6e47",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-txn/src/txn/engine.rs",
+    "crates/idb-txn/src/txn/gc.rs",
+    "crates/idb-txn/src/txn/mod.rs",
+    "crates/idb-txn/src/txn/snapshot_registry.rs",
+    "src/database.rs",
+    "testkit/src/handles.rs",
+    "testkit/src/workload.rs",
+    "tests/it/gc_registry_shuttle.rs",
+    "tests/it/gc_snapshot_test.rs",
+    "tests/it/main.rs",
+    "tests/proptest-regressions/gc_snapshot_test.txt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 71.7,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 36.2,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1164.9,
+      "command": "cargo test -p idb-pgserver -p idb-txn -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-sql, idb-storage, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-txn",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-sql",
+          "idb-storage",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1040.9,
+      "command": "cargo test -p idb-pgserver -p idb-txn -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-sql, idb-storage, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-txn",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-sql",
+          "idb-storage",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "pass",
+      "seconds": 665.0,
+      "command": "cargo test --release --features shuttle --test it shuttle -j 2"
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1864.0,
+      "command": "teeth/run.sh Q-63; teeth/run.sh T-4; teeth/run.sh T-4b; teeth/run.sh Q-56"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 4844.8,
+  "started_at": "2026-12-18T10:37:33Z",
+  "finished_at": "2026-12-18T11:58:18Z",
+  "diff_stat": {
+    "files": 11,
+    "insertions": 961,
+    "deletions": 23
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-18T07:56:53+00:00",
+      "to": "2026-12-18T11:58:18+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 46,
+          "output": 19600,
+          "cache_write_5m": 0,
+          "cache_write_1h": 471731,
+          "cache_read": 2565127,
+          "responses": 18,
+          "usd": 8.8450894
+        },
+        "claude-opus-5-5": {
+          "input": 708,
+          "output": 293926,
+          "cache_write_5m": 844711,
+          "cache_write_1h": 0,
+          "cache_read": 73995005,
+          "responses": 350,
+          "usd": 24.903908
+        },
+        "claude-sonnet-5-5": {
+          "input": 18,
+          "output": 12708,
+          "cache_write_5m": 96039,
+          "cache_write_1h": 0,
+          "cache_read": 583289,
+          "responses": 9,
+          "usd": 0.42554240000000004
+        }
+      },
+      "usd": 34.1745398
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 16,
+          "output": 7196,
+          "cache_write_5m": 45852,
+          "cache_write_1h": 0,
+          "cache_read": 290781,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.4314002
+        }
+      },
+      "usd": 0.4314002,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 34.60594,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "src/database.rs",
+        "line": 421,
+        "summary": "The checkpoint bound for pruning the committed map still uses the oldest entry in the active-transaction list. A read outside a transaction (AUTO_COMMIT) is now registered, but that bound does not consider it, so a long-running auto-commit scan can still have commit entries pruned underneath it.",
+        "failure_scenario": "1. An auto-commit streaming scan starts with read_ts R = peek, and its iterator stays alive. 2. Writer T has begin_ts B < R. T commits after the scan's snapshot, at commit_ts C > R. 3. A checkpoint raises checkpoint_ts to at least C. No transactions are active, so the prune bound is checkpoint_ts, and T's committed-map entry (C \u2264 bound) is pruned. 4. The scan reaches T's key. `is_visible` falls back to the assumed-committed rule (commit = B \u2264 R) and returns T's version, which was committed after the scan's snapshot. The task lists this as a known deviation, and the code before the diff fails the same way, so this is an old defect."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-txn/src/txn/gc.rs",
+        "line": 49,
+        "summary": "`gc_status` still builds its watermark and active-snapshot count from the active-transaction list, so it underreports cleanup's real horizon while auto-commit reads hold snapshots. The task acknowledges this; it affects observability only.",
+        "failure_scenario": "While a long auto-commit scan is running and no transaction is open, `gc_status().low_water_mark` reports the oracle peek. `Database::gc` actually uses the scan's older registered read_ts, so monitoring shows a watermark further ahead than the one cleanup applies. No data is affected."
+      }
+    ],
+    "droid_file": "results/droid/20261218T103733Z-task294-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.5689562,
+    "input_tokens": 16,
+    "output_tokens": 7196
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      294
+    ],
+    "tested_tree": "53fbdae7eca13a2128be22c79a9409d2b1e853e8",
+    "position": 1
+  }
+}

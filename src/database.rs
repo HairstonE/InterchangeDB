@@ -429,12 +429,10 @@ impl<E: StorageEngine> Database<E> {
     pub fn gc(&self) -> Result<GcStats> {
         let txn_mgr = self.txn_manager.as_ref().ok_or(Error::TxnNotSupported)?;
 
-        let active_timestamps = txn_mgr.active_read_timestamps();
-        let low_water_mark = active_timestamps
-            .iter()
-            .min()
-            .copied()
-            .unwrap_or(txn_mgr.ts_oracle_peek());
+        // DB-63 bug 2: the horizon reads the oracle peek before the live
+        // snapshots, so a snapshot taken between the two reads is at or above
+        // the peek (the old order read the active list first).
+        let low_water_mark = txn_mgr.horizon().low_water_mark();
 
         let committed = txn_mgr.committed_txns();
         let checkpoint_ts = txn_mgr.checkpoint_ts();

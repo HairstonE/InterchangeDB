@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-18T10:37:33Z",
+  "finished_at": "2026-12-18T10:38:44Z",
+  "model": "claude-opus-5-5",
+  "task": 294,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 69765,
+    "stop_reason": "end_turn",
+    "session_id": "47458317-dcfd-49dc-ac16-61254937c1ab",
+    "total_cost_usd": 0.5689562,
+    "usage": {
+      "input_tokens": 16,
+      "cache_creation_input_tokens": 45852,
+      "cache_read_input_tokens": 290781,
+      "output_tokens": 7196,
+      "output_tokens_details": {
+        "thinking_tokens": 5058
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 45852,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 2543,
+          "cache_read_input_tokens": 48652,
+          "cache_creation_input_tokens": 510,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 510
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 16,
+        "outputTokens": 7196,
+        "cacheReadInputTokens": 290781,
+        "cacheCreationInputTokens": 45852,
+        "webSearchRequests": 0,
+        "costUSD": 0.5689562,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 5058,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 45852,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 12,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"note\", \"file\": \"src/database.rs\", \"line\": 421, \"summary\": \"The checkpoint bound for pruning the committed map still uses the oldest entry in the active-transaction list. A read outside a transaction (AUTO_COMMIT) is now registered, but that bound does not consider it, so a long-running auto-commit scan can still have commit entries pruned underneath it.\", \"failure_scenario\": \"1. An auto-commit streaming scan starts with read_ts R = peek, and its iterator stays alive. 2. Writer T has begin_ts B < R. T commits after the scan's snapshot, at commit_ts C > R. 3. A checkpoint raises checkpoint_ts to at least C. No transactions are active, so the prune bound is checkpoint_ts, and T's committed-map entry (C \u2264 bound) is pruned. 4. The scan reaches T's key. `is_visible` falls back to the assumed-committed rule (commit = B \u2264 R) and returns T's version, which was committed after the scan's snapshot. The task lists this as a known deviation, and the code before the diff fails the same way, so this is an old defect.\"}, {\"severity\": \"note\", \"file\": \"crates/idb-txn/src/txn/gc.rs\", \"line\": 49, \"summary\": \"`gc_status` still builds its watermark and active-snapshot count from the active-transaction list, so it underreports cleanup's real horizon while auto-commit reads hold snapshots. The task acknowledges this; it affects observability only.\", \"failure_scenario\": \"While a long auto-commit scan is running and no transaction is open, `gc_status().low_water_mark` reports the oracle peek. `Database::gc` actually uses the scan's older registered read_ts, so monitoring shows a watermark further ahead than the one cleanup applies. No data is affected.\"}]}",
+    "ttft_ms": 6027,
+    "type": "result",
+    "duration_ms": 70050,
+    "uuid": "af6416d6-5d60-40c6-a6af-bd78d1e28bbf",
+    "ttft_stream_ms": 716,
+    "time_to_request_ms": 146,
+    "first_content_frame_ms": 716,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

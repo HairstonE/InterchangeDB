@@ -73,6 +73,13 @@ pub(crate) trait TableSource {
     fn derived_store(&self) -> Option<Arc<DerivedStore>> {
         None
     }
+
+    /// The key under which the derived plan `subplan` (the body of a
+    /// `DerivedScan` of the plan being built) is shared, or `None` when each
+    /// use runs it. Only a source with a store gives one (DB-69).
+    fn shared_plan_key(&self, _subplan: &PhysOp) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 impl<CatE: StorageEngine> TableSource for Catalog<CatE> {
@@ -138,12 +145,21 @@ struct StoreState {
     rows: HashMap<Vec<u8>, Arc<Vec<Tuple>>>,
     /// The rows in `rows`, at most `MAX_STORED_DERIVED_ROWS`.
     stored_row_count: usize,
+    /// The id of each derived plan's key that a larger plan's key holds in
+    /// its place (DB-69). Equal keys get one id for the whole statement.
+    interned: HashMap<Vec<u8>, u32>,
+    /// How many `DerivedScan`s of the statement's plan have each key. A key
+    /// of one use is not shared: nothing would read its rows again.
+    uses: HashMap<Vec<u8>, usize>,
 }
 
 /// The results of the derived tables of one statement execution (DB-62).
-/// A derived plan's key is its bincode encoding: `PhysOp` round-trips
-/// through serde exactly (floats by their bits, text by its bytes), so two
-/// plans with equal keys are equal plans, every literal included.
+/// A derived plan's key is the bincode encoding of its plan, in which each
+/// derived table nested in it stands as a placeholder that holds the id of
+/// that table's own key (DB-69). `PhysOp` round-trips through serde exactly
+/// (floats by their bits, text by its bytes), and ids are equal only for
+/// equal keys, so by induction on the nesting two plans with equal keys are
+/// equal plans, every literal included.
 ///
 /// It is also the table source of a use built late: such a use has the plan
 /// of a use built earlier, whose build resolved its tables through
@@ -178,17 +194,79 @@ impl DerivedStore {
     }
 }
 
-impl TableSource for Arc<DerivedStore> {
+/// The keys of the derived plans of one plan value, by the address of each
+/// `DerivedScan`'s subplan. An address stands for its node only while the
+/// plan lives, so each plan value has its own memo.
+#[derive(Default)]
+struct KeyMemo(Mutex<HashMap<usize, Option<Vec<u8>>>>);
+
+impl DerivedStore {
+    /// Compute the keys of every derived plan in `plan` (a `DerivedScan`'s
+    /// subplan, or a whole plan) into `memo`, each node once. `count` adds
+    /// the uses to the store's count.
+    fn analyze(&self, plan: &PhysOp, memo: &KeyMemo, count: bool) {
+        let mut state = self.state.lock();
+        let StoreState { interned, uses, .. } = &mut *state;
+        let mut analysis = ShareAnalysis {
+            interned,
+            memo: memo.0.lock(),
+            uses: count.then_some(uses),
+        };
+        let mut work = plan.clone();
+        analysis.walk(plan, &mut work);
+    }
+
+    /// The key of the derived plan `subplan`, for a use to share, or `None`
+    /// when it must run at each use or is the only use.
+    fn plan_key(&self, subplan: &PhysOp, memo: &KeyMemo) -> Option<Vec<u8>> {
+        let address = subplan as *const PhysOp as usize;
+        if !memo.0.lock().contains_key(&address) {
+            // A plan not seen up front (the body of a derived plan built
+            // late): its keys are computed now, without counting uses.
+            let mut state = self.state.lock();
+            let mut analysis = ShareAnalysis {
+                interned: &mut state.interned,
+                memo: memo.0.lock(),
+                uses: None,
+            };
+            let mut work = subplan.clone();
+            analysis.walk(subplan, &mut work);
+            analysis.record(subplan, &work);
+        }
+        let key = memo.0.lock().get(&address).cloned().flatten()?;
+        (self.state.lock().uses.get(&key) != Some(&1)).then_some(key)
+    }
+}
+
+/// The table source of a derived plan built late: resolves through the
+/// store's record of the tables, and has its own key memo, because the plan
+/// it builds is a copy.
+struct LateSource {
+    store: Arc<DerivedStore>,
+    memo: KeyMemo,
+}
+
+impl TableSource for LateSource {
     fn resolve(&self, name: &str) -> Result<TableFacts> {
-        self.state.lock().tables.get(name).cloned().ok_or_else(|| {
-            Error::Internal(format!(
-                "a shared derived plan reads table '{name}' that no earlier build did"
-            ))
-        })
+        self.store
+            .state
+            .lock()
+            .tables
+            .get(name)
+            .cloned()
+            .ok_or_else(|| {
+                Error::Internal(format!(
+                    "a shared derived plan reads table '{name}' that no earlier build did"
+                ))
+            })
     }
 
     fn derived_store(&self) -> Option<Arc<DerivedStore>> {
-        Some(self.clone())
+        Some(self.store.clone())
+    }
+
+    fn shared_plan_key(&self, subplan: &PhysOp) -> Option<Vec<u8>> {
+        self.store.plan_key(subplan, &self.memo)
     }
 }
 
@@ -197,16 +275,22 @@ impl TableSource for Arc<DerivedStore> {
 pub(crate) struct SharingSource<'a> {
     parent: &'a dyn TableSource,
     store: Arc<DerivedStore>,
+    memo: KeyMemo,
 }
 
 impl<'a> SharingSource<'a> {
-    pub(crate) fn new(parent: &'a dyn TableSource) -> Self {
-        Self {
+    /// A source for the execution of `plan`: its derived tables' keys and
+    /// use counts are computed here, once (DB-69).
+    pub(crate) fn new(parent: &'a dyn TableSource, plan: &PhysOp) -> Self {
+        let source = Self {
             parent,
             store: Arc::new(DerivedStore {
                 state: Mutex::new(StoreState::default()),
             }),
-        }
+            memo: KeyMemo::default(),
+        };
+        source.store.analyze(plan, &source.memo, true);
+        source
     }
 }
 
@@ -226,6 +310,10 @@ impl TableSource for SharingSource<'_> {
     fn derived_store(&self) -> Option<Arc<DerivedStore>> {
         Some(self.store.clone())
     }
+
+    fn shared_plan_key(&self, subplan: &PhysOp) -> Option<Vec<u8>> {
+        self.store.plan_key(subplan, &self.memo)
+    }
 }
 
 /// The key of a derived plan whose result every equal plan of the statement
@@ -236,38 +324,229 @@ impl TableSource for SharingSource<'_> {
 /// every expression of every operator; a name in a text literal can only
 /// refuse a plan, never admit one. A plan that cannot be encoded (a decimal
 /// wider than 18 digits) is not shared.
+///
+/// DB-69: a derived table nested in the plan is cut out of it before the
+/// plan is encoded and walked, and stands in it as a placeholder of its own
+/// key's id and flags. So each node is encoded and walked once, however
+/// deep the nesting.
+#[cfg(test)]
 fn share_key(plan: &PhysOp) -> Option<Vec<u8>> {
-    let tree = serde_json::to_value(plan).ok()?;
-    if !shareable(&tree, false) {
-        return None;
-    }
-    bincode::serialize(plan).ok()
+    share_keys(&[plan]).remove(0)
 }
 
-/// `share_key`'s walk; `in_step` is true inside the step of a recursive
+/// `share_key` of each plan, as one statement's store gives them: the ids
+/// of nested keys are shared among the plans.
+#[cfg(test)]
+fn share_keys(plans: &[&PhysOp]) -> Vec<Option<Vec<u8>>> {
+    let mut interned = HashMap::new();
+    let memo = KeyMemo::default();
+    let mut analysis = ShareAnalysis {
+        interned: &mut interned,
+        memo: memo.0.lock(),
+        uses: None,
+    };
+    plans
+        .iter()
+        .map(|plan| {
+            let mut work = (*plan).clone();
+            analysis.walk(plan, &mut work);
+            analysis.record(plan, &work);
+            analysis.memo[&(*plan as *const PhysOp as usize)].clone()
+        })
+        .collect()
+}
+
+/// The start of the table name of a placeholder (see `ShareAnalysis`). A
+/// real table name has no NUL.
+const PLACEHOLDER: &str = "\0derived:";
+
+/// What the walk of a plan finds in it.
+#[derive(Default)]
+struct Flags {
+    /// A node that must run at each use, or a plan that cannot be encoded.
+    forbidden: bool,
+    /// A `WorkTableScan` that no `RecursiveUnion` step of the plan encloses.
+    free_work_table: bool,
+}
+
+/// The keys of the derived plans of one plan value (DB-69): `walk` visits
+/// the plan's nodes in post-order, in a copy of the plan, and cuts each
+/// `DerivedScan`'s subplan out of the copy once its key is known, leaving a
+/// placeholder `SeqScan` that names the key's id and flags.
+struct ShareAnalysis<'a> {
+    interned: &'a mut HashMap<Vec<u8>, u32>,
+    memo: parking_lot::MutexGuard<'a, HashMap<usize, Option<Vec<u8>>>>,
+    /// `Some` to count each shareable key's uses.
+    uses: Option<&'a mut HashMap<Vec<u8>, usize>>,
+}
+
+impl ShareAnalysis<'_> {
+    /// `work` is a copy of `plan`. Both are visited in the same order.
+    fn walk(&mut self, plan: &PhysOp, work: &mut PhysOp) {
+        assert_eq!(
+            std::mem::discriminant(plan),
+            std::mem::discriminant(&*work),
+            "the copy of a plan has the plan's shape"
+        );
+        let (children, work_children) = (child_plans(plan), child_plans_mut(work));
+        assert_eq!(children.len(), work_children.len());
+        for (child, work_child) in children.into_iter().zip(work_children) {
+            self.walk(child, work_child);
+        }
+        if let (
+            PhysOp::DerivedScan { subplan, .. },
+            PhysOp::DerivedScan {
+                subplan: work_subplan,
+                ..
+            },
+        ) = (plan, work)
+        {
+            let placeholder = self.record(subplan, work_subplan);
+            **work_subplan = placeholder;
+        }
+    }
+
+    /// Record the key of the derived plan `subplan`, whose copy `shell` has
+    /// its nested derived plans cut out. Gives the placeholder for it.
+    fn record(&mut self, subplan: &PhysOp, shell: &PhysOp) -> PhysOp {
+        let mut flags = Flags::default();
+        let encoded = match serde_json::to_value(shell) {
+            Ok(tree) => {
+                scan_for_flags(&tree, false, &mut flags);
+                bincode::serialize(shell).ok()
+            }
+            Err(_) => None,
+        };
+        let key = encoded.filter(|_| !flags.forbidden);
+        let id = match &key {
+            Some(key) => {
+                let next = u32::try_from(self.interned.len()).expect("fewer than 2^32 keys");
+                *self.interned.entry(key.clone()).or_insert(next)
+            }
+            None => {
+                flags.forbidden = true;
+                u32::MAX
+            }
+        };
+        let shared = key.filter(|_| !flags.free_work_table);
+        if let (Some(key), Some(uses)) = (&shared, &mut self.uses) {
+            *uses.entry(key.clone()).or_insert(0) += 1;
+        }
+        self.memo.insert(subplan as *const PhysOp as usize, shared);
+        PhysOp::SeqScan {
+            table: format!(
+                "{PLACEHOLDER}{id}:{}:{}",
+                u8::from(flags.forbidden),
+                u8::from(flags.free_work_table)
+            ),
+        }
+    }
+}
+
+/// The plans a node reads from, in field order. Every variant is named, so
+/// a new one cannot be missed. A plan inside an expression is not a child:
+/// it stays in its node's encoding, which costs time and not exactness.
+fn child_plans(plan: &PhysOp) -> Vec<&PhysOp> {
+    match plan {
+        PhysOp::SeqScan { .. }
+        | PhysOp::IndexScan { .. }
+        | PhysOp::PkLookup { .. }
+        | PhysOp::Insert { .. }
+        | PhysOp::OneRow
+        | PhysOp::WorkTableScan { .. } => vec![],
+        PhysOp::DerivedScan { subplan: input, .. }
+        | PhysOp::Filter { input, .. }
+        | PhysOp::Projection { input, .. }
+        | PhysOp::Compute { input, .. }
+        | PhysOp::IndexNestedLoopJoin { outer: input, .. }
+        | PhysOp::HashAggregate { input, .. }
+        | PhysOp::Sort { input, .. }
+        | PhysOp::Limit { input, .. }
+        | PhysOp::Update { input, .. }
+        | PhysOp::Delete { input, .. }
+        | PhysOp::TableFunctionScan { input, .. }
+        | PhysOp::RowNumber { input, .. } => vec![input],
+        PhysOp::NestedLoopJoin { outer, inner, .. } | PhysOp::HashJoin { outer, inner, .. } => {
+            vec![outer, inner]
+        }
+        PhysOp::MergeJoin { left, right, .. } => vec![left, right],
+        PhysOp::RecursiveUnion { start, step, .. } => vec![start, step],
+        PhysOp::UnionAll { inputs } => inputs.iter().collect(),
+    }
+}
+
+/// `child_plans`, mutable; the same nodes in the same order.
+fn child_plans_mut(plan: &mut PhysOp) -> Vec<&mut PhysOp> {
+    match plan {
+        PhysOp::SeqScan { .. }
+        | PhysOp::IndexScan { .. }
+        | PhysOp::PkLookup { .. }
+        | PhysOp::Insert { .. }
+        | PhysOp::OneRow
+        | PhysOp::WorkTableScan { .. } => vec![],
+        PhysOp::DerivedScan { subplan: input, .. }
+        | PhysOp::Filter { input, .. }
+        | PhysOp::Projection { input, .. }
+        | PhysOp::Compute { input, .. }
+        | PhysOp::IndexNestedLoopJoin { outer: input, .. }
+        | PhysOp::HashAggregate { input, .. }
+        | PhysOp::Sort { input, .. }
+        | PhysOp::Limit { input, .. }
+        | PhysOp::Update { input, .. }
+        | PhysOp::Delete { input, .. }
+        | PhysOp::TableFunctionScan { input, .. }
+        | PhysOp::RowNumber { input, .. } => vec![input],
+        PhysOp::NestedLoopJoin { outer, inner, .. } | PhysOp::HashJoin { outer, inner, .. } => {
+            vec![outer, inner]
+        }
+        PhysOp::MergeJoin { left, right, .. } => vec![left, right],
+        PhysOp::RecursiveUnion { start, step, .. } => vec![start, step],
+        PhysOp::UnionAll { inputs } => inputs.iter_mut().collect(),
+    }
+}
+
+/// The walk of `record`; `in_step` is true inside the step of a recursive
 /// union of the plan, where a `WorkTableScan` reads that union's own rows.
 /// Recursion is bounded by the plan's depth, which the binder bounds.
-fn shareable(node: &serde_json::Value, in_step: bool) -> bool {
+fn scan_for_flags(node: &serde_json::Value, in_step: bool, flags: &mut Flags) {
     use serde_json::Value as Json;
     match node {
         // `?next_value` (a serial default) is volatile, as `nextval` is in
         // Postgres. `now()` and `version()` are stable within a statement;
         // every other function is immutable.
-        Json::String(text) => text != "NextValue",
-        Json::Array(items) => items.iter().all(|item| shareable(item, in_step)),
-        Json::Object(fields) => fields.iter().all(|(name, value)| match name.as_str() {
-            "OuterRef" | "Parameter" | "SubqueryResult" | "InSubquery" | "CorrelatedScalar"
-            | "CorrelatedExists" | "Insert" | "Update" | "Delete" => false,
-            "WorkTableScan" => in_step,
-            "RecursiveUnion" => match value {
-                Json::Object(union) => union
-                    .iter()
-                    .all(|(field, part)| shareable(part, in_step || field.as_str() == "step")),
-                _ => false,
-            },
-            _ => shareable(value, in_step),
-        }),
-        Json::Null | Json::Bool(_) | Json::Number(_) => true,
+        Json::String(text) if text == "NextValue" => flags.forbidden = true,
+        // A cut-out derived plan: it counts as the nodes it held.
+        Json::String(text) if text.starts_with(PLACEHOLDER) => {
+            match text[PLACEHOLDER.len()..].split(':').collect::<Vec<_>>()[..] {
+                [_, forbidden, free_work_table] => {
+                    flags.forbidden |= forbidden != "0";
+                    flags.free_work_table |= free_work_table != "0" && !in_step;
+                }
+                _ => flags.forbidden = true,
+            }
+        }
+        Json::Array(items) => items
+            .iter()
+            .for_each(|item| scan_for_flags(item, in_step, flags)),
+        Json::Object(fields) => {
+            for (name, value) in fields {
+                match name.as_str() {
+                    "OuterRef" | "Parameter" | "SubqueryResult" | "InSubquery"
+                    | "CorrelatedScalar" | "CorrelatedExists" | "Insert" | "Update" | "Delete" => {
+                        flags.forbidden = true;
+                    }
+                    "WorkTableScan" => flags.free_work_table |= !in_step,
+                    "RecursiveUnion" => match value {
+                        Json::Object(union) => union.iter().for_each(|(field, part)| {
+                            scan_for_flags(part, in_step || field.as_str() == "step", flags);
+                        }),
+                        _ => flags.forbidden = true,
+                    },
+                    _ => scan_for_flags(value, in_step, flags),
+                }
+            }
+        }
+        Json::String(_) | Json::Null | Json::Bool(_) | Json::Number(_) => {}
     }
 }
 
@@ -375,7 +654,7 @@ where
             // has no catalog entry).
             let shared = catalog
                 .derived_store()
-                .and_then(|store| Some((share_key(subplan)?, store)));
+                .and_then(|store| Some((catalog.shared_plan_key(subplan)?, store)));
             let Some((key, store)) = shared else {
                 let child = build_executor(subplan, engine, catalog)?;
                 return Ok(Box::new(DerivedScan::new(
@@ -391,8 +670,12 @@ where
             let child = if store.first_build(&key) {
                 SharedChild::Built(build_executor(subplan, engine, catalog)?)
             } else {
-                let (plan, engine, source) = ((**subplan).clone(), engine.clone(), store.clone());
+                let (plan, engine, store) = ((**subplan).clone(), engine.clone(), store.clone());
                 SharedChild::Later(Box::new(move || {
+                    let source = LateSource {
+                        store: store.clone(),
+                        memo: KeyMemo::default(),
+                    };
                     build_executor_with_subqueries(&plan, &engine, &source, &[], &[])
                 }))
             };
@@ -898,6 +1181,102 @@ mod tests {
             share_key(&literal(Value::Int32(1))),
             share_key(&literal(Value::Int32(1)))
         );
+    }
+
+    // DB-69, keys of nested derived tables. WHAT: a derived table inside a
+    // derived plan is cut out of the outer key and stands as the id of its
+    // own key. WHY it matters: a wrong "equal" shares a wrong result. HOW:
+    // build plans whose inner and outer parts differ one at a time, take
+    // all keys from one interner as a statement does, and compare.
+    #[test]
+    fn share_key_of_nested_derived_tables() {
+        use crate::types::{ColumnType, Decimal};
+        let compute = |expr: Expression| PhysOp::Compute {
+            input: Box::new(PhysOp::OneRow),
+            exprs: vec![expr],
+        };
+        let derived = |body: PhysOp| PhysOp::DerivedScan {
+            alias: "d".into(),
+            subplan: Box::new(body),
+            schema: vec![],
+        };
+        let outer = |cols: Vec<usize>, nested: PhysOp| PhysOp::Projection {
+            input: Box::new(derived(PhysOp::Projection {
+                input: Box::new(nested),
+                cols,
+            })),
+            cols: vec![0],
+        };
+        let one = || compute(Expression::Literal(Value::Int32(1)));
+        let two = || compute(Expression::Literal(Value::Int32(2)));
+        let decimal =
+            |mantissa, scale| Value::Decimal(Decimal::from_i64_with_scale(mantissa, scale));
+        let plans = [
+            outer(vec![0], derived(one())),
+            outer(vec![0], derived(one())),
+            outer(vec![1], derived(one())),
+            outer(vec![0], derived(two())),
+            outer(
+                vec![0],
+                derived(compute(Expression::Literal(decimal(10, 1)))),
+            ),
+            outer(
+                vec![0],
+                derived(compute(Expression::Literal(decimal(100, 2)))),
+            ),
+            // Three levels, the innermost differing.
+            outer(vec![0], outer(vec![0], derived(one()))),
+            outer(vec![0], outer(vec![0], derived(two()))),
+        ];
+        let keys = share_keys(&plans.iter().collect::<Vec<_>>());
+        assert!(keys.iter().all(Option::is_some));
+        assert_eq!(keys[0], keys[1], "equal plans, equal keys");
+        assert_ne!(keys[0], keys[2], "same inner, different outer");
+        assert_ne!(keys[0], keys[3], "different inner, same outer");
+        assert_ne!(keys[4], keys[5], "1.0 and 1.00 nested");
+        assert_ne!(keys[6], keys[7], "innermost of three levels");
+        // A nested plan that must run at each use refuses the outer one.
+        let refused = outer(
+            vec![0],
+            derived(compute(Expression::OuterRef {
+                slot: 0,
+                ty: ColumnType::Int32,
+            })),
+        );
+        assert!(share_key(&refused).is_none());
+        // A work table nested in a step is the union's own; in the start,
+        // it is not.
+        let work = || {
+            derived(PhysOp::WorkTableScan {
+                alias: "w".into(),
+                schema: vec![],
+            })
+        };
+        let union = |start: PhysOp, step: PhysOp| PhysOp::RecursiveUnion {
+            alias: "w".into(),
+            start: Box::new(start),
+            step: Box::new(step),
+            schema: vec![],
+        };
+        assert!(share_key(&union(PhysOp::OneRow, work())).is_some());
+        assert!(share_key(&union(work(), PhysOp::OneRow)).is_none());
+    }
+
+    // DB-62, the bound: a result that would take the store past
+    // `MAX_STORED_DERIVED_ROWS` is not stored, and a smaller one still is.
+    // HOW: empty rows cost no values, so the bound is reached cheaply.
+    #[test]
+    fn store_does_not_keep_rows_past_its_bound() {
+        let store = DerivedStore {
+            state: Mutex::new(StoreState::default()),
+        };
+        let rows = |count: usize| Arc::new(vec![Vec::new(); count]);
+        store.offer(b"big", &rows(MAX_STORED_DERIVED_ROWS + 1));
+        assert!(store.rows(b"big").is_none());
+        store.offer(b"fits", &rows(MAX_STORED_DERIVED_ROWS));
+        assert!(store.rows(b"fits").is_some());
+        store.offer(b"after", &rows(1));
+        assert!(store.rows(b"after").is_none(), "the bound counts all keys");
     }
 
     // Recursion + predicate compilation: Filter over SeqScan keeps only the

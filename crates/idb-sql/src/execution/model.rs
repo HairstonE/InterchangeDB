@@ -177,7 +177,7 @@ impl ExecModel {
             ),
             "a write plan shares no derived table"
         );
-        let source = SharingSource::new(catalog);
+        let source = SharingSource::new(catalog, plan);
         match self {
             ExecModel::Volcano => execute_volcano(plan, engine, &source, subqueries, correlated),
             ExecModel::Push => {

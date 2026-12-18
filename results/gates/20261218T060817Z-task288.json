@@ -1,0 +1,185 @@
+{
+  "task": 288,
+  "message": "DB-69: sharing keys are computed once per derived table and single-use derived tables are not stored",
+  "parent": "f59468f9a979a0a7184916fc81042164bd316afa",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/model.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 55.5,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.3,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 21.6,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 919.2,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 983.5,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 97.1,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 2078.9,
+  "started_at": "2026-12-18T06:08:17Z",
+  "finished_at": "2026-12-18T06:42:56Z",
+  "diff_stat": {
+    "files": 2,
+    "insertions": 417,
+    "deletions": 38
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-18T06:07:22+00:00",
+      "to": "2026-12-18T06:42:56+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 22,
+          "output": 3820,
+          "cache_write_5m": 0,
+          "cache_write_1h": 7454,
+          "cache_read": 1438658,
+          "responses": 10,
+          "usd": 0.5599716000000001
+        }
+      },
+      "usd": 0.5599716000000001
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 14,
+          "output": 5515,
+          "cache_write_5m": 28838,
+          "cache_write_1h": 0,
+          "cache_read": 148839,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.2843138
+        }
+      },
+      "usd": 0.2843138,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.8442854000000002,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/execution/build.rs",
+        "line": 237,
+        "summary": "No test checks that a key with one use is skipped, or that a key with two or more uses is still shared through `SharingSource::new` and `plan_key`. The new tests only cover `share_keys`, which never counts uses, and `DerivedStore::offer`.",
+        "failure_scenario": "Suppose a later edit makes `analyze` count each derived plan twice, or skip `uses` for nested plans. If it undercounts, a key that is really used twice can look like a one-use key, so sharing turns off without any visible error. The current tests would still pass, and only the DOOMbench frame time would show the problem. The results stay correct either way, because an unshared use simply recomputes its rows."
+      }
+    ],
+    "droid_file": "results/droid/20261218T060817Z-task288-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.37082779999999993,
+    "input_tokens": 14,
+    "output_tokens": 5515
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      288
+    ],
+    "tested_tree": "3c3a294e8d61a7899d788aeafca261c3da92a168",
+    "position": 1
+  }
+}

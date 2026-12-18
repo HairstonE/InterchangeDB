@@ -1,0 +1,456 @@
+# Design: a batch execution model
+
+Status: the owner decided on 2026-12-18 that the batch executor is built
+with Apache Arrow arrays and kernels. The Arrow dependency in the core
+crate `idb-sql` on `main` is accepted. This document splits the build into
+small steps that each land through the gate.
+
+## Goal
+
+The DOOMbench frame query must reach 30 frames per second on a Mac mini M2
+Pro. On the development laptop this is about 0.08 seconds per repeated
+frame. A repeated frame is the same frame query run 20 times in a row on
+one server, and the table below reports the median wall time of those
+runs.
+
+| Executor | Repeated frame, median wall seconds, laptop |
+|---|---|
+| Row executor (`Volcano`) on `main` | 0.262 / 0.264 / 0.263 |
+| Target | about 0.08 |
+
+The earlier goal in this document was 0.2 seconds for the first frame. The
+repeated frame is the new measure. The first run of a repeated series is
+slower (0.40 s in the row-executor timer run).
+
+## The seam
+
+This design touches one seam: `ExecutionModel` in
+`crates/idb-sql/src/execution/model.rs`. A model receives a `PhysOp` plan
+and returns rows. Two models exist: `Volcano` (one row per call, pull) and
+`Push` (one row per call, push). The session holds the choice in the enum
+`ExecModel`. This design adds a third model, `Batch`. The planner, the
+binder, the storage engines, and the stored format do not change.
+
+A batch is a group of up to 1024 rows that moves through the plan as one
+unit. A batch holds one array per column, not one array per row.
+
+## Why the row models are slow on this query
+
+Each row pays these costs in every operator it passes:
+
+- one call through a `Box<dyn Executor>`;
+- one new `Vec<Value>` for the row, and often a copy of the old one;
+- one boxed closure call per expression node, with a type test on each
+  `Value`.
+
+The frame query moves a few hundred thousand intermediate rows through
+about ten operators. The stored tables are small. The cost is in the
+intermediate rows.
+
+## Spike results
+
+Two spikes built the batch model on branches. Neither is for landing.
+
+- Spike 1 (`spike-batch-hand`): column arrays written by hand.
+- Spike 2 (`spike-batch-arrow`): Arrow arrays and kernels.
+
+The coordinator compared both with the row executor on 2026-12-18 on the
+laptop. The run used 3 interleaved passes of 20 repeated frames each. The
+raw output is in the scratchpad file `quiet5/summary.txt`.
+
+| Executor | Pass 1 | Pass 2 | Pass 3 | Speedup over row |
+|---|---|---|---|---|
+| Row executor | 0.262 | 0.264 | 0.263 | 1.00 times |
+| Spike 1, by hand | 0.137 | 0.138 | 0.138 | 1.91 times |
+| Spike 2, Arrow | 0.118 | 0.117 | 0.116 | 2.25 times |
+
+Spike 2 is 1.45 times short of the 0.08 second target (0.116 against
+0.08). The steps below must find the rest.
+
+### Where the time goes
+
+The spikes print a timer per operator. The sum of the exclusive times for
+one frame, with the timers on, was 667.9 ms for the row executor, 329.1 ms
+for spike 1, and 200.1 ms for spike 2. The timers add cost of their own, so
+these sums are larger than the wall times above.
+
+In spike 2 the remaining time is:
+
+| Part | Share of the 200.1 ms |
+|---|---|
+| Hash aggregate | 26% |
+| Hash join | 16% |
+| Expression kernels | 15% |
+| Row operators behind the bridge | 13% |
+| Scan building | 10% |
+| Recursive union | 5% |
+| Sort | 4% |
+
+The shares do not add to 100%. The rest is spread over small items such as
+the plan analysis (9.1 ms) and teardown (1.6 ms).
+
+The table shows the exclusive time of the costs that the batch model
+changed most:
+
+| Cost | Row executor | Spike 2 |
+|---|---|---|
+| Hash join, exclusive | 210.8 ms | 28.2 ms (plus 4.0 ms build) |
+| Computed columns, exclusive | 116.1 ms | 0.8 ms |
+| Hash aggregate, exclusive | 77.8 ms | 8.7 ms (plus 40.1 ms in key, update, and finalize) |
+| Building the plan tree, `SeqScan` | 63.4 ms | 19.5 ms |
+| Nested loop join | 32.7 ms | 1.4 ms |
+
+About 6% of the gain of both spikes comes from keeping base table scans
+between recursion rounds. The row executor could also do that. It is not a
+batch feature, and step 6 names it as a task that can land for both
+models.
+
+### What the spikes left per row
+
+Spike 2 still runs these per row, behind the bridge or in fallback code:
+
+- functions with more than one argument;
+- Decimal casts and Decimal arithmetic;
+- comparisons between mixed types;
+- every aggregate state update, including `string_agg`;
+- `TableFunctionScan`, `RowNumber`, `SeqScan`, `PkLookup`, `OneRow`.
+
+### Shortcuts a real build cannot keep
+
+- On any fault the spike falls back to rows for the whole batch. The
+  engine must report the exact error of the exact row (see the rules
+  below).
+- An environment variable switched the model. The real switch is a
+  session setting.
+- The spike copies Utf8 columns when a row operator reads them.
+- Decimal, Char, and date values have no Arrow form. They stay as
+  `Value`-based columns.
+- The spike has no property tests of the kernels.
+
+## Decision: Apache Arrow
+
+The owner chose Arrow on 2026-12-18 and accepts the dependency in
+`idb-sql` on `main`.
+
+Spike 2 added these crates at version 60.2.0: `arrow-array`,
+`arrow-buffer`, `arrow-schema`, `arrow-arith`, `arrow-ord`, `arrow-cast`
+(default features off), and `arrow-select`. They bring 16 transitive
+crates. The costs measured in spike 2:
+
+- A clean release build of `idb-pgserver` takes about 2.6 times the CPU
+  time. The clean build log shows 15 minutes 3 seconds wall and 20 minutes
+  10 seconds user time.
+- The binary grows from 15.8 MB to 29.3 MB.
+
+Arrow gives 2.25 times over the row executor. Hand-written columns give
+1.91 times. The batch model needs the hand-written loops anyway where the
+engine and Arrow differ (next section).
+
+## Options
+
+### Option A: batches of rows
+
+Operators pass `Vec<Tuple>` in place of one `Tuple`. Expressions still run
+per row on `Value`. Not measured. Not chosen.
+
+### Option B: column batches for every operator
+
+Every operator and every expression gets a column form. This copies all of
+expression evaluation (`sql/ir/expr.rs` has about 3000 lines) and risks
+differences in every NULL and error case. Not chosen.
+
+### Option C: column batches for the hot operators, a bridge for the rest (chosen)
+
+The batch model has its own form of the operators that the frame query and
+TPC-H spend time in. Every other operator runs as the existing `Executor`
+behind a bridge that turns rows into batches. `Push` already uses the same
+method (`ExecutorSource`). A second bridge turns batches back into rows for
+the parts of the plan that stay row based.
+
+The owner chose option C on 2026-12-17. Both spikes built it.
+
+## Design of option C
+
+### Types
+
+A `Batch` holds up to `BATCH_ROW_COUNT_MAX` (1024) rows. Each column is an
+Arrow `ArrayRef`. Arrow arrays carry their own validity bits, so no
+separate NULL type is needed.
+
+```rust
+pub struct Batch {
+    columns: Vec<ArrayRef>,
+    row_count: usize,
+}
+
+pub trait BatchOperator: Send {
+    fn next_batch(&mut self) -> Result<Option<Batch>>;
+    fn schema(&self) -> &Schema;
+}
+```
+
+Types with no Arrow form (Decimal, Char, dates) use a column that holds a
+list of the engine's `Value` type (owner decision 8). A selection vector is not part of the
+first design. Step 8 adds it only if a measurement supports it.
+
+### Bridges
+
+- `RowToBatch` wraps an `Executor` and collects up to 1024 rows into a
+  `Batch`.
+- `BatchToRow` wraps a `BatchOperator` and is an `Executor`.
+
+With these two, every operator can run in the batch model on day one. Each
+later step replaces a bridged operator with its batch form.
+
+### Rules that keep the answers equal
+
+- NULL: results follow the rules `Value` uses today.
+- Errors: a row that a filter removed must not raise an error. A batch
+  operator reports the error of the first failing row in row order, with
+  the same text and SQLSTATE as the row model.
+- A failing CAST uses the same error cell as today (`take_cast_fault`).
+- Row order: an operator keeps the order of its input, as the row form
+  does, so that results without ORDER BY stay equal across models.
+- Limits: every hash table and every materialized side keeps the bound it
+  has today (`MAX_GROUP_COUNT`, the 2^20 row bound of the work table).
+
+### Recursive union
+
+The step plan is built once per statement. Each round resets the step and
+points its work table scan at the new rows. The hash tables of joins whose
+inner side does not read the work table stay built across rounds (DB-60
+does this today for semi and anti joins only). Base table scans that do not
+depend on the work table also stay built between rounds.
+
+### Scans
+
+Storage stays row based. Until step 7, a scan runs through `RowToBatch`.
+Step 7 adds a decoder that writes stored rows straight into column arrays,
+1024 rows at a time. No stored format changes.
+
+## Rules where Arrow differs from the engine
+
+The engine semantics always win. Spike 2 found seven places where an Arrow
+kernel gives a different answer from the row evaluator. For each, this is
+the rule the build must follow. Every rule gets a property test that
+compares the batch result with the row evaluator on random columns with
+NULLs, including the edge values named in the rule.
+
+Where the spike fell back to rows for the whole batch on any fault, the
+build must report the exact error of the exact row. The fallback may stay
+as the way to find that row, but the result must be the error the row
+model reports. Rows that an earlier filter removed must not raise.
+
+1. Float arithmetic errors. The engine raises an error on division by
+   zero, overflow, and underflow of floats. Arrow returns infinity or NaN.
+   Rule: run the kernel, then post-check the result and the divisor. If a
+   row fails, re-evaluate that batch row by row with the row evaluator and
+   return its error. Where the post-check is not exact, use a custom loop
+   over the Arrow buffers.
+2. Integer checked arithmetic. The engine uses checked integer arithmetic
+   and raises an error on overflow. Rule: use only the checked Arrow
+   kernels, never the wrapping ones. Map a failure to the engine error by
+   re-evaluating the failing batch row by row.
+3. Float comparison of -0.0 and NaN. The engine and the Arrow comparison
+   kernels order these values differently. Rule: for float columns, use a
+   custom loop over the Arrow buffers that calls the engine comparator
+   (the canonical comparator). Test with -0.0, 0.0, NaN, and infinities.
+4. Float to integer cast. The engine rounds half to even. Arrow truncates.
+   Rule: use a custom loop that applies the engine rounding and the engine
+   range check, and records a failure in `take_cast_fault`.
+5. No Arrow kernel for `cos`, `sin`, and `floor`. Rule: a custom loop over
+   the Arrow buffers that calls the same Rust function as the row
+   evaluator. Any other function without a kernel follows this rule.
+6. Sort. Arrow orders floats by total order and its sort is not stable. The
+   engine sort is stable and uses the engine comparator. Rule: sort an
+   index array with a stable sort and the engine comparator, then gather
+   the rows with an Arrow `take`. Do not call the Arrow sort kernels.
+7. AND and OR. The Arrow Kleene kernels take two finished arrays. The
+   engine evaluates the right side only on the rows the left side does not
+   decide, so the right side cannot raise an error on a decided row.
+   Rule: evaluate the left side, select the undecided rows, evaluate the
+   right side on that subset only, scatter the result back, then combine
+   with the Kleene kernel. CASE follows the same rule per branch.
+
+## Verification
+
+All eight paths in `CLAUDE.md` apply. The row models stay. They are the
+reference that the batch model is compared with in every test.
+
+| # | Path | What covers the batch model |
+|---|------|------------------------------|
+| 1 | Conformance contracts | The batch model needs no new storage contract. A `BatchOperator` contract test runs every batch operator against its row operator on the same input, through one registry list. |
+| 2 | Equivalence differentials | `ExecModel::Batch` joins the list of models in the existing equivalence tests (one registry line, no copied tests). Every test that runs 3 planners and 2 models runs under 3 models. |
+| 3 | Golden pins | EXPLAIN output does not change because all models share `PhysOp`. The sqllogictest corpus (`tests/slt/`) runs under the batch model and must match the same golden files. |
+| 4 | Property-based workloads | One property test per kernel and per difference rule: random columns with NULLs, compared with the row evaluator. Operator streams compare batch and row output on random inputs. |
+| 5 | Crash-recovery sweep | The batch model does not change the write path. All writes run behind the bridge. The sweep runs once with the session set to `Batch` to prove this. |
+| 6 | `shuttle` model checking | The batch model adds no shared mutable state across threads. Step 6 (kept scans and reset steps) adds a check that a reused step plan holds no state from the earlier statement. |
+| 7 | Fuzzing | No new decode surface until step 7. The scan decoder in step 7 is a decode surface and gets a proptest or fuzz target that compares it with the row decoder. |
+| 8 | Isolation checking | Reads under `Batch` see the same snapshot as the row models. Hermitage runs under `Batch`. The Elle script is unchanged because writes stay row based. |
+
+Further checks for every step:
+
+- `cargo-mutants` on the kernel module and on each new operator module,
+  whole modules, with N of N killed or the survivors recorded.
+- The DOOMbench comparison tool (`scripts/doombench/equiv.py`) on the frame
+  and on the 12-tick scenario with shots, with the server set to the batch
+  model.
+- `tpch --validate` under the batch model, 22 of 22.
+- The repeated-frame measurement: 3 interleaved passes of 20 runs, median
+  wall seconds, row model as the control on the same build.
+
+## Plan in steps
+
+Each step lands through the gate on its own, as one task. The batch model
+stays behind the `ExecModel` seam and a session switch. The default stays
+the row model until step 9, so every step is safe to land.
+
+The order follows the suggested order. One change: the bridge and the test
+matrix come first, so that every later step is checked against the row
+model from the first line of batch code.
+
+1. Foundation. Add the Arrow dependency to `idb-sql`. Add `Batch`,
+   `BatchOperator`, `RowToBatch`, `BatchToRow`, and `ExecModel::Batch`
+   routing with every operator bridged. Add a session switch for the model.
+   Add the model to the equivalence matrix, the sqllogictest corpus runs,
+   `tpch --validate`, `--exec-model` of the DOOMbench tool, and the
+   DOOMbench comparison tool.
+   Done when: the equivalence tests, the sqllogictest corpus, and
+   `tpch --validate` (22 of 22) pass under `Batch`. The workspace suite
+   passes in debug and release. The repeated frame under `Batch` is
+   measured against the row model and the bridge cost is recorded.
+2. Expression kernels. Column forms of arithmetic, comparison, AND, OR,
+   NOT, CASE, CAST, COALESCE, and single-argument functions. Add one
+   difference rule at a time, each with its property test (rules 1 to 5
+   and 7).
+   Done when: one property test per rule passes against the row evaluator,
+   `cargo-mutants` on the kernel module kills all mutants or lists the
+   survivors, and the repeated frame is measured. The kernels are not yet
+   used by operators, so the frame time may not move.
+3. Filter, projection, compute, derived scan, union all. These use the
+   kernels from step 2.
+   Done when: the contract test for each operator passes, the equivalence
+   tests and `tpch --validate` pass under `Batch`, and the repeated frame
+   is measured.
+4. Hash join (inner, left outer, semi, anti) with typed keys and the
+   engine NULL rules. Key encoding keeps the normalization of the row
+   model.
+   Done when: the join equivalence tests (`join_strategy_equivalence_test`)
+   pass under `Batch`, a property test compares the join output with the
+   row join on random inputs with NULL keys, and the repeated frame is
+   measured. Spike 2 spent 16% of its time here.
+5. Hash aggregate with typed state for COUNT, SUM, AVG, MIN, MAX, and
+   `string_agg`. The state update runs on columns and not per row. Rule 2
+   applies to SUM.
+   Done when: the aggregate equivalence tests pass under `Batch`, a
+   property test compares group results with the row aggregate, the
+   `MAX_GROUP_COUNT` bound has a test, and the repeated frame is measured.
+   Spike 2 spent 26% of its time here.
+6. Recursive union with the step built once and reset, and base scans kept
+   between rounds. The kept-scan part is also a task for the row models,
+   because it is not a batch feature. It lands first for the row models if
+   the owner agrees, so that its gain can be measured alone.
+   Done when: the recursive CTE equivalence tests pass under `Batch`, the
+   2^20 row bound of the work table has a test, a `shuttle` or reuse test
+   shows no state carries over between statements, and the repeated frame
+   is measured. Spike 2 spent 5% of its time in this operator and 6% of
+   its gain came from kept scans.
+7. Sort (rule 6), limit, row number, table function scan, and the batch
+   decoder for scans.
+   Done when: the sort property test (stability, float order, NULL order)
+   passes, the decoder test compares output with the row decoder on random
+   rows, the decoder has a fuzz or proptest target, and the repeated frame
+   is measured. Spike 2 spent 4% of its time in sort and 10% in scan
+   building.
+8. Selection vectors, only if a measurement supports them. Measure first
+   how many rows filters drop and how much time the copy after a filter
+   costs.
+   Done when: the measurement is recorded and the owner has chosen. If
+   chosen, the property tests of steps 2 and 3 run with random selections,
+   and the repeated frame is measured.
+9. Evaluation. Run the repeated frame on a quiet laptop against the 0.08
+   second target, 3 interleaved passes of 20 runs, row model as control.
+   Run the full gate under `Batch` as the default in a trial branch.
+   Done when: the numbers are recorded in tracker task 268 and the owner
+   has decided whether `Batch` becomes the default. If yes, the default
+   changes in a separate commit with the full suite in debug and release.
+
+Steps 3 to 7 can run in parallel after step 2, because each touches its own
+operator module. Step 1 and step 2 do not overlap.
+
+## Risks
+
+- Size. Option C is a second form of about 13 operators and of the common
+  expressions. No time estimate is given. The task records give the
+  first data.
+- Semantic drift. Every kernel can differ from the row evaluator in a NULL,
+  float, or error case. Spike 2 found seven such differences. The property
+  tests, the equivalence matrix, and `cargo-mutants` are the defense.
+- Build time. A clean release build of `idb-pgserver` takes about 2.6 times
+  the CPU time with Arrow. A full gate already takes about 40 minutes per
+  task on this laptop.
+- Binary size. The binary grows from 15.8 MB to 29.3 MB.
+- Dependency size. 7 Arrow crates and 16 transitive crates enter the core
+  crate `idb-sql`. Arrow releases often. The version is pinned and updates
+  are a decision of the owner.
+- The target may need more than the spike. Spike 2 reached 0.116 seconds.
+  The target is 0.08 seconds. Hash aggregate, hash join, and the row
+  operators behind the bridge hold 55% of the remaining time.
+- Real-build costs the spike skipped. The exact per-row errors, the
+  Decimal, Char, and date columns, and the property tests add work and
+  time that the spike numbers do not include.
+
+## Decisions by the owner
+
+2026-12-17:
+
+1. Option C. The batch model must run every statement with the same
+   answers as the other models. The bridge is allowed.
+2. Column arrays: spike both, by hand and with the Apache Arrow crate.
+3. Stop rule: build only if the spike is at least 2 times faster than the
+   row executor on the repeated frame. (The first version of this rule was
+   a spike frame under 1.0 second on the first frame.)
+4. Steps 1 and 2 of the first plan ran before the spike.
+
+2026-12-18:
+
+5. Arrow chosen. Spike 2 met the stop rule at 2.25 times over the row
+   executor. Spike 1 did not (1.91 times). The Arrow dependency in
+   `idb-sql` on `main` is accepted.
+6. Kept base scans between recursion rounds land first as a fix for the
+   row models, so the gain is measured alone.
+7. Checkpoint after step 5. The coordinator measures the repeated frame on
+   a quiet machine. If it is not under 0.10 s, the owner decides whether
+   steps 6 to 9 continue.
+8. Decimal, Char, and date values stay as lists of the engine's `Value`
+   type inside a batch. They get no Arrow form now.
+9. The Arrow version is pinned at 60.2.0. A version change is the owner's
+   decision.
+
+## Done when
+
+- `ExecModel::Batch` exists and a session can select it.
+- The equivalence matrix, the sqllogictest corpus, `tpch --validate`, the
+  DOOMbench comparison tool, and the workspace suite (debug and release)
+  pass under it.
+- All seven difference rules have property tests that pass.
+- The repeated frame is measured on a quiet machine under `Volcano` and
+  `Batch`, 3 interleaved passes of 20 runs, and recorded in tracker task
+  268 against the 0.08 second target.
+- The owner has decided whether `Batch` becomes the default.
+
+## Not verified
+
+The spikes did not run any of these under the batch model:
+
+- the sqllogictest corpus;
+- TPC-H (`tpch --validate`);
+- the shots scenario of the DOOMbench comparison tool;
+- the workspace tests (`cargo test --workspace`).
+
+The shares in the "Spike results" section come from one timer run per
+spike. The timers add cost, so shares are close and not exact. Nothing was
+run on the Mac mini M2 Pro. The 0.08 second target is converted from the
+laptop and is an estimate.
+
+Started: not started.

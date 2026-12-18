@@ -1,0 +1,76 @@
+{
+  "task": 273,
+  "message": "DB-75: batch executor design updated for Apache Arrow",
+  "parent": "ff2d2d3214a7d537c14895851efeaf0f53120911",
+  "tier": "docs",
+  "changed_paths": [
+    "docs/plan-batch-executor.md"
+  ],
+  "gates": [],
+  "seconds_total": 0.0,
+  "started_at": "2026-12-18T14:02:16Z",
+  "finished_at": "2026-12-18T14:02:16Z",
+  "diff_stat": {
+    "files": 1,
+    "insertions": 456,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-18T12:49:35+00:00",
+      "to": "2026-12-18T14:02:16+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 14,
+          "output": 10348,
+          "cache_write_5m": 0,
+          "cache_write_1h": 216766,
+          "cache_read": 1146172,
+          "responses": 6,
+          "usd": 4.1115224
+        },
+        "claude-sonnet-5-5": {
+          "input": 42,
+          "output": 24079,
+          "cache_write_5m": 140955,
+          "cache_write_1h": 0,
+          "cache_read": 1094861,
+          "responses": 21,
+          "usd": 0.7027476
+        },
+        "claude-opus-5-5": {
+          "input": 32,
+          "output": 21374,
+          "cache_write_5m": 149599,
+          "cache_write_1h": 0,
+          "cache_read": 1566059,
+          "responses": 16,
+          "usd": 1.4888148
+        }
+      },
+      "usd": 6.303084800000001
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 6.303084800000001,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      273
+    ],
+    "tested_tree": "354566550e5e4dd9dba841aa9ffc71b341f96a70",
+    "position": 1
+  }
+}

@@ -1,0 +1,197 @@
+{
+  "task": 290,
+  "message": "DB-70: plan cache keyed by statement text and schema version",
+  "parent": "c2a0ddd3234abc0489c19aab6a5f32282ad2c0e8",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/catalog/manager.rs",
+    "crates/idb-sql/src/sql/binder.rs",
+    "crates/idb-sql/src/sql/mod.rs",
+    "crates/idb-sql/src/sql/plan_cache.rs",
+    "src/session.rs",
+    "tests/it/main.rs",
+    "tests/it/plan_cache_test.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 79.6,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.3,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 55.4,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1554.1,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1232.5,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1365.4,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4; teeth/run.sh Q-56"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 4290.1,
+  "started_at": "2026-12-18T06:45:16Z",
+  "finished_at": "2026-12-18T07:56:47Z",
+  "diff_stat": {
+    "files": 7,
+    "insertions": 1152,
+    "deletions": 25
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-18T06:43:02+00:00",
+      "to": "2026-12-18T07:56:47+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 8,
+          "output": 2239,
+          "cache_write_5m": 0,
+          "cache_write_1h": 3311,
+          "cache_read": 445128,
+          "responses": 3,
+          "usd": 0.23162560000000001
+        }
+      },
+      "usd": 0.23162560000000001
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 22,
+          "output": 7822,
+          "cache_write_5m": 49882,
+          "cache_write_1h": 0,
+          "cache_read": 458696,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.4976772
+        }
+      },
+      "usd": 0.4976772,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.7293028,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/catalog/manager.rs",
+        "line": 182,
+        "summary": "The schema version is bumped only when the DDL guard drops, so there is a short window where the change is already visible but the version is not yet bumped; a lookup in that window can still hit an entry made under the old schema.",
+        "failure_scenario": "Session B runs CREATE OR REPLACE VIEW v or DROP TABLE t followed by CREATE TABLE t; the new definition becomes visible under ddl_mutex before SchemaVersionBump drops. Session A reads schema_version in that gap, gets the old value, and hits an entry bound against the old definition, so it runs the old view text or an old table's plan once. Before the cache, A would have bound fresh against the new definition. This is the 'Known limit' the task states, and it only occurs with concurrent DDL at that exact moment, so it does not block."
+      },
+      {
+        "severity": "note",
+        "file": "tests/it/plan_cache_test.rs",
+        "line": 545,
+        "summary": "The slt twice-run check only asserts hits <= 1, so it never confirms that the second run of a cacheable SELECT actually hit the cache. The equal-rows comparison still makes the test meaningful.",
+        "failure_scenario": "If a later change silently stopped SELECT entries from being cached, this test would still pass. The frame test and the seeded-workload hit counts (hits > 100) would catch that regression, so coverage is not lost."
+      }
+    ],
+    "droid_file": "results/droid/20261218T064517Z-task290-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.6473231999999999,
+    "input_tokens": 22,
+    "output_tokens": 7822
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      290
+    ],
+    "tested_tree": "2b03903d270055a8ef2558959f9dc9d49f13d907",
+    "position": 1
+  }
+}

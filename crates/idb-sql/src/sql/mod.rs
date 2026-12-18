@@ -17,6 +17,7 @@ pub mod binder;
 pub mod frontend;
 pub mod ir;
 pub mod optimizer;
+pub mod plan_cache;
 pub mod planner;
 pub mod workload_log;
 

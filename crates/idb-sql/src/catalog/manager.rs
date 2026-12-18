@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
@@ -40,6 +40,7 @@ use crate::catalog::system_tables::{
 use crate::catalog::{IndexDef, IndexId, Schema, TableId, ViewDef};
 use crate::common::{ConstraintRule, Error, Result};
 use crate::layout::{DataLayout, LayoutCtx, RowLayout};
+use crate::sql::plan_cache::PlanCache;
 use crate::storage::StorageEngine;
 use crate::types::{ColumnType, Value};
 
@@ -172,6 +173,24 @@ pub struct Catalog<E: StorageEngine> {
     counters: Mutex<HashMap<(u32, usize), CounterState>>,
     /// Views by name (DB-22). Views and tables share one namespace.
     views: RwLock<HashMap<String, StoredView>>,
+    /// Bumped at the end of every change a cached plan may depend on: tables,
+    /// views, indexes and statistics (DB-70). Read by `schema_version`.
+    schema_version: AtomicU64,
+    /// Plans of statements by text, valid while `schema_version` is the one
+    /// they were made at. Shared by every session of the database.
+    plan_cache: PlanCache,
+}
+
+/// Bumps the schema version when dropped, so a change bumps it on every exit
+/// including an error halfway, and after the change is visible (a guard is
+/// declared after the DDL lock, so it drops first, still under the lock).
+/// An extra bump is harmless: it only drops cached plans.
+struct SchemaVersionBump<'a>(&'a AtomicU64);
+
+impl Drop for SchemaVersionBump<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// A view as the catalog keeps it: its id (from the table id space), how many
@@ -342,7 +361,27 @@ impl<E: StorageEngine> Catalog<E> {
             index_opener,
             counters: Mutex::new(HashMap::new()),
             views: RwLock::new(views),
+            schema_version: AtomicU64::new(0),
+            plan_cache: PlanCache::default(),
         })
+    }
+
+    /// The schema version: changes whenever a table, view, index or the
+    /// statistics change (DB-70). A plan made at one value is stale at any
+    /// other. NOTE: DDL is not transactional here (it takes effect at once
+    /// and ROLLBACK does not undo it), so the version needs no bump at
+    /// rollback.
+    pub fn schema_version(&self) -> u64 {
+        self.schema_version.load(Ordering::SeqCst)
+    }
+
+    fn bump_schema_version_on_exit(&self) -> SchemaVersionBump<'_> {
+        SchemaVersionBump(&self.schema_version)
+    }
+
+    /// The plan cache shared by all sessions of this database.
+    pub fn plan_cache(&self) -> &PlanCache {
+        &self.plan_cache
     }
 
     /// Hand out the next id of the table id space (tables and views). The
@@ -410,6 +449,7 @@ impl<E: StorageEngine> Catalog<E> {
             )));
         }
         let _guard = self.ddl_mutex.lock();
+        let _bump = self.bump_schema_version_on_exit();
         if self.tables.read().contains_key(&def.name) {
             return Err(Error::TableAlreadyExists { name: def.name });
         }
@@ -448,6 +488,7 @@ impl<E: StorageEngine> Catalog<E> {
     /// view that is not dropped names one of them.
     pub fn drop_views(&self, names: &[String]) -> Result<()> {
         let _guard = self.ddl_mutex.lock();
+        let _bump = self.bump_schema_version_on_exit();
         let mut doomed = Vec::with_capacity(names.len());
         for name in names {
             let mut outside = self.view_dependents(name);
@@ -510,6 +551,7 @@ impl<E: StorageEngine> Catalog<E> {
         }
 
         let _guard = self.ddl_mutex.lock();
+        let _bump = self.bump_schema_version_on_exit();
         if self.tables.read().contains_key(&name) || self.views.read().contains_key(&name) {
             return Err(Error::TableAlreadyExists { name });
         }
@@ -592,6 +634,7 @@ impl<E: StorageEngine> Catalog<E> {
     /// behind are unreachable garbage, never another table's rows.
     pub fn drop_table(&self, name: &str) -> Result<(Arc<Schema>, Vec<IndexHandle>)> {
         let _guard = self.ddl_mutex.lock();
+        let _bump = self.bump_schema_version_on_exit();
         let schema = self
             .tables
             .read()
@@ -661,6 +704,7 @@ impl<E: StorageEngine> Catalog<E> {
         fill: impl FnOnce(IndexId) -> Result<()>,
     ) -> Result<IndexId> {
         let _guard = self.ddl_mutex.lock();
+        let _bump = self.bump_schema_version_on_exit();
 
         // Index names are unique across the catalog (matches Postgres).
         let existing = read_index_names(&*self.engine)?;
@@ -703,6 +747,7 @@ impl<E: StorageEngine> Catalog<E> {
     /// this from `create_index` after the engine factory builds the chosen
     /// backend.
     pub fn register_index_engine(&self, id: IndexId, engine: Arc<dyn StorageEngine>) {
+        let _bump = self.bump_schema_version_on_exit();
         self.index_engines.write().insert(id, engine);
     }
 
@@ -722,6 +767,7 @@ impl<E: StorageEngine> Catalog<E> {
         table_id: TableId,
         stats: &crate::catalog::system_tables::TableStats,
     ) -> Result<()> {
+        let _bump = self.bump_schema_version_on_exit();
         self.write_rows(|rows| {
             crate::catalog::system_tables::write_table_stats(rows, table_id, stats)
         })
@@ -734,6 +780,7 @@ impl<E: StorageEngine> Catalog<E> {
         column_id: u32,
         stats: &crate::catalog::system_tables::ColumnStats,
     ) -> Result<()> {
+        let _bump = self.bump_schema_version_on_exit();
         self.write_rows(|rows| {
             crate::catalog::system_tables::write_column_stats(rows, table_id, column_id, stats)
         })
@@ -747,6 +794,7 @@ impl<E: StorageEngine> Catalog<E> {
         table: &crate::catalog::system_tables::TableStats,
         columns: &[crate::catalog::system_tables::ColumnStats],
     ) -> Result<()> {
+        let _bump = self.bump_schema_version_on_exit();
         self.write_rows(|rows| {
             crate::catalog::system_tables::write_table_stats(rows, table_id, table)?;
             for (column_id, stats) in columns.iter().enumerate() {

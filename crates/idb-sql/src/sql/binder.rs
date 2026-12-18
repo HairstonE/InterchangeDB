@@ -386,6 +386,11 @@ impl<E: StorageEngine> Binder<E> {
         self.filter_pushdown.set(on);
     }
 
+    /// Whether the filter push (DB-68) is on. The plan cache key reads it.
+    pub fn filter_pushdown(&self) -> bool {
+        self.filter_pushdown.get()
+    }
+
     /// Bind `stmt`, whose text is `sql`. CREATE VIEW needs the text: a view is
     /// stored as the text of its query (DB-22).
     pub fn bind_with_source(&self, stmt: Statement, sql: &str) -> Result<LogicalPlan> {

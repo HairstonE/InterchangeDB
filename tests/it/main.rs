@@ -106,6 +106,7 @@ mod number_types_test;
 mod numeric_bare_test;
 mod open_lock_test;
 mod operator_tree_test;
+mod oracle_peek_read_test;
 mod plan_cache_test;
 mod planner_comparison_test;
 mod planner_determinism_test;

@@ -1,0 +1,183 @@
+{
+  "task": 296,
+  "message": "DB-73: measurement harness for version cleanup and the Q-118 guard test",
+  "parent": "4615ba189af2d7a81880bb3c187155f13e26e8d2",
+  "tier": "code",
+  "changed_paths": [
+    "Cargo.toml",
+    "benches/gc_version_cleanup.rs",
+    "tests/it/main.rs",
+    "tests/it/oracle_peek_read_test.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 21.5,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.2,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 18.9,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 891.2,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 725.0,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 1657.8,
+  "started_at": "2026-12-18T12:21:52Z",
+  "finished_at": "2026-12-18T12:49:30Z",
+  "diff_stat": {
+    "files": 4,
+    "insertions": 367,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-18T11:58:22+00:00",
+      "to": "2026-12-18T12:49:30+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 26,
+          "output": 10723,
+          "cache_write_5m": 0,
+          "cache_write_1h": 195980,
+          "cache_read": 1866886,
+          "responses": 10,
+          "usd": 3.9381852000000004
+        },
+        "claude-sonnet-5-5": {
+          "input": 84,
+          "output": 23607,
+          "cache_write_5m": 110240,
+          "cache_write_1h": 0,
+          "cache_read": 3526557,
+          "responses": 42,
+          "usd": 0.8644936999999999
+        },
+        "claude-opus-5-5": {
+          "input": 2,
+          "output": 3967,
+          "cache_write_5m": 798,
+          "cache_write_1h": 0,
+          "cache_read": 250039,
+          "responses": 1,
+          "usd": 0.1333458
+        }
+      },
+      "usd": 4.9360247
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 10,
+          "output": 2195,
+          "cache_write_5m": 22053,
+          "cache_write_1h": 0,
+          "cache_read": 74731,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.1691512
+        }
+      },
+      "usd": 0.1691512,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 5.1051759,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "benches/gc_version_cleanup.rs",
+        "line": 1,
+        "summary": "The task's 'Done when' asks for the quiet DOOMbench control numbers to be recorded on task 274, but the task text says they have not been taken yet, so the change is not yet done.",
+        "failure_scenario": "If the change lands now, step 1 of docs/plan-version-cleanup.md looks finished, yet task 274 still has no quiet control numbers (writer running, 3 passes). The only commit latencies so far were taken on tmpfs, where the fsync cost is left out. The harness itself is correct; this is a tracking gap, not a code defect, and a diff cannot fix it."
+      }
+    ],
+    "droid_file": "results/droid/20261218T122153Z-task296-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.2353102,
+    "input_tokens": 10,
+    "output_tokens": 2195
+  },
+  "perf": null,
+  "batch": {
+    "tasks": [
+      296
+    ],
+    "tested_tree": "9d005d40b8f9b24b14b472bfe71668d4d4bc88e0",
+    "position": 1
+  }
+}

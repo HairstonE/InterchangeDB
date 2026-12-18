@@ -108,6 +108,10 @@ harness = false
 name = "engine_ycsb"
 harness = false
 
+[[bench]]
+name = "gc_version_cleanup"
+harness = false
+
 [lints.clippy]
 all = "warn"
 

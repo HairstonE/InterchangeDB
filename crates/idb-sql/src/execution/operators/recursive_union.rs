@@ -36,6 +36,7 @@ pub(crate) const MAX_RECURSIVE_ROWS: usize = 1 << 24;
 
 thread_local! {
     static EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How many recursive unions this thread has started to run (DB-62): a
@@ -43,6 +44,13 @@ thread_local! {
 /// after one to count the ray walks it executed.
 pub fn recursive_union_executions() -> u64 {
     EXECUTIONS.with(|count| count.get())
+}
+
+/// How many rows the recursive unions on this thread have emitted, start and
+/// step rows together (DB-68): a test reads it around one statement to see
+/// how much of the walk a filter pushed into the start removed.
+pub fn recursive_union_rows() -> u64 {
+    ROWS.with(|count| count.get())
 }
 
 /// The rows the step's `WorkTableScan` reads; the `RecursiveUnion` fills it
@@ -193,6 +201,7 @@ impl Executor for RecursiveUnion {
                 });
             }
             self.total_rows += 1;
+            ROWS.with(|count| count.set(count.get() + 1));
             self.next_work.push(row.clone());
             return Ok(Some(row));
         }

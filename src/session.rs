@@ -172,6 +172,12 @@ impl<E: StorageEngine + 'static> Session<E> {
         self.share_derived = on;
     }
 
+    /// Test switch: turn off (or back on) the push of a filter on a derived
+    /// table into its plan (DB-68), so a test can compare the two.
+    pub fn set_filter_pushdown(&mut self, on: bool) {
+        self.binder.set_filter_pushdown(on);
+    }
+
     /// Swap the planner strategy for subsequent statements. Defaults to
     /// rule-based; the Phase 16/18 harness uses this to run the same
     /// workload through each `PlannerStrategy`. (Future: a `SET planner`

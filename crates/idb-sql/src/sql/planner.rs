@@ -1532,7 +1532,7 @@ where
 /// Resolve a FROM relation name to its schema. A derived alias (H4a) resolves
 /// to a synthetic schema over its output columns and shadows any catalog
 /// table of the same name; every other name is a catalog table.
-fn resolve_relation_schema<CatE>(
+pub(crate) fn resolve_relation_schema<CatE>(
     name: &str,
     derived: &[DerivedTable],
     catalog: &Catalog<CatE>,

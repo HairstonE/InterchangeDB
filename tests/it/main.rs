@@ -68,6 +68,7 @@ mod engine_conformance;
 mod exists_join_test;
 mod explain_goldens;
 mod fault_injection_test;
+mod filter_pushdown_test;
 mod float_test;
 mod function_equivalence_test;
 mod gc_test;

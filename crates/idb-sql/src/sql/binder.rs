@@ -12,7 +12,7 @@
 //! Each unsupported variant errors with a descriptive message so the
 //! caller learns *which* shape the binder rejected.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use sqlparser::ast::{
@@ -69,6 +69,7 @@ type BoundSelectItems = (
 
 mod cte;
 mod exists_join;
+mod filter_pushdown;
 mod insert_select;
 mod joined_write;
 mod table_function;
@@ -88,6 +89,9 @@ pub struct Binder<E: StorageEngine> {
     views_expanding: RefCell<Vec<String>>,
     /// `Some` while CREATE VIEW binds its query: the relations it names.
     view_deps: RefCell<Option<Vec<String>>>,
+    /// Whether a SELECT's filters are pushed into its derived tables (DB-68).
+    /// Always on but for tests, which turn it off to compare the two.
+    filter_pushdown: Cell<bool>,
 }
 
 /// A scope a statement's expressions resolve against. May span multiple
@@ -372,7 +376,14 @@ impl<E: StorageEngine> Binder<E> {
             params: RefCell::default(),
             views_expanding: RefCell::default(),
             view_deps: RefCell::default(),
+            filter_pushdown: Cell::new(true),
         }
+    }
+
+    /// Test switch: turn off (or back on) the push of filters into derived
+    /// tables (DB-68), so a test can compare the two.
+    pub fn set_filter_pushdown(&self, on: bool) {
+        self.filter_pushdown.set(on);
     }
 
     /// Bind `stmt`, whose text is `sql`. CREATE VIEW needs the text: a view is
@@ -951,14 +962,21 @@ impl<E: StorageEngine> Binder<E> {
     // -----------------------------------------------------------------------
 
     fn bind_query(&self, q: Query) -> Result<LogicalPlan> {
-        if q.with.is_some() {
-            return self.bind_with_query(q);
+        let mut plan = if q.with.is_some() {
+            self.bind_with_query(q)?
+        } else {
+            // Top-level: bind at depth 0 and keep only the plan. The derived-table
+            // schema ingredients (`input` / `output_aliases`) are discarded, so a
+            // top-level query never runs the output-typing pass — its type errors
+            // stay at executor build time, exactly as before.
+            self.bind_select_query(q, 0, Vec::new())?.plan
+        };
+        // DB-68: once the whole statement is bound, every planner and both
+        // execution models see the same plan with its filters pushed down.
+        if self.filter_pushdown.get() {
+            filter_pushdown::push_filters(&mut plan, &self.catalog)?;
         }
-        // Top-level: bind at depth 0 and keep only the plan. The derived-table
-        // schema ingredients (`input` / `output_aliases`) are discarded, so a
-        // top-level query never runs the output-typing pass — its type errors
-        // stay at executor build time, exactly as before.
-        Ok(self.bind_select_query(q, 0, Vec::new())?.plan)
+        Ok(plan)
     }
 
     /// Bind a SELECT body, returning the plan plus what a derived table needs

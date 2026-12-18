@@ -1,0 +1,393 @@
+# DB-68: a filter on a derived table (a view, a CTE use, a FROM subquery) is
+# pushed into its plan as far as each step is provably equivalent. For every
+# rule there is a case where the filter moves and a case where it must not;
+# the answers are the same either way. Every expected value below was read
+# from Postgres 18 with the same statements on TEMP tables and TEMP views
+# (this engine refuses TEMP views, so the file makes plain ones). The EXPLAIN
+# pins at the end show the filter below the derived boundary.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, 3, 50), (6, NULL, 60)
+
+statement ok
+CREATE TABLE u (id INT PRIMARY KEY, g INT, w INT)
+
+statement ok
+INSERT INTO u VALUES (1, 1, 100), (2, 2, 200), (3, 4, 400)
+
+statement ok
+CREATE VIEW pv AS SELECT id, g, v * 2 AS v2 FROM t
+
+statement ok
+CREATE VIEW wv AS SELECT id, g, row_number() OVER (ORDER BY id) AS rn FROM t
+
+statement ok
+CREATE VIEW wp AS SELECT id, g, row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM t
+
+statement ok
+CREATE VIEW av AS SELECT g, SUM(v) AS s, COUNT(*) AS n FROM t GROUP BY g
+
+statement ok
+CREATE VIEW hv AS SELECT g, SUM(v) AS s FROM t GROUP BY g HAVING SUM(v) > 40
+
+statement ok
+CREATE VIEW gv AS SELECT COUNT(*) AS n FROM t WHERE v > 1000
+
+statement ok
+CREATE VIEW dv AS SELECT DISTINCT g FROM t
+
+statement ok
+CREATE VIEW don AS SELECT DISTINCT ON (g) g, id FROM t ORDER BY g, id DESC
+
+statement ok
+CREATE VIEW lv AS SELECT id, g FROM t ORDER BY id LIMIT 3
+
+statement ok
+CREATE VIEW ov AS SELECT id, g, v FROM t ORDER BY v DESC
+
+statement ok
+CREATE VIEW uv AS SELECT g, v AS x FROM t UNION ALL SELECT g, w FROM u
+
+statement ok
+CREATE VIEW uc AS SELECT id AS k FROM t UNION ALL SELECT CAST(w AS BIGINT) FROM u
+
+statement ok
+CREATE VIEW ub AS SELECT g FROM lv UNION ALL SELECT g FROM u
+
+statement ok
+CREATE VIEW sev AS SELECT a.id, a.g FROM t a WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.g = a.g)
+
+statement ok
+CREATE VIEW rw AS WITH RECURSIVE r(id, n) AS (SELECT id, v FROM t UNION ALL SELECT id, n + 10 FROM r WHERE n < 40) SELECT id, n FROM r
+
+statement ok
+CREATE VIEW rc AS WITH RECURSIVE r(k, n) AS (SELECT 1, 0 UNION ALL SELECT k + 1, n + 1 FROM r WHERE n < 4) SELECT k, n FROM r
+
+statement ok
+CREATE VIEW rs AS WITH RECURSIVE r(a, b, n) AS (SELECT 1, 2, 0 UNION ALL SELECT b, a, n + 1 FROM r WHERE n < 3) SELECT a, b, n FROM r
+
+statement ok
+CREATE VIEW rj AS WITH RECURSIVE r(id, n) AS (SELECT id, 0 FROM t UNION ALL SELECT r.id, r.n + 1 FROM r JOIN u ON u.id = r.id WHERE r.n < 2) SELECT id, n FROM r
+
+statement ok
+CREATE VIEW n1 AS SELECT g, s FROM av
+
+statement ok
+CREATE VIEW n2 AS SELECT a.g, a.s, b.w FROM n1 a JOIN u b ON a.g = b.g
+
+statement ok
+CREATE VIEW tf AS SELECT t.id, gs.k FROM t JOIN LATERAL generate_series(1, t.g) AS gs(k) ON TRUE
+
+# Rule 1, pushed: a view's column is its input column; and an expression of it.
+query II
+SELECT id, v2 FROM pv WHERE g = 2 ORDER BY id
+----
+3 60
+4 80
+
+query II
+SELECT id, v2 FROM pv WHERE v2 > 70 ORDER BY id
+----
+4 80
+5 100
+6 120
+
+# Rule 1, not pushed: the window is not partitioned by the column, so the numbers count every row.
+query II
+SELECT id, rn FROM wv WHERE g = 2 ORDER BY id
+----
+3 3
+4 4
+
+# Rule 1, pushed: the window is partitioned by the column.
+query II
+SELECT id, rn FROM wp WHERE g = 2 ORDER BY id
+----
+3 1
+4 2
+
+# Rule 1, not pushed: the row number itself.
+query II
+SELECT id, g FROM wp WHERE rn = 2 ORDER BY id
+----
+2 1
+4 2
+
+# Rule 2, pushed: a group key.
+query III
+SELECT g, s, n FROM av WHERE g = 1
+----
+1 30 2
+
+# Rule 2, pushed: a group key under HAVING.
+query II
+SELECT g, s FROM hv WHERE g >= 2 ORDER BY g
+----
+2 70
+3 50
+
+# Rule 2, not pushed: an aggregate output.
+query I
+SELECT g FROM av WHERE s > 40 ORDER BY g
+----
+2
+3
+NULL
+
+# Rule 2, not pushed: a global aggregate gives one row on no input.
+query I
+SELECT n FROM gv WHERE n = 0
+----
+0
+
+# Rule 2, pushed: DISTINCT is a grouping.
+query I
+SELECT g FROM dv WHERE g > 1 ORDER BY g
+----
+2
+3
+
+# Rule 2, pushed: DISTINCT ON keeps one row per partition.
+query II
+SELECT g, id FROM don WHERE g = 2
+----
+2 4
+
+# Rule 3, not pushed: LIMIT keeps the first rows of the whole view.
+query I
+SELECT id FROM lv WHERE g = 2 ORDER BY id
+----
+3
+
+# Rule 3, pushed: a sort without LIMIT.
+query II
+SELECT id, v FROM ov WHERE g = 1 ORDER BY id
+----
+1 10
+2 20
+
+# Rule 4, pushed: every UNION ALL branch, by position.
+query II
+SELECT g, x FROM uv WHERE g = 1 ORDER BY x
+----
+1 10
+1 20
+1 100
+
+# Rule 4, pushed: through a branch's cast.
+query I
+SELECT k FROM uc WHERE k > 100 ORDER BY k
+----
+200
+400
+
+# Rule 4: one branch refuses (its LIMIT); the other takes the filter.
+query I
+SELECT g FROM ub WHERE g = 2 ORDER BY g
+----
+2
+2
+
+# Rule 5, pushed: an inner join copies the conjunct through the key to the other derived side.
+query III
+SELECT a.g, a.s, b.n FROM av a JOIN av b ON a.g = b.g WHERE a.g = 2
+----
+2 70 2
+
+# Rule 5, pushed: the preserved side of a LEFT JOIN, and copied through the ON key to the padded side.
+query II
+SELECT a.g, b.w FROM av a LEFT JOIN (SELECT g, w FROM u) b ON a.g = b.g WHERE a.g = 1
+----
+1 100
+
+# Rule 5, not pushed: a WHERE on the padded side of a LEFT JOIN.
+query II
+SELECT a.id, b.w FROM t a LEFT JOIN (SELECT g, w FROM u) b ON a.g = b.g WHERE b.w IS NULL ORDER BY a.id
+----
+5 NULL
+6 NULL
+
+query II
+SELECT a.id, b.w FROM t a LEFT JOIN (SELECT g, w FROM u) b ON a.g = b.g WHERE COALESCE(b.w, 0) = 0 ORDER BY a.id
+----
+5 NULL
+6 NULL
+
+# Rule 5, pushed: an ON conjunct on the padded side alone.
+query II
+SELECT a.id, b.w FROM t a LEFT JOIN (SELECT g, w FROM u) b ON a.g = b.g AND b.w > 150 ORDER BY a.id
+----
+1 NULL
+2 NULL
+3 200
+4 200
+5 NULL
+6 NULL
+
+# Rule 5, not pushed: an ON conjunct on the preserved side.
+query II
+SELECT a.g, b.w FROM av a LEFT JOIN (SELECT g, w FROM u) b ON a.g = b.g AND a.s > 40 ORDER BY a.g
+----
+1 NULL
+2 200
+3 NULL
+NULL NULL
+
+# Rule 5: semi and anti joins, the derived table on the left.
+query II
+SELECT a.g, a.s FROM av a WHERE EXISTS (SELECT 1 FROM u WHERE u.g = a.g) AND a.g >= 2
+----
+2 70
+
+query II
+SELECT a.g, a.s FROM av a WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.g = a.g) AND a.g >= 2
+----
+3 50
+
+query I
+SELECT id FROM sev WHERE g = 3
+----
+5
+
+# Rule 6, pushed: the step passes the column through.
+query II
+SELECT id, n FROM rw WHERE id = 2 ORDER BY n
+----
+2 20
+2 30
+2 40
+
+# Rule 6, pushed: the step joins another table and passes the column through.
+query II
+SELECT id, n FROM rj WHERE id = 2 ORDER BY n
+----
+2 0
+2 1
+2 2
+
+# Rule 6, not pushed: the step changes the column.
+query II
+SELECT k, n FROM rc WHERE k = 3
+----
+3 2
+
+# Rule 6, not pushed: the step swaps two columns.
+query III
+SELECT a, b, n FROM rs WHERE a = 2 ORDER BY n
+----
+2 1 1
+2 1 3
+
+# Rule 6, pushed for one column and not for the other.
+query II
+SELECT id, n FROM rw WHERE id = 1 AND n = 30
+----
+1 30
+
+# Rule 7: nested views, down to the base table.
+query III
+SELECT g, s, w FROM n2 WHERE g = 2
+----
+2 70 200
+
+# A table function: the filter goes into the items to its left.
+query II
+SELECT id, k FROM tf WHERE id = 3 ORDER BY k
+----
+3 1
+3 2
+
+# A CTE and a FROM subquery.
+query I
+WITH c AS (SELECT g, SUM(v) AS s FROM t GROUP BY g) SELECT s FROM c WHERE g = 3
+----
+50
+
+query I
+SELECT x FROM (SELECT v + 1 AS x, g FROM t) d WHERE g = 1 ORDER BY x
+----
+11
+21
+
+# Rule 8, not pushed: a conjunct with a subquery.
+query II
+SELECT g, s FROM av WHERE s > (SELECT MIN(v) FROM t) AND g IS NOT NULL ORDER BY g
+----
+1 30
+2 70
+3 50
+
+# Rule 8, not pushed: a correlated subquery; its other conjunct is pushed.
+query II
+SELECT a.g, a.s FROM av a WHERE a.s > (SELECT MIN(u.w) / 10 FROM u WHERE u.g = a.g) AND a.g < 3 ORDER BY a.g
+----
+1 30
+2 70
+
+# EXPLAIN: the filter sits below the derived boundary (rules 1, 2, 6, 7) or,
+# where it must not move, above it (rule 3). In the recursive view the start
+# reads one key (PkLookup); in the nested views the conjunct reaches the base
+# table under two views and is copied through the join key to `u`. The three
+# planners give the same trees here.
+query T
+EXPLAIN SELECT id, v2 FROM pv WHERE g = 2
+----
+Projection([0, 2])
+DerivedScan(pv)
+Compute[c0, c1, (c2 * 2)]
+Filter
+SeqScan(t)
+
+query T
+EXPLAIN SELECT g, s, n FROM av WHERE g = 1
+----
+Projection([0, 1, 2])
+DerivedScan(av)
+HashAggregate[group=(c1), SUM(c2), COUNT(*)]
+Filter
+SeqScan(t)
+
+query T
+EXPLAIN SELECT id FROM lv WHERE g = 2
+----
+Projection([0])
+Filter
+DerivedScan(lv)
+Limit(3)
+Projection([0, 1])
+Sort[0 ASC]
+SeqScan(t)
+
+query T
+EXPLAIN SELECT id, n FROM rw WHERE id = 2
+----
+Projection([0, 1])
+DerivedScan(rw)
+Projection([0, 1])
+RecursiveUnion(r)
+Start
+Projection([0, 2])
+PkLookup(t)
+Step
+Compute[c0, (c1 + 10)]
+Filter
+WorkTableScan(r)
+
+query T
+EXPLAIN SELECT g, s, w FROM n2 WHERE g = 2
+----
+Projection([0, 1, 2])
+DerivedScan(n2)
+Projection([0, 1, 4])
+HashJoin(outer_key=0, inner_key=1)
+DerivedScan(a)
+Projection([0, 1])
+DerivedScan(av)
+HashAggregate[group=(c1), SUM(c2), COUNT(*)]
+Filter
+SeqScan(t)
+Filter
+SeqScan(u)

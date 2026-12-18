@@ -1,0 +1,56 @@
+{
+  "task": 297,
+  "message": "F-23: the gate record names failed tests and their panic lines",
+  "parent": "bf866a524be03cb76de2a937a8c8d9316818a8fe",
+  "tier": "scripts",
+  "changed_paths": [
+    "scripts/factory/gate.py",
+    "scripts/factory/test_gate.py"
+  ],
+  "gates": [
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 28.6,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py && python3 -m unittest discover -s scripts/doombench -p test_*.py"
+    }
+  ],
+  "seconds_total": 28.6,
+  "started_at": "2026-12-18T14:02:20Z",
+  "finished_at": "2026-12-18T14:02:49Z",
+  "diff_stat": {
+    "files": 2,
+    "insertions": 129,
+    "deletions": 3
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-18T14:02:20+00:00",
+      "to": "2026-12-18T14:02:49+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {},
+      "usd": 0.0
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 0.0,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      297
+    ],
+    "tested_tree": "1b857d6625978756da2a8c4929b95860728d75c5",
+    "position": 1
+  }
+}

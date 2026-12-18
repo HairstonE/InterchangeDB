@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 PASS, FAIL, SKIPPED, NOT_BUILT = "pass", "fail", "skipped", "not_built"
 TAIL_LINES = 40
+FAILED_TESTS_MAX, PANIC_CHARS_MAX, PANIC_EXTRA_LINES, FAILED_TARGETS_MAX = 50, 1000, 5, 50
 KILL_GRACE_S = 5  # Between SIGTERM and SIGKILL of a timed out command's process group.
 TIMEOUT_FAST_S = 600  # fmt and clippy.
 TIMEOUT_TEST_S = 3600
@@ -71,6 +72,7 @@ class GateResult:
     command: str
     output_tail: str
     detail: object = None  # Data for the record, such as the review result.
+    failures: object = None  # On a failed stage: {"failed_tests": [...], "failed_targets": [...]}.
 
 
 def default_runner(argv, timeout=None, cwd=None, env=None, new_session=True, stdin=None):
@@ -206,6 +208,54 @@ def tail_of(text):
     return "\n".join(text.splitlines()[-TAIL_LINES:])
 
 
+FAILED_TEST_LINE = re.compile(r"^test (.+?) \.\.\. FAILED$")
+FAILED_SECTION_LINE = re.compile(r"^---- (.+) stdout ----$")
+FAILED_TARGET_LINE = re.compile(r"^\s+`(.+)`$")
+
+
+def failures_of(output):
+    """Failed test names with their panic text, and failed cargo targets, from a stage's FULL output.
+
+    The tail alone loses a test that fails early in a long run (task 293). Everything is bounded.
+    """
+    lines = output.splitlines()
+    names, panics = [], {}
+    for i, line in enumerate(lines):
+        failed = FAILED_TEST_LINE.match(line)
+        if failed and failed.group(1) not in names:
+            names.append(failed.group(1))
+        section = FAILED_SECTION_LINE.match(line)
+        if section and section.group(1) not in panics:
+            for j in range(i + 1, len(lines)):
+                if FAILED_SECTION_LINE.match(lines[j]) or lines[j] == "failures:":
+                    break
+                if "panicked at" in lines[j]:
+                    text = "\n".join(lines[j:j + 1 + PANIC_EXTRA_LINES])
+                    panics[section.group(1)] = text[:PANIC_CHARS_MAX]
+                    break
+    tests = [{"name": name, "panic": panics.get(name, "")} for name in names[:FAILED_TESTS_MAX]]
+    targets = []
+    for i, line in enumerate(lines):
+        if re.match(r"^error: \d+ targets? failed:$", line):
+            for later in lines[i + 1:]:
+                target = FAILED_TARGET_LINE.match(later)
+                if not target:
+                    break
+                targets.append(target.group(1)[:200])
+        elif line.startswith("error: test failed, to rerun pass `"):
+            targets.append(line.split("`")[1][:200])
+    return {"failed_tests": tests, "failed_targets": targets[:FAILED_TARGETS_MAX]}
+
+
+def print_failures(result):
+    for test in (result.failures or {}).get("failed_tests", []):
+        print(f"FAILED TEST: {test['name']}")
+        if test["panic"]:
+            print("    " + test["panic"].replace("\n", "\n    "))
+    for target in (result.failures or {}).get("failed_targets", []):
+        print(f"FAILED TARGET: {target}")
+
+
 def run_commands(ctx, commands, timeout_s, cwd=None, env=None):
     """Run commands in order; stop at the first failure. A timeout is a failure."""
     assert commands and timeout_s > 0
@@ -215,7 +265,8 @@ def run_commands(ctx, commands, timeout_s, cwd=None, env=None):
         result = ctx.runner(command, timeout=timeout_s, cwd=cwd or ctx.root, env=env)
         if result.timed_out or result.code != 0:
             note = f"\nTIMEOUT: killed after {timeout_s} s" if result.timed_out else ""
-            return GateResult(FAIL, ctx.clock() - start, shown, tail_of(result.output + note))
+            return GateResult(FAIL, ctx.clock() - start, shown, tail_of(result.output + note),
+                              failures=failures_of(result.output))
     return GateResult(PASS, ctx.clock() - start, shown, "")
 
 
@@ -369,7 +420,8 @@ def run_teeth(ctx):
                 )
                 if result.timed_out or result.code != 0:
                     note = f"\nTIMEOUT: {row} killed" if result.timed_out else f"\n{row}: exit {result.code}"
-                    return GateResult(FAIL, ctx.clock() - start, shown, tail_of(result.output + note))
+                    return GateResult(FAIL, ctx.clock() - start, shown, tail_of(result.output + note),
+                                      failures=failures_of(result.output))
             return GateResult(PASS, ctx.clock() - start, shown, "")
     except SnapshotError as error:
         return GateResult(FAIL, ctx.clock() - start, "git worktree add", str(error))
@@ -633,6 +685,7 @@ def commit_command(args, root, runner, gates=None, tracker=default_tracker, cloc
     print_summary(results, tier)
     if failed:
         print(f"GATE FAILED: {failed[0]}")
+        print_failures(failed[1])
         print(failed[1].output_tail)
         return 1
     if args.dry_run:
@@ -652,7 +705,8 @@ def record_and_commit(args, root, runner, tracker, tier, changed, results, start
         "changed_paths": changed,
         "gates": [
             {"name": n, "status": r.status, "seconds": round(r.seconds, 1), "command": r.command,
-             **({"packages": r.detail} if n.startswith("test-") and r.detail else {})}
+             **({"packages": r.detail} if n.startswith("test-") and r.detail else {}),
+             **(r.failures or {})}
             for n, r in results
         ],
         "seconds_total": round(seconds_total, 1),
@@ -821,6 +875,7 @@ def batch_command(args, root, runner, gates=None, tracker=default_tracker, clock
     if failed:
         restore(runner, root, start)
         print(f"BATCH FAILED: {failed[0]}")
+        print_failures(failed[1])
         print(failed[1].output_tail)
         return 1
     shared_seconds = clock() - began

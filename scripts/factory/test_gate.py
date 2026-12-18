@@ -1171,5 +1171,76 @@ class HookTest(unittest.TestCase):
         self.assertTrue(os.access(HOOK, os.X_OK))
 
 
+class FailedTestsTest(unittest.TestCase):
+    """Task 293 (F-23): a failed stage names its failed tests from the FULL output, not the tail."""
+
+    PLANTED = (
+        "running 3 tests\n"
+        "test early::one ... FAILED\n"
+        + "".join(f"test pass::t{i} ... ok\n" for i in range(gate.TAIL_LINES * 3))
+        + "\nfailures:\n\n---- early::one stdout ----\n"
+        "thread 'early::one' panicked at crates/x/src/lib.rs:10:5:\n"
+        "assertion `left == right` failed\n  left: 1\n right: 2\n"
+        + "".join(f"test pass::u{i} ... ok\n" for i in range(gate.TAIL_LINES * 3))
+        + "error: 1 target failed:\n    `-p interchangedb --test it`\n"
+    )
+
+    def run_stage(self, output, timed_out=False):
+        runner = FakeRunner({"cargo test": gate.RunResult(-1 if timed_out else 101, output, timed_out)})
+        ctx = gate.Context("/", runner, ["src/a.rs"], "code")
+        return gate.run_commands(ctx, [["cargo", "test"]], 60)
+
+    def test_planted_failure_survives_the_tail(self):
+        stage_result = self.run_stage(self.PLANTED)
+        self.assertNotIn("early::one", stage_result.output_tail)  # The tail lost it.
+        tests = stage_result.failures["failed_tests"]
+        self.assertEqual([t["name"] for t in tests], ["early::one"])
+        self.assertIn("panicked at crates/x/src/lib.rs:10:5", tests[0]["panic"])
+        self.assertIn("left: 1", tests[0]["panic"])
+        self.assertEqual(stage_result.failures["failed_targets"], ["-p interchangedb --test it"])
+        # The record entry and the console both carry it.
+        tmp, root = make_repo()
+        self.addCleanup(tmp.cleanup)
+        stage(root, "src/a.rs")
+        failing = gate.Gate("test-debug", lambda changed, tier: True, lambda ctx: stage_result)
+        code, out, _ = run_main(["commit", "--task", "7", "-m", "m"], root, FakeRunner(), gates=[failing])
+        self.assertEqual(code, 1)
+        self.assertLess(out.index("GATE FAILED: test-debug"), out.index("FAILED TEST: early::one"))
+        self.assertIn("panicked at crates/x/src/lib.rs:10:5", out)
+        gate.record_and_commit(mock.Mock(task=7, message="m"), root, FakeRunner(), lambda t, b: None,
+                               "code", ["src/a.rs"], [("test-debug", stage_result)], gate.utc_now(), 1.0)
+        record = json.loads(next(Path(root, "results/gates").glob("*.json")).read_text())
+        self.assertEqual(record["gates"][0]["failed_tests"][0]["name"], "early::one")
+
+    def test_timeout_without_failed_test(self):
+        stage_result = self.run_stage("running 1 test\nTIMEOUT\n", timed_out=True)
+        self.assertEqual(stage_result.failures, {"failed_tests": [], "failed_targets": []})
+
+    def test_bounds(self):
+        output = "".join(
+            f"test t::n{i} ... FAILED\n" for i in range(200)
+        ) + "failures:\n" + "".join(
+            f"\n---- t::n{i} stdout ----\nthread 'x' panicked at f.rs:1:1:\n" + "z" * 5000 + "\n"
+            for i in range(200)
+        )
+        failures = self.run_stage(output).failures
+        self.assertEqual(len(failures["failed_tests"]), gate.FAILED_TESTS_MAX)
+        self.assertTrue(all(0 < len(t["panic"]) <= gate.PANIC_CHARS_MAX for t in failures["failed_tests"]))
+
+    def test_pass_has_no_failure_noise(self):
+        self.assertIsNone(gate.GateResult(gate.PASS, 1.0, "c", "").failures)
+        ctx = gate.Context("/", FakeRunner(), ["src/a.rs"], "code")
+        passed = gate.run_commands(ctx, [["cargo", "test"]], 60)
+        self.assertIsNone(passed.failures)
+        tmp, root = make_repo()
+        self.addCleanup(tmp.cleanup)
+        stage(root, "src/a.rs")
+        gate.record_and_commit(mock.Mock(task=7, message="m"), root, FakeRunner(), lambda t, b: None,
+                               "code", ["src/a.rs"], [("test-debug", passed)], gate.utc_now(), 1.0)
+        record = json.loads(next(Path(root, "results/gates").glob("*.json")).read_text())
+        self.assertNotIn("failed_tests", record["gates"][0])
+        self.assertNotIn("failed_targets", record["gates"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

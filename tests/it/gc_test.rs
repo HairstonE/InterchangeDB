@@ -58,14 +58,16 @@ fn gc_removes_old_versions() {
 }
 
 #[test]
-fn gc_preserves_versions_above_watermark() {
+fn gc_keeps_reader_version_and_newest() {
     // Start a long-running read txn, then write new versions.
-    // GC should not remove versions above the long-running txn's read_ts.
+    // GC keeps the version the reader reads and the newest version. The
+    // version between them is read by no snapshot, so the interval rule
+    // removes it (DB-74, owner decision 2026-12-18).
     let (db, _dir) = setup();
 
     db.put(b"key", b"v1").unwrap();
 
-    // Long-running reader pins watermark.
+    // Long-running reader holds its snapshot.
     let reader = db.begin_txn(TxnMode::ReadOnly).unwrap();
     let _val = db.txn_get(reader, b"key").unwrap();
 
@@ -73,12 +75,11 @@ fn gc_preserves_versions_above_watermark() {
     db.put(b"key", b"v2").unwrap();
     db.put(b"key", b"v3").unwrap();
 
-    // GC — watermark is pinned at reader's read_ts.
-    // v2 and v3 are above watermark, v1 is below but it's the keeper.
+    // GC: v1 is the reader's version, v3 the newest; v2 is removed.
     let stats = db.gc().unwrap();
     assert_eq!(
-        stats.versions_removed, 0,
-        "All versions should be kept while reader is active"
+        stats.versions_removed, 1,
+        "Only the version no snapshot reads (v2) is removed while the reader is active"
     );
 
     // Reader still sees v1.
@@ -87,11 +88,11 @@ fn gc_preserves_versions_above_watermark() {
 
     db.commit_txn(reader).unwrap();
 
-    // Now GC can clean up — no active snapshots.
+    // Now GC can clean up v1, the one old version left.
     let stats2 = db.gc().unwrap();
-    assert!(
-        stats2.versions_removed >= 2,
-        "Should remove old versions after reader commits"
+    assert_eq!(
+        stats2.versions_removed, 1,
+        "Should remove the reader's version after the reader commits"
     );
 
     // Latest version still visible.

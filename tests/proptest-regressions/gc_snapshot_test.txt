@@ -6,3 +6,7 @@
 # everyone who runs the test benefits from these saved cases.
 cc cd104e702ccb1769545eda7c980ba25292a07ff76244d25ffd72bc75a36cf1c3 # shrinks to ops = [AutoPut([107], [118, 48]), ScanWithCleanup(0, 0)]
 cc 07220607d6bf22df60ce6c1c5e0e299c214492b379f809eaf7956637808586b5 # shrinks to ops = [ScanWithCleanup(0, 0), ScanWithCleanup(0, 0)]
+cc f09d0aee53a6d31e6922f89a8be74ccbb2148c79bae601fd2af436611c716054 # shrinks to ops = [Begin(0), ScanWithCleanup(0, 0), Cleanup]
+cc 9a411963d3b5d26e29c18547f0c959bd123f8f47fae9f67ff0d50641fd7fd69f # shrinks to ops = [Begin(0), ScanWithCleanup(0, 0), Cleanup]
+cc 2557e4ece476f952786946477bb75dec857b78438175f5d07613a6756684564d # shrinks to ops = [Begin(1), AutoPut([107], [118, 48]), Put(1, [107], [118, 48]), Checkpoint, ScanWithCleanup(0, 0)]
+cc 2e620eaea96b2db8c4b7eea6f5be4381ecd46894d5af7a2652d1d0f3ff87d870 # shrinks to ops = [Begin(1), Begin(0), ScanWithCleanup(0, 0), Checkpoint, Put(0, [107], [118, 48]), ScanWithCleanup(1, 0)]

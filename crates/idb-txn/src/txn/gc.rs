@@ -1,24 +1,28 @@
-//! Garbage collection for MVCC versions.
+//! Garbage collection for MVCC versions (DB-74, design
+//! `docs/plan-version-cleanup.md`, sections 2 and 3).
 //!
-//! Scans the engine for old versions that no active snapshot can see,
-//! and physically removes them. Without GC, the engine grows without bound.
+//! [`prune_key`] removes the versions of one user key that no live or future
+//! snapshot can read, by the interval rule: one version is kept per live
+//! snapshot, plus the newest committed version. [`gc_collect`] walks the
+//! engine once and prunes each user key in turn, so the memory it holds is the
+//! version chain of one key, not the database.
 //!
-//! ## Algorithm
-//!
-//! 1. Compute low-water mark = min(active snapshot read_ts values).
-//! 2. Full scan of engine, group versions by user key.
-//! 3. For each key's versions (newest first):
-//!    - Keep anything above the watermark.
-//!    - Keep the newest committed version below the watermark (the "current" value).
-//!    - Remove everything else below the watermark.
-//! 4. Batch-delete removed versions after scan completes.
+//! Tombstones are never removed (design step 3: tombstone removal waits for
+//! the crash sweep of step 5).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::common::Result;
 use crate::storage::StorageEngine;
-use crate::txn::mvcc::{decode_mvcc_key, decode_mvcc_value, MvccValue};
-use crate::txn::{Timestamp, TxnId};
+use crate::txn::mvcc::{
+    decode_mvcc_key, decode_mvcc_value, encode_mvcc_key_end, encode_mvcc_key_start, MvccValue,
+};
+use crate::txn::snapshot_registry::Horizon;
+use crate::txn::{Timestamp, TransactionManager, TxnId};
+
+/// A chain longer than this is corruption or a runaway writer, not a loop to
+/// run (design section 9).
+pub const MAX_VERSIONS_PER_KEY: usize = 100_000;
 
 /// Statistics from a garbage collection run.
 #[derive(Debug, Clone, Default)]
@@ -31,6 +35,30 @@ pub struct GcStats {
     pub tombstones_removed: u64,
     /// Distinct user keys processed.
     pub keys_processed: u64,
+    /// Writers known not to have committed (aborted or recovered unresolved)
+    /// that still have versions after the run: their tombstones, which stay
+    /// until step 5. Any other such writer has no version left.
+    pub not_committed_left: HashSet<TxnId>,
+}
+
+/// What [`prune_key`] did to one user key.
+#[derive(Debug, Clone, Default)]
+pub struct PruneStats {
+    /// Versions of the key found by the scan.
+    pub versions_scanned: u64,
+    /// Versions deleted.
+    pub versions_removed: u64,
+    /// Writers known not to have committed whose versions stay (tombstones).
+    pub not_committed_left: Vec<TxnId>,
+}
+
+/// What [`prune_key`] reads besides the engine and the horizon. No set is
+/// copied: each prune locks the transaction manager's sets once, for the
+/// lookups of one key.
+pub struct PruneView<'a> {
+    pub txn_mgr: &'a TransactionManager,
+    /// The pre-checkpoint heuristic mark, as in `mvcc::is_visible`.
+    pub checkpoint_ts: Timestamp,
 }
 
 /// Observability snapshot of current GC state, without running a collection.
@@ -61,121 +89,248 @@ pub struct GcStatus {
     pub current_timestamp: Timestamp,
 }
 
-/// Run garbage collection on the engine.
+/// Run garbage collection on the engine: one pass over the engine, and
+/// [`prune_key`] on each user key it finds (design section 3). Entries that do
+/// not decode as MVCC keys are skipped.
 ///
-/// Removes MVCC versions that are no longer visible to any active or future
-/// snapshot. Keeps the newest committed version per key below the watermark
-/// as the "current" value.
-///
-/// `committed_txns` maps txn_id -> commit_ts for visibility determination.
-/// `checkpoint_ts` is the watermark for pre-recovery assumed-committed versions.
+/// The pass does not collect the engine. It steps over every version, but
+/// holds only the user key it is on; `prune_key` holds that key's chain.
 pub fn gc_collect<E: StorageEngine>(
     engine: &E,
-    low_water_mark: Timestamp,
-    committed_txns: &HashMap<TxnId, Timestamp>,
-    checkpoint_ts: Timestamp,
-    non_committed: &HashSet<TxnId>,
+    horizon: &Horizon,
+    view: &PruneView<'_>,
 ) -> Result<GcStats> {
     let mut stats = GcStats::default();
-    let mut keys_to_delete: Vec<Vec<u8>> = Vec::new();
-
-    // Phase 1: Scan all versions, identify reclaimable ones.
-    // Collect into Vec first — can't mutate engine during scan.
-    let all_entries: Vec<(Vec<u8>, Vec<u8>)> = engine.scan(..).filter_map(|r| r.ok()).collect();
-
     let mut current_user_key: Option<Vec<u8>> = None;
-    let mut found_keeper = false;
-
-    for (encoded_key, encoded_value) in &all_entries {
-        // Decode MVCC key. Skip entries that don't decode (non-MVCC data).
-        let (user_key, version_ts) = match decode_mvcc_key(encoded_key) {
-            Ok(pair) => pair,
-            Err(_) => continue,
-        };
-
-        stats.versions_scanned += 1;
-
-        // New user key — reset tracking.
-        if current_user_key.as_ref() != Some(&user_key) {
-            current_user_key = Some(user_key.clone());
-            found_keeper = false;
-            stats.keys_processed += 1;
-        }
-
-        let mvcc_val = match decode_mvcc_value(encoded_value) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let version_txn_id = match &mvcc_val {
-            MvccValue::Value { txn_id, .. } => *txn_id,
-            MvccValue::Tombstone { txn_id } => *txn_id,
-        };
-
-        // DB-63 bug 1: a reader sees a version by its writer's COMMIT
-        // timestamp, which is above the write timestamp in the key. So the
-        // watermark is compared with the commit timestamp. The pre-checkpoint
-        // heuristic ("assume committed", commit = write timestamp) is
-        // overridden by definitive evidence the writer aborted or never
-        // committed, as in `mvcc::is_visible`.
-        let commit_ts = if non_committed.contains(&version_txn_id) {
-            None
-        } else {
-            match committed_txns.get(&version_txn_id) {
-                Some(commit_ts) => Some(*commit_ts),
-                None if version_ts <= checkpoint_ts => Some(version_ts),
-                None => None,
-            }
-        };
-
-        let Some(commit_ts) = commit_ts else {
-            // Not committed. At or above the watermark the writer may still
-            // be running: keep. Below it the writer aborted or never
-            // committed (a running writer's begin is registered, so its
-            // writes are above the watermark): remove.
-            if version_ts >= low_water_mark {
-                continue;
-            }
-            keys_to_delete.push(encoded_key.clone());
-            match &mvcc_val {
-                MvccValue::Tombstone { .. } => stats.tombstones_removed += 1,
-                _ => stats.versions_removed += 1,
-            }
+    for entry in engine.scan(..) {
+        let (encoded_key, _) = entry?;
+        let Ok((user_key, _)) = decode_mvcc_key(&encoded_key) else {
             continue;
         };
-
-        // Committed at or above the watermark — keep (a live snapshot or a
-        // later one may read it).
-        if commit_ts >= low_water_mark {
+        if current_user_key.as_ref() == Some(&user_key) {
             continue;
         }
-
-        // Committed version below watermark.
-        if !found_keeper {
-            // This is the newest committed version below watermark — keep it.
-            found_keeper = true;
-
-            // Special case: if the keeper is a tombstone and it's the last
-            // version for this key (no older versions will follow since we
-            // process newest-first and this is the first below WM), we could
-            // remove it. But we can't know if older versions follow without
-            // lookahead. Mark it as keeper for now — a second GC pass would
-            // clean it up.
-            continue;
-        }
-
-        // Older committed version below watermark — superseded by the keeper.
-        keys_to_delete.push(encoded_key.clone());
-        match &mvcc_val {
-            MvccValue::Tombstone { .. } => stats.tombstones_removed += 1,
-            _ => stats.versions_removed += 1,
-        }
+        let pruned = prune_key(engine, &user_key, horizon, view)?;
+        stats.keys_processed += 1;
+        stats.versions_scanned += pruned.versions_scanned;
+        stats.versions_removed += pruned.versions_removed;
+        stats.not_committed_left.extend(pruned.not_committed_left);
+        current_user_key = Some(user_key);
     }
-
-    // Phase 2: Batch-delete reclaimable versions.
-    for key in &keys_to_delete {
-        engine.delete(key)?;
-    }
-
     Ok(stats)
+}
+
+/// One version of the chain under prune, newest first.
+struct ChainVersion {
+    encoded_key: Vec<u8>,
+    write_ts: Timestamp,
+    txn_id: TxnId,
+    tombstone: bool,
+}
+
+/// How the prune sees one version's writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writer {
+    Committed(Timestamp),
+    NotCommitted,
+    /// Not known to have committed or aborted: kept, and skipped by the rule.
+    Running,
+}
+
+/// Remove the versions of `user_key` that no live or future snapshot can read
+/// (design section 2, the interval rule judged by commit time). Deletes run
+/// oldest first. Tombstones stay.
+///
+/// # The rule
+///
+/// Committed versions are ordered by commit timestamp `c`. Let `c_newer` be
+/// the commit timestamp of the next newer committed version of the key (none
+/// for the newest). A committed version `V` stays if and only if
+///
+/// 1. `V` is the newest committed version, or `c_newer >= horizon.peek`, or
+/// 2. some live snapshot `s` has `c_V <= s <= c_newer`.
+///
+/// # Why it never removes a version a snapshot can read
+///
+/// A snapshot `s` reads a key's newest version visible to it. Visible means
+/// committed with `c <= s` in the committed map the reader looked at.
+///
+/// - Every commit with `c < s` is in that map. `assign_commit_ts` draws `c`
+///   and publishes it under the active mutex, and a snapshot is drawn under
+///   the same mutex (`begin`, `statement_snapshot`), so the commit finished
+///   before the snapshot was drawn.
+/// - A commit with `c == s` may or may not be in it. A statement snapshot is
+///   the oracle peek, which a later commit can draw. The reader then sees
+///   that version only if the commit published before the reader read the
+///   map. (A transaction snapshot is a drawn timestamp, so no commit equals
+///   it.)
+/// - A commit with `c > s` is never visible.
+///
+/// So `s` reads either the version with `c == s` or the newest version with
+/// `c < s`. The first has `c_V == s <= c_newer`. The second has
+/// `c_newer >= s`, because a newer version with `c < s` would be newer than
+/// it. Both satisfy clause 2. The upper bound must be `<=`, not `<`: with
+/// `<`, the version below a commit at exactly `s` is removed while `s` may
+/// still read it. The lower bound must be `<=`: the version at exactly `s`
+/// may be the one `s` reads.
+///
+/// Snapshots drawn after the horizon have `s >= peek` (the order rule of
+/// `snapshot_registry`). The same two cases put `s` in `[c_V, c_newer]`, so
+/// `c_newer >= peek`: clause 1.
+///
+/// A version whose writer is not yet in the committed map is kept, and the
+/// rule skips it. If it commits later, skipping it only raised the `c_newer`
+/// of the version below it, which keeps more. Versions whose map entry was
+/// dropped at a checkpoint use `c = write_ts`; the checkpoint drops only
+/// entries below every live snapshot (`Database::checkpoint`), so every
+/// snapshot judges them the same way (design section 2, "Pruned
+/// committed-map entries").
+pub fn prune_key<E: StorageEngine>(
+    engine: &E,
+    user_key: &[u8],
+    horizon: &Horizon,
+    view: &PruneView<'_>,
+) -> Result<PruneStats> {
+    let chain = scan_chain(engine, user_key)?;
+    let writers = classify_writers(&chain, view);
+    assert_eq!(writers.len(), chain.len());
+
+    let mut stats = PruneStats {
+        versions_scanned: chain.len() as u64,
+        ..PruneStats::default()
+    };
+    let mut dead: Vec<&[u8]> = Vec::new();
+    // Commit timestamp of the next newer committed version; none above the
+    // newest.
+    let mut newer_commit_ts: Option<Timestamp> = None;
+    for (version, writer) in chain.iter().zip(&writers) {
+        let remove = match *writer {
+            Writer::Running => false,
+            Writer::NotCommitted => {
+                if version.tombstone {
+                    stats.not_committed_left.push(version.txn_id);
+                }
+                true
+            }
+            Writer::Committed(commit_ts) => {
+                // Within one key, key order is commit order (the writer
+                // holds the key lock from write to commit; two versions of
+                // one writer share a commit timestamp).
+                assert!(
+                    newer_commit_ts.is_none_or(|newer| commit_ts <= newer),
+                    "versions of one key out of commit order"
+                );
+                let needed = needed(horizon, commit_ts, newer_commit_ts);
+                newer_commit_ts = Some(commit_ts);
+                !needed
+            }
+        };
+        if remove && !version.tombstone {
+            dead.push(&version.encoded_key);
+        }
+    }
+
+    // Oldest first (design section 2).
+    for encoded_key in dead.iter().rev() {
+        engine.delete(encoded_key)?;
+    }
+    stats.versions_removed = dead.len() as u64;
+    assert!(stats.versions_removed <= stats.versions_scanned);
+    Ok(stats)
+}
+
+/// The interval rule for one committed version; see [`prune_key`].
+fn needed(horizon: &Horizon, commit_ts: Timestamp, newer_commit_ts: Option<Timestamp>) -> bool {
+    let Some(newer_commit_ts) = newer_commit_ts else {
+        return true;
+    };
+    assert!(commit_ts <= newer_commit_ts);
+    if newer_commit_ts >= horizon.peek {
+        return true;
+    }
+    // The first live snapshot at or after `commit_ts` (the list is sorted).
+    let first = horizon
+        .live
+        .partition_point(|snapshot| *snapshot < commit_ts);
+    horizon
+        .live
+        .get(first)
+        .is_some_and(|snapshot| *snapshot <= newer_commit_ts)
+}
+
+/// Every version of `user_key`, newest first, without the values.
+fn scan_chain<E: StorageEngine>(engine: &E, user_key: &[u8]) -> Result<Vec<ChainVersion>> {
+    let range = encode_mvcc_key_start(user_key)..=encode_mvcc_key_end(user_key);
+    let mut chain = Vec::new();
+    for entry in engine.scan(range) {
+        let (encoded_key, encoded_value) = entry?;
+        let (found_key, write_ts) = decode_mvcc_key(&encoded_key)?;
+        assert_eq!(found_key, user_key, "a key range holds one user key");
+        let (txn_id, tombstone) = match decode_mvcc_value(&encoded_value)? {
+            MvccValue::Value { txn_id, .. } => (txn_id, false),
+            MvccValue::Tombstone { txn_id } => (txn_id, true),
+        };
+        chain.push(ChainVersion {
+            encoded_key,
+            write_ts,
+            txn_id,
+            tombstone,
+        });
+        assert!(
+            chain.len() <= MAX_VERSIONS_PER_KEY,
+            "more than {MAX_VERSIONS_PER_KEY} versions of one key"
+        );
+    }
+    Ok(chain)
+}
+
+/// Each version's writer, judged at one instant: under the active mutex, with
+/// the committed map, the aborted set and the unresolved set read while it is
+/// held (the order `assign_commit_ts` and `abort` use: the active mutex
+/// first). A writer moves between these sets only under the active mutex, so
+/// each writer is in exactly one state here:
+///
+/// - in the committed map: committed (a committing writer is also still
+///   active; the map decides, as in `mvcc::is_visible`);
+/// - active: running. Kept, and skipped by the rule (DB-74 gate review:
+///   the pre-checkpoint heuristic judged a running writer that wrote before
+///   the checkpoint committed, and the rule then removed the committed
+///   version below it, which is the visible version again if the writer
+///   aborts);
+/// - aborted or recovered unresolved: not committed;
+/// - none of these: the writer finished and a checkpoint dropped its map
+///   entry (`prune_committed_below`), so it committed at or before
+///   `checkpoint_ts`, and `c = write_ts` (the heuristic). A finished writer
+///   that is not in the map with a write after `checkpoint_ts` is not
+///   expected; it is kept.
+fn classify_writers(chain: &[ChainVersion], view: &PruneView<'_>) -> Vec<Writer> {
+    let txn_mgr = view.txn_mgr;
+    let active = txn_mgr.active_txns.lock();
+    let committed = txn_mgr.committed_txns.read();
+    let aborted = txn_mgr.aborted_txns.read();
+    let unresolved = txn_mgr.uncommitted_txns.read();
+    chain
+        .iter()
+        .map(|version| {
+            if let Some(commit_ts) = committed.get(&version.txn_id) {
+                return Writer::Committed(*commit_ts);
+            }
+            if let Some(writer) = active.get(&version.txn_id) {
+                // Txn ids are never reused: the version is this writer's.
+                assert!(
+                    writer.begin_ts < version.write_ts,
+                    "a running writer's version is written after its begin"
+                );
+                return Writer::Running;
+            }
+            if aborted.contains(&version.txn_id) || unresolved.contains(&version.txn_id) {
+                return Writer::NotCommitted;
+            }
+            if version.write_ts <= view.checkpoint_ts {
+                Writer::Committed(version.write_ts)
+            } else {
+                Writer::Running
+            }
+        })
+        .collect()
 }

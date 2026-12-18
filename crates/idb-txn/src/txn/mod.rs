@@ -541,13 +541,30 @@ impl TransactionManager {
         self.aborted_txns.read().clone()
     }
 
-    /// Union of recovery-loaded uncommitted and in-memory aborted txn ids —
-    /// the set of all writers known *not* to have committed. Used by MVCC
-    /// visibility to override the "pre-checkpoint = assumed committed"
-    /// heuristic when we have definitive evidence the writer didn't commit.
+    /// Every writer not known to have committed: the running transactions,
+    /// the in-memory aborted ones, and the recovery-loaded unresolved ones.
+    /// Used by MVCC visibility to override the "pre-checkpoint = assumed
+    /// committed" heuristic. A committing writer is here and in the committed
+    /// map at once; visibility checks the map first.
+    ///
+    /// DB-74: running writers are included. A running writer that wrote
+    /// before the last checkpoint is not in the committed map and has a write
+    /// timestamp at or below `checkpoint_ts`, so without it the heuristic
+    /// judged its uncommitted version committed (a dirty read, and a lost
+    /// value once cleanup removed the version below it).
+    ///
+    /// The active set is read first, under its mutex, and the other sets
+    /// while it is held: `commit` and `abort` leave the active set under the
+    /// same mutex, after `assign_commit_ts` published the commit or `abort`
+    /// inserted the id into the aborted set. So every writer is in this set,
+    /// or already in the committed map, or finished long enough ago that a
+    /// checkpoint dropped its map entry. A caller reads this before the
+    /// committed map: the lock order is the active mutex, then the map.
     pub fn known_not_committed(&self) -> HashSet<TxnId> {
+        let active = self.active_txns.lock();
         let mut set = self.uncommitted_txns.read().clone();
         set.extend(self.aborted_txns.read().iter());
+        set.extend(active.keys());
         set
     }
 

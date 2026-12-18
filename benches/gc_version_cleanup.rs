@@ -8,6 +8,15 @@
 //! stepping over the dead versions against opening a fresh scan at the next
 //! key (the stand-in for a seek).
 //!
+//! Part 3 (DB-74, step 3): `Database::gc` on the database after the last
+//! stage (no snapshot held): its peak heap growth, measured by a counting
+//! global allocator, its time, and the versions it removed.
+//!
+//! Part 4 (DB-74, step 3): the cost of one `prune_key` (design section 2):
+//! per key, with deletes, with nothing to delete, and the scan of what is
+//! kept; for the interval rule and, once, the simple minimum-snapshot rule as
+//! the reference.
+//!
 //! Run: `cargo bench -j 2 --bench gc_version_cleanup`
 //! Both parts run per engine of `testkit::for_each_engine!`, 3 passes each;
 //! the tables print the median and the min..max spread over the passes.
@@ -15,15 +24,20 @@
 //! The WAL directory is a temp dir. On a RAM disk (`/tmp` here is tmpfs) the
 //! fsync is nearly free, so commit latency then excludes real disk cost.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use interchangedb::database::Database;
 use interchangedb::storage::StorageEngine;
+use interchangedb::txn::gc::{prune_key, PruneView};
 use interchangedb::txn::mvcc::{
     decode_mvcc_key, encode_mvcc_key, encode_mvcc_key_end, encode_mvcc_key_start,
     encode_mvcc_value, MvccValue,
 };
-use interchangedb::txn::{Timestamp, TxnId, TxnMode};
+use interchangedb::txn::snapshot_registry::Horizon;
+use interchangedb::txn::{Timestamp, TransactionManager, TxnId, TxnMode};
+use interchangedb::wal::Lsn;
 use interchangedb::wal::SyncMode;
 use testkit::handles::Built;
 
@@ -36,6 +50,49 @@ const PAIR_STAGES: [usize; 3] = [0, 1000, 3000];
 const DEAD_VERSIONS: [usize; 7] = [1, 2, 4, 8, 16, 64, 256];
 /// Repeats of one step or seek operation, to lift it above the timer.
 const MICRO_REPEATS: usize = 2000;
+
+/// The system allocator, counting live heap bytes and their peak, so part 3
+/// can read the peak heap growth of one call.
+struct CountingAllocator;
+
+static HEAP_LIVE: AtomicUsize = AtomicUsize::new(0);
+static HEAP_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            let live = HEAP_LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            HEAP_PEAK.fetch_max(live, Ordering::Relaxed);
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) };
+        HEAP_LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// Run `f` and return its result and the peak heap growth above the live
+/// heap at the start, in bytes.
+fn peak_heap_growth<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let base = HEAP_LIVE.load(Ordering::Relaxed);
+    HEAP_PEAK.store(base, Ordering::Relaxed);
+    let result = f();
+    (result, HEAP_PEAK.load(Ordering::Relaxed) - base)
+}
+
+/// Part 3: one `gc` on the last stage's database.
+#[derive(Clone, Copy)]
+struct GcRun {
+    peak_kib: f64,
+    ms: f64,
+    versions_removed: u64,
+}
 
 fn hot_key(index: usize) -> Vec<u8> {
     format!("hot{index}").into_bytes()
@@ -66,7 +123,7 @@ fn count_versions<E: StorageEngine>(engine: &E, user_key: &[u8]) -> usize {
 
 /// One pass of part 1 on one engine: a single database grows through the
 /// stages, so stage 3000 is stage 1000 plus 2000 more pairs.
-fn run_stages<E: StorageEngine>(built: Built<E>) -> Vec<Stage> {
+fn run_stages<E: StorageEngine>(built: Built<E>) -> (Vec<Stage>, GcRun) {
     let (engine, _engine_dir) = built.into_parts();
     let wal_dir = tempfile::tempdir().unwrap();
     let db = Database::open_with_sync_mode(wal_dir.path(), engine, SYNC_MODE).unwrap();
@@ -110,7 +167,14 @@ fn run_stages<E: StorageEngine>(built: Built<E>) -> Vec<Stage> {
             },
         });
     }
-    stages
+    let started = Instant::now();
+    let (stats, peak_bytes) = peak_heap_growth(|| db.gc().unwrap());
+    let gc = GcRun {
+        peak_kib: peak_bytes as f64 / 1024.0,
+        ms: started.elapsed().as_secs_f64() * 1e3,
+        versions_removed: stats.versions_removed,
+    };
+    (stages, gc)
 }
 
 /// One pass of part 2 on one engine: (step ns, seek ns) per dead-version count.
@@ -156,6 +220,154 @@ fn run_micro<E: StorageEngine>(make: fn() -> Built<E>) -> Vec<(f64, f64)> {
             (step_ns, seek_ns)
         })
         .collect()
+}
+
+/// Part 4 shapes: (versions per key, live snapshots). The snapshots begin
+/// after the first commits, one each, so the interval rule keeps one version
+/// per snapshot plus the newest. (7, 5) is the design's estimate (section 2).
+const PRUNE_SHAPES: [(usize, usize); 2] = [(7, 5), (64, 5)];
+/// Keys per shape; the per-prune figures are averages over them.
+const PRUNE_KEYS: usize = 200;
+
+/// Part 4 on one engine and one shape, for one rule.
+#[derive(Clone, Copy)]
+struct PruneRun {
+    scan_ns: f64,
+    prune_delete_ns: f64,
+    prune_keep_ns: f64,
+    deleted_per_key: f64,
+    kept_per_key: f64,
+}
+
+/// `PRUNE_KEYS` keys, each with `versions` committed versions, written
+/// interleaved so every key has the same history, and `snapshots` read-only
+/// transactions begun after the first commits (kept open).
+fn build_chains<E: StorageEngine>(
+    engine: &E,
+    mgr: &TransactionManager,
+    versions: usize,
+    snapshots: usize,
+) {
+    for version in 0..versions {
+        for key in 0..PRUNE_KEYS {
+            let txn = mgr.begin(TxnMode::ReadWrite, Lsn::INVALID).unwrap();
+            let write_ts = mgr.next_write_ts();
+            let value = MvccValue::Value {
+                txn_id: txn,
+                data: vec![version as u8; 8],
+            };
+            engine
+                .put(
+                    &encode_mvcc_key(&prune_key_name(key), write_ts),
+                    &encode_mvcc_value(&value),
+                )
+                .unwrap();
+            mgr.assign_commit_ts(txn).unwrap();
+            mgr.commit(txn).unwrap();
+        }
+        if version < snapshots {
+            mgr.begin(TxnMode::ReadOnly, Lsn::INVALID).unwrap();
+        }
+    }
+}
+
+fn prune_key_name(index: usize) -> Vec<u8> {
+    format!("p{index:04}").into_bytes()
+}
+
+/// One pass of part 4: the interval rule with the registry's horizon, and the
+/// simple minimum-snapshot rule as the reference (design "Measurement plan").
+/// The minimum rule is the interval rule with no live snapshot and the peek at
+/// the oldest snapshot: it keeps every version whose next newer version
+/// commits at or after the oldest snapshot.
+fn run_prune<E: StorageEngine>(
+    make: fn() -> Built<E>,
+    versions: usize,
+    snapshots: usize,
+) -> [PruneRun; 2] {
+    [false, true].map(|minimum_rule| {
+        let built = make();
+        let engine = built.get();
+        let mgr = TransactionManager::new();
+        build_chains(engine, &mgr, versions, snapshots);
+        engine.flush().unwrap();
+        let mut horizon = mgr.horizon();
+        assert_eq!(horizon.live.len(), snapshots);
+        if minimum_rule {
+            horizon = Horizon {
+                peek: horizon.low_water_mark(),
+                live: Vec::new(),
+            };
+        }
+        let view = PruneView {
+            txn_mgr: &mgr,
+            checkpoint_ts: mgr.checkpoint_ts(),
+        };
+        let keys: Vec<Vec<u8>> = (0..PRUNE_KEYS).map(prune_key_name).collect();
+        let per_key = |started: Instant| started.elapsed().as_nanos() as f64 / PRUNE_KEYS as f64;
+
+        let started = Instant::now();
+        let mut deleted = 0;
+        for key in &keys {
+            deleted += prune_key(engine, key, &horizon, &view)
+                .unwrap()
+                .versions_removed;
+        }
+        let prune_delete_ns = per_key(started);
+
+        let started = Instant::now();
+        for key in &keys {
+            assert_eq!(
+                prune_key(engine, key, &horizon, &view)
+                    .unwrap()
+                    .versions_removed,
+                0
+            );
+        }
+        let prune_keep_ns = per_key(started);
+
+        let started = Instant::now();
+        let kept: usize = keys.iter().map(|key| count_versions(engine, key)).sum();
+        let scan_ns = per_key(started);
+        PruneRun {
+            scan_ns,
+            prune_delete_ns,
+            prune_keep_ns,
+            deleted_per_key: deleted as f64 / PRUNE_KEYS as f64,
+            kept_per_key: kept as f64 / PRUNE_KEYS as f64,
+        }
+    })
+}
+
+fn report_prune(engine: &str, shape: (usize, usize), passes: &[[PruneRun; 2]]) {
+    let (versions, snapshots) = shape;
+    println!("\n[{engine}] part 4: prune_key, {versions} versions per key, {snapshots} live snapshots, ns per key, median (min..max)");
+    println!(
+        "{:>8} | {:>8} | {:>8} | {:>22} | {:>22} | {:>22}",
+        "rule",
+        "deleted",
+        "kept",
+        "prune with deletes ns",
+        "prune, nothing to do ns",
+        "scan of the kept ns"
+    );
+    for (index, rule) in ["interval", "minimum"].iter().enumerate() {
+        let column = |f: fn(&PruneRun) -> f64, precision| {
+            spread(
+                passes.iter().map(|pass| f(&pass[index])).collect(),
+                precision,
+            )
+        };
+        println!(
+            "{:>8} | {:>8} | {:>8} | {:>22} | {:>22} | {:>22}",
+            rule,
+            column(|run| run.deleted_per_key, 1),
+            column(|run| run.kept_per_key, 1),
+            column(|run| run.prune_delete_ns, 0),
+            column(|run| run.prune_keep_ns, 0),
+            column(|run| run.scan_ns, 0),
+        );
+    }
 }
 
 /// "median (min..max)" of one metric over the passes.
@@ -204,6 +416,27 @@ fn report_stages(engine: &str, passes: &[Vec<Stage>]) {
     }
 }
 
+fn report_gc(engine: &str, passes: &[GcRun]) {
+    let pairs = PAIR_STAGES[PAIR_STAGES.len() - 1];
+    println!("\n[{engine}] part 3: gc on the {pairs}-pair database, median (min..max)");
+    println!(
+        "{:>24} | {:>24} | {:>16}",
+        "peak heap growth KiB", "gc ms", "versions removed"
+    );
+    println!(
+        "{:>24} | {:>24} | {:>16}",
+        spread(passes.iter().map(|run| run.peak_kib).collect(), 1),
+        spread(passes.iter().map(|run| run.ms).collect(), 3),
+        spread(
+            passes
+                .iter()
+                .map(|run| run.versions_removed as f64)
+                .collect(),
+            0
+        ),
+    );
+}
+
 fn report_micro(engine: &str, passes: &[Vec<(f64, f64)>]) {
     println!("\n[{engine}] part 2: step over dead versions vs fresh scan at the next key, ns/op, median (min..max)");
     println!(
@@ -224,10 +457,17 @@ fn report_micro(engine: &str, passes: &[Vec<(f64, f64)>]) {
 
 macro_rules! run_engine {
     ($name:ident, $ty:ty, $ctor:path) => {
-        let stages: Vec<_> = (0..PASSES).map(|_| run_stages($ctor())).collect();
+        let (stages, gc): (Vec<_>, Vec<_>) = (0..PASSES).map(|_| run_stages($ctor())).unzip();
         report_stages(stringify!($name), &stages);
+        report_gc(stringify!($name), &gc);
         let micro: Vec<_> = (0..PASSES).map(|_| run_micro::<$ty>($ctor)).collect();
         report_micro(stringify!($name), &micro);
+        for shape in PRUNE_SHAPES {
+            let prune: Vec<_> = (0..PASSES)
+                .map(|_| run_prune::<$ty>($ctor, shape.0, shape.1))
+                .collect();
+            report_prune(stringify!($name), shape, &prune);
+        }
     };
 }
 

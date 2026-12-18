@@ -16,6 +16,8 @@ mod bpm_swap_shuttle;
 #[cfg(feature = "shuttle")]
 mod btree_scan_shuttle;
 #[cfg(feature = "shuttle")]
+mod gc_interval_shuttle;
+#[cfg(feature = "shuttle")]
 mod gc_registry_shuttle;
 #[cfg(feature = "shuttle")]
 mod txn_checkpoint_shuttle;
@@ -73,6 +75,7 @@ mod fault_injection_test;
 mod filter_pushdown_test;
 mod float_test;
 mod function_equivalence_test;
+mod gc_prune_test;
 mod gc_snapshot_test;
 mod gc_test;
 mod generated_keys_test;

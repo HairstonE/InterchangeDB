@@ -1,0 +1,231 @@
+{
+  "task": 302,
+  "message": "DB-74: interval prune and streaming gc_collect",
+  "parent": "21f0c5d346d1a983cf4755a914bcf41bd8f88676",
+  "tier": "code",
+  "changed_paths": [
+    "benches/gc_version_cleanup.rs",
+    "crates/idb-txn/src/txn/engine.rs",
+    "crates/idb-txn/src/txn/gc.rs",
+    "crates/idb-txn/src/txn/mod.rs",
+    "docs/plan-version-cleanup.md",
+    "src/database.rs",
+    "testkit/src/workload.rs",
+    "tests/it/gc_interval_shuttle.rs",
+    "tests/it/gc_prune_test.rs",
+    "tests/it/gc_snapshot_test.rs",
+    "tests/it/gc_test.rs",
+    "tests/it/main.rs",
+    "tests/proptest-regressions/gc_snapshot_test.txt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 189.9,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 50.0,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 591.2,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p idb-txn -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "idb-txn",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 633.5,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p idb-txn -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "idb-txn",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "pass",
+      "seconds": 415.9,
+      "command": "cargo test --release --features shuttle --test it shuttle -j 2"
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1043.2,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4; teeth/run.sh T-4b; teeth/run.sh Q-56"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 2927.0,
+  "started_at": "2026-12-18T22:42:14Z",
+  "finished_at": "2026-12-18T23:31:39Z",
+  "diff_stat": {
+    "files": 13,
+    "insertions": 1423,
+    "deletions": 223
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-18T14:02:52+00:00",
+      "to": "2026-12-18T23:31:39+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 280,
+          "output": 78446,
+          "cache_write_5m": 0,
+          "cache_write_1h": 475715,
+          "cache_read": 26695707,
+          "responses": 104,
+          "usd": 16.090661400000002
+        },
+        "claude-opus-5-5": {
+          "input": 624,
+          "output": 223760,
+          "cache_write_5m": 5831113,
+          "cache_write_1h": 0,
+          "cache_read": 57593453,
+          "responses": 271,
+          "usd": 45.151951600000004
+        },
+        "claude-haiku-5-5": {
+          "input": 30,
+          "output": 28385,
+          "cache_write_5m": 108940,
+          "cache_write_1h": 0,
+          "cache_read": 1106274,
+          "responses": 15,
+          "usd": 0.03887574
+        },
+        "claude-sonnet-5-5": {
+          "input": 364,
+          "output": 59987,
+          "cache_write_5m": 675826,
+          "cache_write_1h": 0,
+          "cache_read": 28345846,
+          "responses": 178,
+          "usd": 5.1247476
+        }
+      },
+      "usd": 66.40623634
+    },
+    "droid": {
+      "runs": 10,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 234,
+          "output": 79061,
+          "cache_write_5m": 510103,
+          "cache_write_1h": 0,
+          "cache_read": 6995043,
+          "runs": 10,
+          "factory_credits": 0,
+          "usd": 5.5316795999999995
+        }
+      },
+      "usd": 5.5316795999999995,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 71.93791594000001,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-txn/src/txn/gc.rs",
+        "line": 268,
+        "summary": "`gc` used to skip a stored entry whose key looks like a version key but whose value is not a version value; now `scan_chain` returns that decode error with `?`, so the whole `gc` call fails at that entry.",
+        "failure_scenario": "The README setup opens `Database` and the catalog on one shared engine. The catalog and table rows are written to that engine as raw entries, using the key layout `table_id` (4 bytes, big-endian) followed by the encoded primary key. For table id 1 with an Int64 primary key (9 encoded bytes), the key is 13 bytes long and starts 00 00 00 01. `decode_mvcc_key` therefore accepts it as user key length 1. The row's value is a tuple, not a version value, so `decode_mvcc_value` returns StorageCorrupted. The old `gc_collect` skipped such entries with `continue`. Now `prune_key` -> `scan_chain` returns the error, so `Database::gc` returns Err on every call once that row exists, and keys after it are never pruned. No data is lost, but cleanup stops working for any database that holds such a row. The fix would be to skip value-decode failures in `scan_chain` (or in `gc_collect`) the same way key-decode failures are skipped."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-txn/src/txn/gc.rs",
+        "line": 300,
+        "summary": "`classify_writers` holds the active-transactions mutex while it looks up every version of a key (up to 100000). For that whole time, begin, commit, abort and statement snapshots wait.",
+        "failure_scenario": "Under heavy agent load, a key with a long chain makes each prune hold the active mutex for the time of thousands of lookups. Every concurrent `begin_txn`, `commit_txn` and auto-commit read waits for that time. This is latency only, not a correctness problem."
+      }
+    ],
+    "droid_file": "results/droid/20261218T224215Z-task302-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 1.6537804000000003,
+    "input_tokens": 64,
+    "output_tokens": 19184
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      302,
+      300
+    ],
+    "tested_tree": "d99c9f531ed9eced0815efd9ace2818f0eb71094",
+    "position": 1
+  }
+}

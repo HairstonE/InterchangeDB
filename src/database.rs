@@ -33,7 +33,6 @@ use crate::storage::{ScanIterator, StorageEngine, StorageStatus};
 use crate::txn::engine::TxnEngine;
 use crate::txn::gc::{self, GcStats};
 use crate::txn::isolation::{IsolationPolicy, SnapshotIsolation};
-use crate::txn::mvcc::{self, MvccValue};
 use crate::txn::{TransactionManager, TxnId, TxnMode};
 use crate::wal::{LogRecord, Wal};
 
@@ -55,6 +54,12 @@ pub struct Database<E: StorageEngine> {
     /// first log record to its last engine write; `checkpoint` holds it
     /// exclusive. So no checkpoint falls inside a catalog statement.
     checkpoint_gate: idb_core::sync::RwLock<()>,
+    /// DB-74: one `gc` at a time. A `gc` forgets an aborted writer after its
+    /// pass removed the writer's versions. A second, concurrent `gc` could
+    /// have scanned such a version before the removal and judge it after the
+    /// forget: in no set, so committed by the pre-checkpoint heuristic, and
+    /// the committed version below it would be removed.
+    gc_gate: idb_core::sync::Mutex<()>,
 }
 
 /// B-tree backed database (point-lookup optimized).
@@ -108,6 +113,7 @@ impl<E: StorageEngine> Database<E> {
             wal: None,
             txn_manager: None,
             checkpoint_gate: idb_core::sync::RwLock::new(()),
+            gc_gate: idb_core::sync::Mutex::new(()),
         }
     }
 
@@ -241,6 +247,7 @@ impl<E: StorageEngine> Database<E> {
             wal: Some(Arc::new(wal)),
             txn_manager: Some(Arc::new(txn_mgr)),
             checkpoint_gate: idb_core::sync::RwLock::new(()),
+            gc_gate: idb_core::sync::Mutex::new(()),
         })
     }
 
@@ -413,12 +420,23 @@ impl<E: StorageEngine> Database<E> {
             // map is insert-only and leaks under sustained load. A txn
             // beginning concurrently draws read_ts ≥ oracle_ts ≥ bound, so
             // the active-set snapshot racing new begins is benign.
-            let oldest_active = txn_mgr
-                .active_read_timestamps()
-                .into_iter()
-                .min()
-                .unwrap_or(checkpoint_ts);
-            let bound = oldest_active.min(checkpoint_ts);
+            //
+            // DB-74: the oldest snapshot comes from the registry, so reads
+            // outside a transaction count too. With only the active
+            // transactions, an entry above a running statement's snapshot
+            // was dropped, and cleanup then judged that version by its write
+            // time and removed the one the statement reads (design section
+            // 2, "Pruned committed-map entries";
+            // `gc_after_checkpoint_keeps_statement_snapshot_version`). The
+            // bound is one below the oldest snapshot: a statement snapshot is
+            // the oracle peek, so a commit can draw exactly its timestamp,
+            // which that statement may not see (see `gc::prune_key`).
+            let low_water_mark = txn_mgr.horizon().low_water_mark();
+            assert!(
+                low_water_mark > crate::txn::Timestamp::ZERO,
+                "the oracle starts at 1"
+            );
+            let bound = crate::txn::Timestamp(low_water_mark.0 - 1).min(checkpoint_ts);
             txn_mgr.prune_committed_below(bound);
         }
 
@@ -428,54 +446,27 @@ impl<E: StorageEngine> Database<E> {
     /// Run garbage collection — remove old MVCC versions no longer visible.
     pub fn gc(&self) -> Result<GcStats> {
         let txn_mgr = self.txn_manager.as_ref().ok_or(Error::TxnNotSupported)?;
+        let _one_gc = self.gc_gate.lock();
 
         // DB-63 bug 2: the horizon reads the oracle peek before the live
         // snapshots, so a snapshot taken between the two reads is at or above
         // the peek (the old order read the active list first).
-        let low_water_mark = txn_mgr.horizon().low_water_mark();
+        let horizon = txn_mgr.horizon();
 
-        let committed = txn_mgr.committed_txns();
-        let checkpoint_ts = txn_mgr.checkpoint_ts();
+        // Read before the pass: an abort after this read may have versions
+        // the pass does not see, so it stays tracked.
         let aborted_snapshot = txn_mgr.aborted_txns();
-        let non_committed = txn_mgr.known_not_committed();
+        let view = gc::PruneView {
+            txn_mgr,
+            checkpoint_ts: txn_mgr.checkpoint_ts(),
+        };
+        let stats = gc::gc_collect(&*self.engine, &horizon, &view)?;
 
-        let stats = gc::gc_collect(
-            &*self.engine,
-            low_water_mark,
-            &committed,
-            checkpoint_ts,
-            &non_committed,
-        )?;
-
-        // Step 2.D: forget any snapshotted aborted txn whose versions are
-        // fully gone. We re-scan the engine and intersect against the
-        // snapshot; anything not seen is safe to remove from the in-memory
-        // set. Aborts that occurred during gc_collect aren't in the snapshot,
-        // so they stay tracked.
-        //
-        // NOTE (perf): this is a second full engine scan after gc_collect's
-        // own pass. Could be folded into gc_collect to halve scan work —
-        // gc_collect would return the safely-forgettable set alongside its
-        // stats. Phase-13 maintenance cleanup.
-        let mut still_present: std::collections::HashSet<TxnId> = std::collections::HashSet::new();
-        for result in self.engine.scan(..) {
-            let (encoded_key, encoded_value) = result?;
-            if mvcc::decode_mvcc_key(&encoded_key).is_err() {
-                continue;
-            }
-            let Ok(val) = mvcc::decode_mvcc_value(&encoded_value) else {
-                continue;
-            };
-            let writer = match val {
-                MvccValue::Value { txn_id, .. } => txn_id,
-                MvccValue::Tombstone { txn_id } => txn_id,
-            };
-            if aborted_snapshot.contains(&writer) {
-                still_present.insert(writer);
-            }
-        }
+        // Step 2.D, folded into the pass (DB-74): the pass met every version
+        // of every snapshotted aborted writer, so one with no version left is
+        // forgotten.
         let safe_to_forget: std::collections::HashSet<TxnId> = aborted_snapshot
-            .difference(&still_present)
+            .difference(&stats.not_committed_left)
             .copied()
             .collect();
         txn_mgr.remove_aborted_txns(&safe_to_forget);

@@ -104,6 +104,9 @@ pub enum TxnOp {
     ScanWithCleanup(usize, usize),
     /// Cleanup (`Database::gc`).
     Cleanup,
+    /// A checkpoint (`Database::checkpoint`), with the open slots still
+    /// running (DB-74).
+    Checkpoint,
 }
 
 /// A proptest strategy for [`TxnOp`] streams up to `max_len` ops over
@@ -129,6 +132,7 @@ pub fn txn_op_strategy(
         3 => (slot.clone(), key).prop_map(|(s, k)| TxnOp::Read(s, k)),
         1 => (slot, 0..key_space).prop_map(|(s, n)| TxnOp::ScanWithCleanup(s, n)),
         2 => Just(TxnOp::Cleanup),
+        1 => Just(TxnOp::Checkpoint),
     ];
     prop::collection::vec(op, 0..max_len)
 }

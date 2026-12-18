@@ -315,31 +315,91 @@ visible.
 The owner decided: the interval rule from the start. The simple rule
 (keep every version above the oldest snapshot) is not built first.
 
-For one user key, take its versions newest first. Classify each:
+For one user key, take its versions newest first. Classify each writer at
+one instant: under the active mutex, with the committed map, the aborted set
+and the recovered uncommitted set read while it is held. A writer moves
+between these sets only under the active mutex (`assign_commit_ts`,
+`commit`, `abort`), so each writer is in exactly one state:
 
-- Committed: the writer is in the committed map with commit timestamp
-  `c`, or (the existing pre-checkpoint heuristic) the version is at or
-  below `checkpoint_ts` and the writer is not known to be uncommitted.
-  For the heuristic case use `c = write_ts` (`mvcc.rs:199-205`).
+- Committed: the writer is in the committed map with commit timestamp `c`.
+  A committing writer is in the map and still active; the map decides.
+- Running: the writer is in the active set. Keep. It is neither "newer"
+  nor "older" for the rule below, so the committed version below it is
+  kept while it runs (that version is the visible one again if the writer
+  aborts).
 - Known not committed: in the aborted set or the recovered uncommitted
   set. Delete at any time, because no snapshot can ever see it.
-- Otherwise: the writer is still running. Keep. It is neither "newer" nor
-  "older" for the rule below.
+- Committed by the pre-checkpoint heuristic: in none of these sets, and
+  the version is at or below `checkpoint_ts`. Such a writer finished and a
+  checkpoint dropped its map entry, so it committed at or before the
+  checkpoint. Use `c = write_ts` (`mvcc.rs:199-205`). A writer in none of
+  these sets with a later version is not expected; it is kept.
+
+The gate review of step 3 found that the first build applied the heuristic
+before it looked at the active set. A read committed writer that began
+before a checkpoint, wrote a key after another client committed it, and
+was still running, was then judged committed at its write time. The rule
+removed the committed version below it, and when the writer aborted the
+key's value was lost. The same heuristic in `mvcc::is_visible` let every
+reader see such a writer's uncommitted version (a dirty read, under both
+isolation levels). Both are fixed: the prune checks the active set first,
+and `known_not_committed`, which readers pass to `is_visible`, now includes
+the running writers. Readers read it before the committed map. Test:
+`gc_keeps_committed_version_below_running_writer_after_checkpoint`; the
+path 4 proptest now runs checkpoints while transactions are open.
+
+`gc` runs one at a time (`Database::gc_gate`). A `gc` forgets an aborted
+writer after it removed the writer's versions. A concurrent `gc` that had
+scanned such a version before the removal would find the writer in no set,
+and the heuristic would judge it committed.
+
+A checkpoint that changes under a reader is covered as well. A checkpoint
+sets `checkpoint_ts` before it drops map entries, and it drops only entries
+below every live snapshot. A reader reads the committed map before
+`checkpoint_ts` (a scan clones the map first; a point read holds the map's
+read lock, which blocks the drop). So a reader that lacks an entry also has
+the newer `checkpoint_ts`, and judges that version committed at its write
+time, as the prune does; both place it below every live snapshot.
 
 For committed versions, order by `c`. Within one key this order equals the
 key order, because the writer holds the key lock from write to commit
 (`mvcc.rs:19-31`). Let `c_newer` be the commit timestamp of the next newer
 committed version of the same key (infinity for the newest). Let `S` be the
-sorted live snapshot set from the registry. A committed version V with
-commit `c_V` is needed if and only if one of these holds:
+sorted live snapshot set from the registry, and `peek` the oracle peek that
+`horizon()` sampled first. A committed version V with commit `c_V` is
+needed if and only if one of these holds:
 
-- V is the newest committed version (a reader that starts later needs it);
-- some `s` in `S` has `c_V <= s < c_newer`: V is the version that `s` reads.
+- V is the newest committed version, or `c_newer >= peek` (a reader that
+  takes its snapshot later may need it);
+- some `s` in `S` has `c_V <= s <= c_newer`: V may be the version that `s`
+  reads.
 
 Delete V if it is not needed. This keeps one version per running snapshot,
 plus the newest. It is the interval rule of the Steam paper, adapted to
 commit timestamps (paper facts above). The check for one V is one binary
 search in `S` for the first `s >= c_V`, then a compare with `c_newer`.
+
+Both bounds are closed, and the peek clause is needed. The reason is a
+timestamp shared by a reader and a commit. A statement snapshot (a read
+outside a transaction, or a read committed read) is the oracle peek. It
+does not consume the timestamp, so a later commit can draw exactly that
+value. The reader sees that commit only if the commit reached the committed
+map before the reader read the map. So a snapshot `s` reads either the
+version with `c == s`, or the newest version with `c < s`. Every commit
+with `c < s` is in the reader's map, because the commit draws `c` and
+publishes it under the active mutex, and the snapshot is drawn under the
+same mutex. The version with `c == s` has `c_V == s <= c_newer`. The newest
+version with `c < s` has `c_newer >= s`. Both are inside the closed
+interval. With a half-open interval `c_V <= s < c_newer`, the version below
+a commit at exactly `s` is deleted while `s` may still read it. A snapshot
+drawn after the horizon has `s >= peek`, so the same argument gives
+`c_newer >= peek`: the peek clause. A version whose writer is not yet in
+the committed map is kept and skipped by the rule; if it commits later,
+that only raised the `c_newer` of the version below it, which keeps more.
+The full proof is the doc comment of `prune_key` in `gc.rs`. The
+deterministic test `gc_keeps_version_below_commit_at_snapshot` and the
+shuttle model `gc_interval_shuttle.rs` fail when either bound is made open
+or the peek clause is removed.
 
 Cost per prune. Let v be the versions of the key and s the live
 snapshots. One prune is one range scan of v entries, v binary searches of
@@ -361,13 +421,25 @@ the rule that makes that safe. Redo replays only records after the last
 checkpoint, so it cannot put an older version back behind a tombstone that
 predates the checkpoint. Delete order inside one key: oldest first,
 tombstone last. The crash sweep must prove this (see verification and
-step 5). Until step 5 is green, tombstones are never removed.
+step 5). Until step 5 is green, tombstones are never removed. This includes
+the tombstones of aborted writers: they are invisible, but step 3 keeps
+them, so such a writer stays in the aborted set until step 5. Value
+versions of aborted writers are removed.
 
 Pruned committed-map entries. `prune_committed_below` drops entries at or
-below `min(checkpoint_ts, oldest active read_ts)` (`database.rs:409-420`,
-`mod.rs:493-498`). Their versions then use `c = write_ts`. Both numbers
-are at or below every live snapshot, so every snapshot classifies the
-version the same way. No change needed. A test pins it.
+below a bound computed in `Database::checkpoint`. Their versions then use
+`c = write_ts`. This is safe only if the bound is below every live
+snapshot, so that every snapshot classifies the version the same way. The
+old bound was `min(checkpoint_ts, oldest active read_ts)`. It read only the
+active transactions, so it ignored statement snapshots, and a running
+statement could lose its version. The test
+`gc_after_checkpoint_keeps_statement_snapshot_version` failed on `main`.
+Step 3 changed the bound to `min(checkpoint_ts, low-water mark - 1)`, with
+the low-water mark taken from the registry (`horizon()`). It is one below
+the oldest snapshot because a commit can draw exactly a statement
+snapshot's timestamp (see the rule above). The test now passes, and
+`gc_prunes_versions_whose_entries_a_checkpoint_dropped` checks that such
+versions are still pruned.
 
 ### 3. Per-key prune function
 
@@ -378,8 +450,10 @@ scans `encode_mvcc_key_start(user_key)..=encode_mvcc_key_end(user_key)`
 collects the dead keys, and deletes them, oldest first. Cost is one range
 scan of one key plus the deletes. Memory is the chain of one key.
 
-`view` borrows the committed map under its read lock for single lookups
-(`committed_txns_read`, `mod.rs:462`), not a clone. The clone of the
+`view` borrows the committed map under its read lock (`committed_txns_read`,
+`mod.rs:462`), not a clone. As built, the prune takes the read lock once
+per key, after the scan of the key and before its deletes, for the lookups
+of that key only. The clone of the
 whole committed map on every `gc` call (`database.rs:438`) goes away.
 
 `gc_collect` becomes a loop over keys that calls `prune_key`. So there is
@@ -528,8 +602,16 @@ number.
   seek contract on both. Engines still do not know about MVCC.
 - `IsolationPolicy`: the rule needs the committed map, the checkpoint
   timestamp and the sorted snapshot list. None is policy specific. SI and
-  RC use the same rule. RC reads at a fresh timestamp that is never below
-  its registered `begin_ts`, so the rule is safe.
+  RC use the same rule. An RC read takes a fresh timestamp, above its
+  registered `begin_ts`. The `begin_ts` alone is not enough under the
+  interval rule: the rule keeps only the version that each registered
+  snapshot reads, so an unregistered fresh read could lose its version.
+  So each RC read registers its own snapshot for the life of the
+  statement, with the same guard as a read outside a transaction
+  (`TxnEngine::read_view`). The RC transaction also stays registered by its
+  `begin_ts` for its whole life (owner decision 8). The test
+  `gc_keeps_version_below_commit_at_snapshot` (read committed, inside a
+  transaction) fails without the per-statement registration.
 - SSI (future). The SI write check scans all versions of the key and
   rejects if any committed version has `c > begin_ts` (`si.rs:55-69`).
   Pruning keeps the newest version, so if any removed version had
@@ -577,7 +659,12 @@ step 2: the task records the red run before the fix.
    - `prune_contract`: build a key with a known history, hold a set of
      snapshots, prune, and assert that every snapshot reads the same value
      as before, that the version count is at most the snapshot count plus
-     one, and that a second prune removes nothing.
+     one, and that a second prune removes nothing. The bound holds when the
+     snapshots are transactions, whose timestamps no commit can share. A
+     statement snapshot whose timestamp equals a commit timestamp keeps two
+     versions (both candidates of the closed interval), so in general the
+     bound is the snapshot count plus one, plus one for each such snapshot.
+     The contract test (`gc_prune_test.rs`) holds transaction snapshots.
    - `seek_contract` (new, step 6): over random sorted data, a seek to any
      target at or after the position yields the same items as a fresh scan
      from that target; a seek past the range end ends the iterator; a seek
@@ -650,6 +737,28 @@ seek switched off.
   The simple minimum-snapshot rule is measured once as a reference, in the
   prune micro-benchmark only, to show what the interval rule buys. If two
   candidates cannot be told apart by a number, take the simpler one.
+
+## Measured in step 3
+
+Harness: `benches/gc_version_cleanup.rs`, parts 3 and 4. The machine was
+not quiet, so the numbers are rough (3 passes, medians).
+
+- Peak heap growth of `gc` on the 3000-pair database: B+Tree 1089 KiB on
+  `main`, 195 KiB after step 3. LSM 1461 KiB on `main`, 1325 KiB after
+  step 3. On the LSM the engine's own range scan collects its whole range,
+  so `gc` no longer copies the database but the engine still does.
+- Cost of one `prune_key`, 200 keys of 7 versions with 5 live snapshots:
+  B+Tree about 8 us to scan the key, about 1.6 us to classify and search,
+  and about 16 to 24 us per delete. LSM about 190 us per key, because the
+  LSM range scan collects its range. These are far above the assumptions
+  in section 2 (about 1 us per seek plus 0.1 to 0.2 us per step).
+- The simple minimum-snapshot rule, measured once as the reference, keeps
+  all 7 versions of such a key (all 64 of a 64-version key). The interval
+  rule keeps 6 (one per snapshot plus the newest).
+
+The owner decided (2026-12-18) that the LSM scan becomes lazy before step
+4, so that a commit-time prune of one key does not pay for a collected
+range.
 
 ## Plan in steps
 
@@ -830,6 +939,12 @@ in step 9, but they do not reopen level 2 by themselves.
 8. Read committed: a transaction is registered for its whole life.
 9. Timing: the build starts after the first valid DOOMbench score. Tracker
    task 274 does not block that score.
+10. 2026-12-18: closed interval bounds, per-statement registration for read
+    committed, checkpoint bound respects statement snapshots; test
+    `gc_preserves_versions_above_watermark` updated to the interval rule.
+    The test is renamed `gc_keeps_reader_version_and_newest`, because the
+    old name says the opposite of the new expectation. The LSM scan becomes
+    lazy before step 4.
 
 ## Open list (questions that these decisions created)
 

@@ -81,23 +81,37 @@ impl<E: StorageEngine> TxnEngine<E> {
         Ok(versions)
     }
 
-    /// The read view of this handle's transaction. A read outside a
-    /// transaction also registers its snapshot (DB-63 bug 3), for as long as
-    /// the returned guard lives; a transaction is registered by `begin`.
+    /// The read view of this handle's transaction. A transaction that reads
+    /// at its `begin_ts` is registered by `begin`. Any other read registers
+    /// its snapshot for as long as the returned guard lives: a read outside a
+    /// transaction (DB-63 bug 3), and a read-committed read, which takes a
+    /// fresh snapshot per read (DB-74).
+    ///
+    /// NOTE (DB-74): design section 7 says the registered `begin_ts` makes
+    /// read committed safe. That holds for a minimum rule, not for the
+    /// interval rule: it keeps only the version each registered snapshot
+    /// reads, so an unregistered fresh read could lose its version. Section
+    /// 5 requires that every statement registers a snapshot; this does that
+    /// for read-committed reads.
     fn read_view(&self) -> Result<(Snapshot, Option<SnapshotGuard<'_>>)> {
-        if self.txn_id == TxnId::AUTO_COMMIT {
-            let guard = self.txn_mgr.statement_snapshot()?;
-            let snapshot = Snapshot {
-                read_ts: guard.read_ts(),
-            };
-            Ok((snapshot, Some(guard)))
-        } else {
+        if self.txn_id != TxnId::AUTO_COMMIT {
             let snapshot = self
                 .txn_mgr
                 .policy()
                 .read_view(self.txn_id, &self.txn_mgr)?;
-            Ok((snapshot, None))
+            let begin_ts = self.txn_mgr.begin_ts(self.txn_id)?;
+            if snapshot.read_ts == begin_ts {
+                return Ok((snapshot, None));
+            }
+            // A fresh view, which is the policy's view outside a
+            // transaction; it is drawn again below, under the mutexes.
+            assert!(snapshot.read_ts > begin_ts, "a fresh view is after begin");
         }
+        let guard = self.txn_mgr.statement_snapshot()?;
+        let snapshot = Snapshot {
+            read_ts: guard.read_ts(),
+        };
+        Ok((snapshot, Some(guard)))
     }
 
     /// Run the isolation policy's per-write check for `user_key`. Scans the
@@ -105,8 +119,9 @@ impl<E: StorageEngine> TxnEngine<E> {
     /// view; the policy decides whether to reject (e.g. SI first-committer-wins).
     fn check_write(&self, user_key: &[u8], begin_ts: Timestamp) -> Result<()> {
         let versions = self.scan_versions(user_key)?;
-        let committed = self.txn_mgr.committed_txns_read();
+        // Before the committed map (lock order, see `known_not_committed`).
         let known = self.txn_mgr.known_not_committed();
+        let committed = self.txn_mgr.committed_txns_read();
         let view = VisibilityView {
             committed: &committed,
             known_uncommitted: &known,
@@ -143,8 +158,9 @@ impl<E: StorageEngine> StorageEngine for TxnEngine<E> {
         let policy = self.txn_mgr.policy();
         // The guard holds the snapshot registered for the whole call.
         let (snapshot, _guard) = self.read_view()?;
-        let committed = self.txn_mgr.committed_txns_read();
+        // Before the committed map (lock order, see `known_not_committed`).
         let known = self.txn_mgr.known_not_committed();
+        let committed = self.txn_mgr.committed_txns_read();
         let view = VisibilityView {
             committed: &committed,
             known_uncommitted: &known,
@@ -253,8 +269,10 @@ impl<E: StorageEngine> StorageEngine for TxnEngine<E> {
         };
         // Own committed/known/snapshot so the iterator can outlive this call
         // (and the read lock isn't held during the scan).
-        let committed = self.txn_mgr.committed_txns();
+        // `known` before the map: a writer running when `known` is read is
+        // judged by the map alone (see `known_not_committed`).
         let known = self.txn_mgr.known_not_committed();
+        let committed = self.txn_mgr.committed_txns();
         let checkpoint_ts = self.txn_mgr.checkpoint_ts();
         let my_txn_id = self.txn_id;
 

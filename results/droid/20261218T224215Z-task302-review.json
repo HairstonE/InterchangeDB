@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-18T22:42:15Z",
+  "finished_at": "2026-12-18T22:45:24Z",
+  "model": "claude-opus-5-5",
+  "task": 302,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 188230,
+    "stop_reason": "end_turn",
+    "session_id": "f12a4818-00fc-4e6f-9679-2f1ba4e829bc",
+    "total_cost_usd": 1.6537804000000003,
+    "usage": {
+      "input_tokens": 64,
+      "cache_creation_input_tokens": 95989,
+      "cache_read_input_tokens": 2509662,
+      "output_tokens": 19184,
+      "output_tokens_details": {
+        "thinking_tokens": 12972
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 95989,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 1451,
+          "cache_read_input_tokens": 99675,
+          "cache_creation_input_tokens": 686,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 686
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 64,
+        "outputTokens": 19184,
+        "cacheReadInputTokens": 2509662,
+        "cacheCreationInputTokens": 95989,
+        "webSearchRequests": 0,
+        "costUSD": 1.6537804000000003,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 12972,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 95989,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 35,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"minor\", \"file\": \"crates/idb-txn/src/txn/gc.rs\", \"line\": 268, \"summary\": \"`gc` used to skip a stored entry whose key looks like a version key but whose value is not a version value; now `scan_chain` returns that decode error with `?`, so the whole `gc` call fails at that entry.\", \"failure_scenario\": \"The README setup opens `Database` and the catalog on one shared engine. The catalog and table rows are written to that engine as raw entries, using the key layout `table_id` (4 bytes, big-endian) followed by the encoded primary key. For table id 1 with an Int64 primary key (9 encoded bytes), the key is 13 bytes long and starts 00 00 00 01. `decode_mvcc_key` therefore accepts it as user key length 1. The row's value is a tuple, not a version value, so `decode_mvcc_value` returns StorageCorrupted. The old `gc_collect` skipped such entries with `continue`. Now `prune_key` -> `scan_chain` returns the error, so `Database::gc` returns Err on every call once that row exists, and keys after it are never pruned. No data is lost, but cleanup stops working for any database that holds such a row. The fix would be to skip value-decode failures in `scan_chain` (or in `gc_collect`) the same way key-decode failures are skipped.\"}, {\"severity\": \"note\", \"file\": \"crates/idb-txn/src/txn/gc.rs\", \"line\": 300, \"summary\": \"`classify_writers` holds the active-transactions mutex while it looks up every version of a key (up to 100000). For that whole time, begin, commit, abort and statement snapshots wait.\", \"failure_scenario\": \"Under heavy agent load, a key with a long chain makes each prune hold the active mutex for the time of thousands of lookups. Every concurrent `begin_txn`, `commit_txn` and auto-commit read waits for that time. This is latency only, not a correctness problem.\"}]}",
+    "ttft_ms": 16366,
+    "type": "result",
+    "duration_ms": 188803,
+    "uuid": "febc4447-c89f-48b8-a28b-541cb2fb1f3a",
+    "ttft_stream_ms": 648,
+    "time_to_request_ms": 140,
+    "first_content_frame_ms": 649,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

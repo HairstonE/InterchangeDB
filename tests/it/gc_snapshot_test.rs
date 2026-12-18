@@ -10,7 +10,7 @@
 //! Bug 2 (the watermark sampled in the wrong order) needs a thread schedule;
 //! its regression test is the shuttle model in `gc_registry_shuttle.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use proptest::prelude::*;
@@ -19,6 +19,7 @@ use tempfile::TempDir;
 use interchangedb::database::Database;
 use interchangedb::storage::StorageEngine;
 use interchangedb::txn::isolation::{IsolationPolicy, SnapshotIsolation};
+use interchangedb::txn::mvcc::{decode_mvcc_key, decode_mvcc_value, MvccValue};
 use interchangedb::txn::{TxnId, TxnMode};
 use interchangedb::wal::SyncMode;
 use interchangedb::Error;
@@ -181,6 +182,26 @@ impl Model {
             .collect()
     }
 
+    /// DB-74 step 3: how many committed values of `key` the interval prune
+    /// keeps when the snapshots `held` (commit counts) are live and nothing
+    /// commits during the prune: the version each held snapshot reads, and
+    /// the newest. Deletes count as tombstones, which stay, so they are not
+    /// values.
+    fn kept_values(&self, key: &[u8], held: &[u64]) -> usize {
+        let Some(versions) = self.history.get(key) else {
+            return 0;
+        };
+        let mut kept: BTreeSet<usize> = BTreeSet::from([versions.len() - 1]);
+        for snapshot in held {
+            if let Some(index) = versions.iter().rposition(|(n, _)| n <= snapshot) {
+                kept.insert(index);
+            }
+        }
+        kept.into_iter()
+            .filter(|index| versions[*index].1.is_some())
+            .count()
+    }
+
     fn commit(&mut self, writes: BTreeMap<Vec<u8>, Write>) {
         self.commits += 1;
         for (key, value) in writes {
@@ -339,6 +360,34 @@ impl<E: StorageEngine> Run<'_, E> {
         );
     }
 
+    /// DB-74 step 3, after a `gc` with no scan open: every key holds exactly
+    /// the committed values the model says the interval prune keeps (see
+    /// `Model::kept_values`). Values of open slots are not counted; values
+    /// of aborted writers must be gone, so any left would be counted.
+    fn assert_pruned(&self) {
+        let open_txns: Vec<TxnId> = self.slots.iter().flatten().map(|open| open.txn).collect();
+        let held: Vec<u64> = self.slots.iter().flatten().map(|open| open.begin).collect();
+        let mut stored: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        for row in self.db.engine().scan(..) {
+            let (encoded_key, encoded_value) = row.unwrap();
+            let (key, _) = decode_mvcc_key(&encoded_key).unwrap();
+            if let MvccValue::Value { txn_id, .. } = decode_mvcc_value(&encoded_value).unwrap() {
+                if !open_txns.contains(&txn_id) {
+                    *stored.entry(key).or_default() += 1;
+                }
+            }
+        }
+        for key in self.model.history.keys().chain(stored.keys()) {
+            assert_eq!(
+                stored.get(key).copied().unwrap_or(0),
+                self.model.kept_values(key, &held),
+                "{}: committed values of {:?} after the prune",
+                self.config,
+                String::from_utf8_lossy(key)
+            );
+        }
+    }
+
     fn apply(&mut self, op: &TxnOp, key_space: usize) {
         match op {
             TxnOp::Begin(slot) => {
@@ -371,7 +420,11 @@ impl<E: StorageEngine> Run<'_, E> {
             }
             TxnOp::Cleanup => {
                 self.db.gc().unwrap();
+                self.assert_pruned();
             }
+            // DB-74: a checkpoint while slots hold uncommitted writes; a
+            // later abort must leave the committed versions in place.
+            TxnOp::Checkpoint => self.db.checkpoint().unwrap(),
         }
     }
 }
@@ -383,7 +436,10 @@ const SLOTS: usize = 3;
 /// and every scan, at every held snapshot, must return what the model says,
 /// with cleanup run at random points (and in the middle of scans). At the
 /// end, the open slots are committed and an auto-commit scan must equal the
-/// model's latest state.
+/// model's latest state. DB-74 step 3: after every cleanup outside a scan,
+/// the stored versions are exactly what the interval prune keeps
+/// (`Run::assert_pruned`). The stream also runs checkpoints while slots
+/// hold uncommitted writes, and those slots may then abort.
 fn model_check<E: StorageEngine>(
     config: &str,
     built: Built<E>,

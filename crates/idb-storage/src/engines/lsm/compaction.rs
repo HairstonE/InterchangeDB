@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use crate::common::error::Result;
 use crate::engines::lsm::config::{
@@ -22,6 +23,7 @@ use crate::engines::lsm::config::{
 };
 use crate::engines::lsm::manifest::{check_level_ordered, LevelState, Manifest};
 use crate::engines::lsm::merge_iterator::MergeIterator;
+use crate::engines::lsm::scan::SharedReader;
 use crate::engines::lsm::sstable::{write_sstable_with, DirSync, SSTableMeta, SSTableReader};
 use crate::engines::lsm::Entry;
 
@@ -31,7 +33,7 @@ use crate::engines::lsm::Entry;
 pub fn maybe_compact(
     level_state: &mut LevelState,
     manifest: &mut Manifest,
-    readers: &Mutex<HashMap<u64, SSTableReader>>,
+    readers: &Mutex<HashMap<u64, SharedReader>>,
     sst_dir: &Path,
     dir_sync: &DirSync,
     output_reader_failpoint: &AtomicU32,
@@ -72,7 +74,7 @@ pub fn maybe_compact(
 fn compact_l0(
     level_state: &mut LevelState,
     manifest: &mut Manifest,
-    readers: &Mutex<HashMap<u64, SSTableReader>>,
+    readers: &Mutex<HashMap<u64, SharedReader>>,
     sst_dir: &Path,
     dir_sync: &DirSync,
     output_reader_failpoint: &AtomicU32,
@@ -105,18 +107,18 @@ fn compact_l0(
 
     // L0 SSTables newest first.
     {
-        let mut readers_mut = readers.lock();
+        let readers_mut = readers.lock();
         for meta in level_state.levels[0].iter().rev() {
-            if let Some(reader) = readers_mut.get_mut(&meta.id) {
-                sources.push(reader.iter()?);
+            if let Some(reader) = readers_mut.get(&meta.id) {
+                sources.push(reader.lock().iter()?);
                 input_ids.push(meta.id);
             }
         }
 
         // Overlapping L1 SSTables (lower priority than L0).
         for meta in &l1_overlapping_ids {
-            if let Some(reader) = readers_mut.get_mut(&meta.id) {
-                sources.push(reader.iter()?);
+            if let Some(reader) = readers_mut.get(&meta.id) {
+                sources.push(reader.lock().iter()?);
                 input_ids.push(meta.id);
             }
         }
@@ -162,7 +164,7 @@ fn compact_level(
     level: usize,
     level_state: &mut LevelState,
     manifest: &mut Manifest,
-    readers: &Mutex<HashMap<u64, SSTableReader>>,
+    readers: &Mutex<HashMap<u64, SharedReader>>,
     sst_dir: &Path,
     dir_sync: &DirSync,
     output_reader_failpoint: &AtomicU32,
@@ -191,16 +193,16 @@ fn compact_level(
     let mut input_ids = Vec::new();
 
     {
-        let mut readers_mut = readers.lock();
+        let readers_mut = readers.lock();
 
-        if let Some(reader) = readers_mut.get_mut(&picked.id) {
-            sources.push(reader.iter()?);
+        if let Some(reader) = readers_mut.get(&picked.id) {
+            sources.push(reader.lock().iter()?);
             input_ids.push(picked.id);
         }
 
         for meta in &target_overlapping {
-            if let Some(reader) = readers_mut.get_mut(&meta.id) {
-                sources.push(reader.iter()?);
+            if let Some(reader) = readers_mut.get(&meta.id) {
+                sources.push(reader.lock().iter()?);
                 input_ids.push(meta.id);
             }
         }
@@ -264,7 +266,7 @@ pub fn open_output_readers(
 /// Drop the input readers and publish the output readers under one lock hold.
 /// Infallible: it runs after the SWAP line is durable.
 fn switch_readers(
-    readers: &Mutex<HashMap<u64, SSTableReader>>,
+    readers: &Mutex<HashMap<u64, SharedReader>>,
     input_ids: &[u64],
     output_readers: Vec<(u64, SSTableReader)>,
 ) {
@@ -272,7 +274,11 @@ fn switch_readers(
     for id in input_ids {
         readers_mut.remove(id);
     }
-    readers_mut.extend(output_readers);
+    readers_mut.extend(
+        output_readers
+            .into_iter()
+            .map(|(id, reader)| (id, Arc::new(Mutex::new(reader)))),
+    );
 }
 
 /// Delete the input files once the SWAP line is durable. Best effort: a

@@ -14,9 +14,11 @@ pub mod engine;
 pub mod manifest;
 pub mod memtable;
 pub mod merge_iterator;
+pub mod scan;
 pub mod sstable;
 
 pub use engine::LsmEngine;
+pub use scan::LsmScan;
 
 /// A key-value entry where `None` value indicates a tombstone.
 pub(crate) type Entry = (Vec<u8>, Option<Vec<u8>>);
@@ -34,11 +36,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::common::error::Result;
-use config::DEFAULT_MEMTABLE_SIZE_BYTES;
+use config::{DEFAULT_MEMTABLE_SIZE_BYTES, MAX_LEVEL_COUNT};
 use manifest::{LevelState, Manifest};
 use memtable::Memtable;
-use merge_iterator::MergeIterator;
-use sstable::{write_sstable_with, DirSync, SSTableReader};
+use scan::{ScanSource, SharedReader, SortedRun};
+use sstable::{write_sstable_with, DirSync, SSTableMeta, SSTableReader};
 
 /// Mutable state grouped behind a single Mutex for interior mutability.
 ///
@@ -60,7 +62,8 @@ struct LsmInner {
 /// `Mutex<HashMap>` for SSTable readers. All public methods take `&self`.
 pub struct LsmTree {
     inner: Mutex<LsmInner>,
-    readers: Mutex<HashMap<u64, SSTableReader>>,
+    /// Shared so an open scan keeps the readers of its snapshot (DB-77).
+    readers: Mutex<HashMap<u64, SharedReader>>,
     /// The manifest lives outside `inner` so a flush can append + fsync it
     /// without holding the lock that every read takes.
     manifest: Mutex<Manifest>,
@@ -106,7 +109,8 @@ impl LsmTree {
         let plan = Manifest::plan(&manifest_path, &sst_dir)?;
         let mut readers = HashMap::new();
         for meta in plan.state().levels.iter().flatten() {
-            readers.insert(meta.id, SSTableReader::open(&meta.path, meta.id)?);
+            let reader = SSTableReader::open(&meta.path, meta.id)?;
+            readers.insert(meta.id, Arc::new(Mutex::new(reader)));
         }
         // Phase 2: the first change to the disk.
         let (manifest, level_state) = plan.apply(failpoint)?;
@@ -186,9 +190,9 @@ impl LsmTree {
         drop(inner);
 
         // 3. Check L0 SSTables (newest first, may overlap).
-        let mut readers = self.readers.lock();
+        let readers = self.readers.lock();
         for meta in level_state.levels[0].iter().rev() {
-            if let Some(reader) = readers.get_mut(&meta.id) {
+            if let Some(mut reader) = readers.get(&meta.id).map(|reader| reader.lock()) {
                 if !reader.may_contain(key) {
                     continue;
                 }
@@ -218,7 +222,7 @@ impl LsmTree {
                 continue;
             }
 
-            if let Some(reader) = readers.get_mut(&meta.id) {
+            if let Some(mut reader) = readers.get(&meta.id).map(|reader| reader.lock()) {
                 if !reader.may_contain(key) {
                     continue;
                 }
@@ -236,87 +240,74 @@ impl LsmTree {
 
     /// Scan a range of keys. Returns entries in sorted order, excluding tombstones.
     ///
-    /// T16.5b: the range is pushed DOWN into every source. The previous
-    /// implementation cloned the full memtables, read every SSTable in its
-    /// entirety, merged the whole keyspace, and only then filtered — so
-    /// each scan (and, via `TxnEngine`'s MVCC reads, each point lookup)
-    /// materialized the entire dataset. Now memtables iterate only the
-    /// range, SSTables whose `[first_key, last_key]` span misses the range
-    /// are pruned on metadata alone (no I/O), and surviving sources are
-    /// range-trimmed before the merge.
+    /// Collects `scan_iter`; kept for callers that want the whole range.
     pub fn scan<R: RangeBounds<Vec<u8>>>(&self, range: R) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        // Lock inner to snapshot memtable state.
-        let inner = self.inner.lock();
+        self.scan_iter(range).collect()
+    }
 
-        // Collect all sources for the merge iterator.
-        let mut sources: Vec<Vec<Entry>> = Vec::new();
-
+    /// Open a lazy scan of a range (DB-77; design and invariants in `scan.rs`).
+    ///
+    /// Opening does no I/O. T16.5b pruning still applies: SSTables whose
+    /// `[first_key, last_key]` span misses the range are not sources.
+    ///
+    /// NOTE: the memtables' parts of the range are copied at open, which keeps
+    /// the point-in-time guarantee the eager scan gave (later writes are not
+    /// seen). The copy is bounded by the memtable size limit; a snapshot
+    /// structure (versioned memtable) is the lever if it shows up in profiles.
+    pub fn scan_iter<R: RangeBounds<Vec<u8>>>(&self, range: R) -> LsmScan {
+        let range = (range.start_bound().cloned(), range.end_bound().cloned());
         // Concrete bound pair — pins `BTreeMap::range`'s search type to
         // Vec<u8> (Borrow is ambiguous with a bare bound tuple).
-        let bounds: (Bound<&Vec<u8>>, Bound<&Vec<u8>>) = (range.start_bound(), range.end_bound());
+        let bounds: (Bound<&Vec<u8>>, Bound<&Vec<u8>>) = (range.0.as_ref(), range.1.as_ref());
+        let copy = |(key, value): (&Vec<u8>, &Option<Vec<u8>>)| (key.clone(), value.clone());
 
-        // 1. Active memtable — range-bounded iteration (BTreeMap::range).
-        let memtable_entries: Vec<Entry> = inner
-            .memtable
-            .range(bounds)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        sources.push(memtable_entries);
-
-        // 2. Immutable memtables (newest first), same range bound. These
-        // are raw frozen BTreeMaps, so pin the search type explicitly
-        // (same Borrow ambiguity as Memtable::range).
+        // Every source is taken under `inner` (see the snapshot invariant in
+        // `scan.rs`): flush publish and compaction hold it while they change
+        // the level state and the reader map. Lock order: inner, then readers.
+        let inner = self.inner.lock();
+        let mut sources = vec![ScanSource::Memtable(
+            inner
+                .memtable
+                .range(bounds)
+                .map(copy)
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )];
         for imm in inner.immutable_memtables.iter().rev() {
-            let entries: Vec<Entry> = imm
-                .range::<Vec<u8>, _>(bounds)
-                .map(|(k, v)| (k.clone(), v.clone()))
+            let entries: Vec<Entry> = imm.range::<Vec<u8>, _>(bounds).map(copy).collect();
+            sources.push(ScanSource::Memtable(entries.into_iter()));
+        }
+        let readers = self.readers.lock();
+        let run = |metas: Vec<&SSTableMeta>| {
+            let tables = metas
+                .into_iter()
+                .map(|meta| {
+                    let reader = readers.get(&meta.id);
+                    Arc::clone(reader.expect("every listed table has a published reader"))
+                })
                 .collect();
-            sources.push(entries);
+            ScanSource::Run(SortedRun::new(tables, range.0.clone(), range.1.clone()))
+        };
+        let overlaps =
+            |meta: &&SSTableMeta| span_overlaps_range(&meta.first_key, &meta.last_key, &range);
+        // L0 tables may overlap each other: one run each, newest first.
+        for meta in inner.level_state.levels[0].iter().rev().filter(overlaps) {
+            sources.push(run(vec![meta]));
         }
-
-        // Clone level_state, drop inner before acquiring readers.
-        let level_state = inner.level_state.clone();
+        // L1+ tables are disjoint and sorted within a level: one run each.
+        for level in &inner.level_state.levels[1..] {
+            let metas: Vec<&SSTableMeta> = level.iter().filter(overlaps).collect();
+            if !metas.is_empty() {
+                sources.push(run(metas));
+            }
+        }
+        // Bounded: the memtables (the flush lock allows one frozen memtable
+        // in flight), one run per L0 table, one per lower level.
+        assert!(inner.immutable_memtables.len() <= 1);
+        assert!(sources.len() < 2 + inner.level_state.levels[0].len() + MAX_LEVEL_COUNT);
+        drop(readers);
         drop(inner);
-
-        // 3. L0 SSTables (newest first), skipping files whose key span
-        // cannot overlap the range.
-        let mut readers = self.readers.lock();
-        for meta in level_state.levels[0].iter().rev() {
-            if !span_overlaps_range(&meta.first_key, &meta.last_key, &range) {
-                continue;
-            }
-            if let Some(reader) = readers.get_mut(&meta.id) {
-                let mut entries = reader.iter()?;
-                entries.retain(|(k, _)| range.contains(k));
-                sources.push(entries);
-            }
-        }
-
-        // 4. L1+ SSTables (in order within each level), same pruning.
-        for level_idx in 1..level_state.levels.len() {
-            for meta in &level_state.levels[level_idx] {
-                if !span_overlaps_range(&meta.first_key, &meta.last_key, &range) {
-                    continue;
-                }
-                if let Some(reader) = readers.get_mut(&meta.id) {
-                    let mut entries = reader.iter()?;
-                    entries.retain(|(k, _)| range.contains(k));
-                    sources.push(entries);
-                }
-            }
-        }
-
-        // Merge the (already range-trimmed) sources.
-        let merged = MergeIterator::new(sources).collect_all()?;
-
-        // Remove tombstones. Every entry is in-range by construction; the
-        // dedup across sources is the merge's job.
-        let result: Vec<(Vec<u8>, Vec<u8>)> = merged
-            .into_iter()
-            .filter_map(|(key, value)| value.map(|v| (key, v)))
-            .collect();
-
-        Ok(result)
+        LsmScan::new(sources)
     }
 
     /// Force-flush the active memtable to an L0 SSTable.
@@ -419,7 +410,8 @@ impl LsmTree {
             let published = meta.is_some();
             if let Some(meta) = meta {
                 // The reader must be visible before the L0 entry that names it.
-                self.readers.lock().insert(meta.id, reader.unwrap());
+                let reader = Arc::new(Mutex::new(reader.unwrap()));
+                self.readers.lock().insert(meta.id, reader);
                 inner.level_state.levels[0].push(meta);
             }
             inner

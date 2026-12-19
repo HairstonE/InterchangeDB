@@ -29,6 +29,7 @@
 use parking_lot::Mutex;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -616,6 +617,30 @@ impl SSTableReader {
         let entry_count =
             u16::from_le_bytes(buf[BLOCK_DATA_CAPACITY..BLOCK_SIZE].try_into().unwrap());
         decode_block_entries(&buf[..BLOCK_DATA_CAPACITY], entry_count)
+    }
+
+    /// The first block that can hold a key at or after `start`: the index
+    /// seek of a range scan (DB-77). Always a valid block index: a start past
+    /// the last key gives the last block, whose entries the scan skips.
+    pub(crate) fn first_block_for(&self, start: Bound<&Vec<u8>>) -> usize {
+        assert!(!self.index.is_empty(), "an SSTable has at least one block");
+        match start {
+            Bound::Included(key) | Bound::Excluded(key) if *key >= self.index[0].first_key => {
+                self.find_block_for_key(key)
+            }
+            _ => 0,
+        }
+    }
+
+    /// The first key of block `block_index`, from the index (no I/O).
+    pub(crate) fn block_first_key(&self, block_index: usize) -> &[u8] {
+        &self.index[block_index].first_key
+    }
+
+    /// Read and decode block `block_index` (DB-77: one block per call).
+    pub(crate) fn read_block_at(&mut self, block_index: usize) -> Result<Vec<Entry>> {
+        assert!(block_index < self.index.len(), "block index out of range");
+        self.read_block(self.index[block_index].block_offset as u64)
     }
 
     /// Read all entries in this SSTable in sorted order.

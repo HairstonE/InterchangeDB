@@ -112,6 +112,10 @@ harness = false
 name = "gc_version_cleanup"
 harness = false
 
+[[bench]]
+name = "lsm_scan"
+harness = false
+
 [lints.clippy]
 all = "warn"
 

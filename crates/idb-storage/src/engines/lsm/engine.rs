@@ -115,14 +115,8 @@ impl StorageEngine for LsmEngine {
         start: std::ops::Bound<Vec<u8>>,
         end: std::ops::Bound<Vec<u8>>,
     ) -> Box<dyn ScanIterator + '_> {
-        match self.tree.scan((start, end)) {
-            Ok(entries) => {
-                let results: Vec<Result<(Vec<u8>, Vec<u8>)>> =
-                    entries.into_iter().map(Ok).collect();
-                Box::new(results.into_iter())
-            }
-            Err(e) => Box::new(vec![Err(e)].into_iter()),
-        }
+        // DB-77: lazy; reads stop when the consumer stops.
+        Box::new(self.tree.scan_iter((start, end)))
     }
 
     fn status(&self) -> StorageStatus {

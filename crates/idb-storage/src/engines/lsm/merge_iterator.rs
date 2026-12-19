@@ -4,105 +4,112 @@
 //! When multiple sources have the same key, the highest-priority source wins
 //! and duplicates from lower-priority sources are skipped. Tombstones are
 //! included in the output — the caller decides whether to filter them.
+//!
+//! DB-77: the merge is lazy. It pulls one entry at a time from each source,
+//! so a source that reads from disk (an SSTable run in `scan.rs`) reads only
+//! as far as the consumer goes. Compaction still collects the whole merge.
 
 use super::Entry;
 use crate::common::error::Result;
 
-/// K-way merge iterator. Sources must each yield entries in sorted key order.
+/// An in-memory source, given the item type of a fallible source.
+type VecSource = std::iter::Map<std::vec::IntoIter<Entry>, fn(Entry) -> Result<Entry>>;
+
+/// K-way merge iterator. Sources must each yield entries in strictly
+/// increasing key order (no key twice within one source).
 ///
 /// Priority: source at index 0 has highest priority (newest data). When two
 /// sources have the same key, the entry from the higher-priority source is
 /// emitted and the lower-priority duplicate is discarded.
-pub struct MergeIterator {
-    /// Each source is a Vec of `(key, Option<value>)` with a current index.
-    sources: Vec<Source>,
+pub struct MergeIterator<S> {
+    sources: Vec<S>,
+    /// The next entry of each source, pulled on demand; `None` once the
+    /// source is exhausted or its head was consumed.
+    heads: Vec<Option<Entry>>,
+    /// A source returned an error, which was yielded; the merge is over.
+    failed: bool,
 }
 
-struct Source {
-    entries: Vec<Entry>,
-    pos: usize,
-}
-
-impl Source {
-    fn peek(&self) -> Option<&Entry> {
-        self.entries.get(self.pos)
-    }
-
-    fn advance(&mut self) {
-        self.pos += 1;
-    }
-}
-
-impl MergeIterator {
+impl MergeIterator<VecSource> {
     /// Create a merge iterator from a list of sorted entry vectors.
     ///
     /// `sources[0]` has highest priority (newest data).
     pub fn new(sources: Vec<Vec<Entry>>) -> Self {
-        let sources = sources
-            .into_iter()
-            .map(|entries| Source { entries, pos: 0 })
-            .collect();
-        Self { sources }
+        let wrap: fn(Entry) -> Result<Entry> = Ok;
+        Self::from_sources(
+            sources
+                .into_iter()
+                .map(|entries| entries.into_iter().map(wrap))
+                .collect(),
+        )
     }
 
     /// Collect all merged entries into a Vec.
     ///
     /// Deduplicates keys across sources, keeping the entry from the
     /// highest-priority source. Tombstones are included in the output.
-    pub fn collect_all(mut self) -> Result<Vec<Entry>> {
-        let mut result = Vec::new();
+    pub fn collect_all(self) -> Result<Vec<Entry>> {
+        self.collect()
+    }
+}
 
-        loop {
-            // Find the source with the smallest current key.
-            // On tie, prefer lower index (higher priority).
-            let mut min_key: Option<&[u8]> = None;
-            let mut min_idx: Option<usize> = None;
+impl<S: Iterator<Item = Result<Entry>>> MergeIterator<S> {
+    /// Merge lazy sources; `sources[0]` has highest priority (newest data).
+    pub fn from_sources(sources: Vec<S>) -> Self {
+        let heads = sources.iter().map(|_| None).collect();
+        Self {
+            sources,
+            heads,
+            failed: false,
+        }
+    }
 
-            for (i, source) in self.sources.iter().enumerate() {
-                if let Some((key, _)) = source.peek() {
-                    match min_key {
-                        None => {
-                            min_key = Some(key.as_slice());
-                            min_idx = Some(i);
-                        }
-                        Some(current_min) => {
-                            if key.as_slice() < current_min {
-                                min_key = Some(key.as_slice());
-                                min_idx = Some(i);
-                            }
-                            // Equal keys: lower index wins (already set).
-                        }
-                    }
-                }
+    /// The sources, for per-source counters (the scan's block reads).
+    pub fn sources(&self) -> &[S] {
+        &self.sources
+    }
+}
+
+impl<S: Iterator<Item = Result<Entry>>> Iterator for MergeIterator<S> {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Result<Entry>> {
+        if self.failed {
+            return None;
+        }
+        // Pull the next entry of every source whose head was consumed.
+        for (source, head) in self.sources.iter_mut().zip(self.heads.iter_mut()) {
+            if head.is_some() {
+                continue;
             }
-
-            let Some(winner_idx) = min_idx else {
-                break; // All sources exhausted.
-            };
-
-            // Take the winning entry.
-            let winner_key = min_key.unwrap().to_vec();
-            let entry = self.sources[winner_idx].peek().unwrap().clone();
-            self.sources[winner_idx].advance();
-
-            // Skip duplicates of this key from all other sources.
-            for (i, source) in self.sources.iter_mut().enumerate() {
-                if i == winner_idx {
-                    continue;
+            match source.next() {
+                Some(Ok(entry)) => *head = Some(entry),
+                Some(Err(e)) => {
+                    self.failed = true;
+                    return Some(Err(e));
                 }
-                while let Some((k, _)) = source.peek() {
-                    if k.as_slice() == winner_key.as_slice() {
-                        source.advance();
-                    } else {
-                        break;
-                    }
-                }
+                None => {}
             }
-
-            result.push(entry);
         }
 
-        Ok(result)
+        // The smallest head wins; on a tie the lower index (newer) wins.
+        let mut winner: Option<usize> = None;
+        for (index, head) in self.heads.iter().enumerate() {
+            if let Some((key, _)) = head {
+                if winner.is_none_or(|w| *key < self.heads[w].as_ref().unwrap().0) {
+                    winner = Some(index);
+                }
+            }
+        }
+        let entry = self.heads[winner?].take().unwrap();
+
+        // Drop the older duplicates of the winning key.
+        for head in &mut self.heads {
+            if head.as_ref().is_some_and(|(key, _)| *key == entry.0) {
+                *head = None;
+            }
+        }
+        Some(Ok(entry))
     }
 }
 

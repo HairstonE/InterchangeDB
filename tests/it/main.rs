@@ -99,6 +99,7 @@ mod kept_scans_test;
 mod lock_manager_test;
 mod lsm_atomic_flush_test;
 mod lsm_engine_test;
+mod lsm_lazy_scan_test;
 mod merge_order_consumption_test;
 mod mvcc_isolation_test;
 mod mvcc_si_conflict_test;

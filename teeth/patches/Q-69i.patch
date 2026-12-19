@@ -3,7 +3,7 @@ index caa5f82..82a0a8a 100644
 --- i/crates/idb-storage/src/engines/lsm/mod.rs
 +++ w/crates/idb-storage/src/engines/lsm/mod.rs
 @@ -395,9 +395,6 @@ impl LsmTree {
-                 self.readers.lock().insert(meta.id, reader.unwrap());
+                 self.readers.lock().insert(meta.id, reader);
                  inner.level_state.levels[0].push(meta);
              }
 -            inner

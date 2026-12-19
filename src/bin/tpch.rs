@@ -11,7 +11,7 @@
 //!   - **Validate** (`--validate`): load the generated data, run every
 //!     `queries/tpch/*.sql`, and diff each result against the committed oracle
 //!     output in `tests/tpch/expected/*.csv` under TPC-H normalization, across
-//!     all six planner × execution-model configurations. Fails the process on
+//!     every planner × execution-model configuration. Fails the process on
 //!     any mismatch.
 //!   - **Time** (`--time`): an informational per-query timing table (not a
 //!     gate).
@@ -40,7 +40,6 @@ use interchangedb::buffer::BufferPoolManager;
 use interchangedb::catalog::Catalog;
 use interchangedb::database::Database;
 use interchangedb::engines::btree::BTreeEngine;
-use interchangedb::execution::ExecModel;
 use interchangedb::session::{QueryResult, Session};
 use interchangedb::sql::{Planner, RuleBasedPlanner, SelingerPlanner, VolcanoPlanner};
 use interchangedb::storage::MemoryDiskManager;
@@ -78,7 +77,7 @@ struct Config {
     /// Which query numbers to run (`--queries q09,q21`); defaults to all 22.
     queries: Vec<u8>,
     /// Which planner/exec-model cells to run (`--configs rule-based/volcano`);
-    /// defaults to all six.
+    /// defaults to all of them.
     configs: Vec<(&'static str, &'static str)>,
     timeout_secs: u64,
 }
@@ -146,7 +145,7 @@ fn parse_query_list(text: &str) -> Vec<u8> {
 }
 
 /// Parse `--configs` values like `rule-based/volcano,memo/push` against the
-/// closed set of six known cells.
+/// closed set of known cells.
 fn parse_config_list(text: &str) -> Vec<(&'static str, &'static str)> {
     let all = configs();
     let picked: Vec<(&'static str, &'static str)> = text
@@ -1520,7 +1519,7 @@ fn read_expected(dir: &Path, id: u8) -> Vec<Vec<String>> {
 // ---------------------------------------------------------------------------
 
 const PLANNERS: [&str; 3] = ["rule-based", "selinger", "memo"];
-const EXEC_MODELS: [&str; 2] = ["volcano", "push"];
+const EXEC_MODELS: [&str; 3] = interchangedb::doombench::EXEC_MODEL_NAMES;
 
 fn set_config(session: &mut Session<BTreeEngine>, planner: &str, exec_model: &str) {
     session.set_planner(match planner {
@@ -1529,11 +1528,10 @@ fn set_config(session: &mut Session<BTreeEngine>, planner: &str, exec_model: &st
         "memo" => Planner::VolcanoMemo(VolcanoPlanner::default()),
         other => panic!("unknown planner {other}"),
     });
-    session.set_execution_model(match exec_model {
-        "volcano" => ExecModel::Volcano,
-        "push" => ExecModel::Push,
-        other => panic!("unknown exec-model {other}"),
-    });
+    session.set_execution_model(
+        interchangedb::doombench::exec_model_by_name(exec_model)
+            .unwrap_or_else(|| panic!("unknown exec-model {exec_model}")),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1636,9 +1634,9 @@ fn validate(config: &Config) -> usize {
     failures
 }
 
-/// The six planner × execution-model configurations, column order fixed.
+/// The planner × execution-model configurations, column order fixed.
 fn configs() -> Vec<(&'static str, &'static str)> {
-    let mut out = Vec::with_capacity(6);
+    let mut out = Vec::with_capacity(PLANNERS.len() * EXEC_MODELS.len());
     for planner in PLANNERS {
         for exec_model in EXEC_MODELS {
             out.push((planner, exec_model));

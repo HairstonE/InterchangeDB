@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-19T03:23:05Z",
+  "finished_at": "2026-12-19T03:24:04Z",
+  "model": "claude-opus-5-5",
+  "task": 309,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 56769,
+    "stop_reason": "end_turn",
+    "session_id": "7249e946-5dcd-4443-b37a-c8b8fa3b94ce",
+    "total_cost_usd": 0.7930746,
+    "usage": {
+      "input_tokens": 26,
+      "cache_creation_input_tokens": 65949,
+      "cache_read_input_tokens": 739393,
+      "output_tokens": 5875,
+      "output_tokens_details": {
+        "thinking_tokens": 3307
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 65949,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 913,
+          "cache_read_input_tokens": 67989,
+          "cache_creation_input_tokens": 1270,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 1270
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 26,
+        "outputTokens": 5875,
+        "cacheReadInputTokens": 739393,
+        "cacheCreationInputTokens": 65949,
+        "webSearchRequests": 0,
+        "costUSD": 0.7930746,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3307,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 65949,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 14,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"minor\", \"file\": \"src/doombench.rs\", \"line\": 846, \"summary\": \"`--exec-model` now accepts `batch` as an explicit name, but `--frames` is still capped by `player_updates_per_preset_max()`, which assumes only 2 models. A run that names all three models with 300 frames goes past the update count that has been proven safe.\", \"failure_scenario\": \"`doombench --exec-model volcano --exec-model push --exec-model batch --frames 300` runs 9 configurations x 3 rounds x 322 = 8,694 player updates per preset. The proven figure is 5,796 (`a_long_run_of_player_updates_still_renders`). The versions that pile up may push a scan past the 10,000-page limit (Q-66), so the bench run fails with an error. The error is reported, and no data is lost.\"}, {\"severity\": \"minor\", \"file\": \"crates/idb-sql/src/execution/batch.rs\", \"line\": 289, \"summary\": \"A bridge reads up to 1024 rows ahead for every consumer except LIMIT. An operator that stops pulling early, such as a merge join whose other side has ended, can now evaluate rows the Volcano model never reaches.\", \"failure_scenario\": \"Take a merge join where the left side runs out early, and the right input computes `10 / q` on a row past the last matching key that has q = 0. Volcano never pulls that row and answers. Under Batch, the bridge on the right input has already evaluated it, so the statement fails with a division-by-zero error. This needs a fault in rows the join never uses, so it is outside normal use.\"}, {\"severity\": \"minor\", \"file\": \"docs/doombench.md\", \"line\": 52, \"summary\": \"The Done-when line requires the repeated frame under Batch to be measured against the row model and the bridge cost recorded, but the diff records neither measurement.\", \"failure_scenario\": \"The task closes with the batch model wired in, while the bridge overhead that the design's later steps are judged against is recorded nowhere in the repository, unless it lives in a gate artifact outside this diff.\"}]}",
+    "ttft_ms": 9342,
+    "type": "result",
+    "duration_ms": 57261,
+    "uuid": "b065acf9-db83-4907-8355-d03f67e73de7",
+    "ttft_stream_ms": 793,
+    "time_to_request_ms": 105,
+    "first_content_frame_ms": 793,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

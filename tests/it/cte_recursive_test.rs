@@ -23,7 +23,7 @@ use interchangedb::wal::SyncMode;
 use interchangedb::Database;
 
 const PLANNERS: [&str; 3] = ["rule-based", "selinger", "memo"];
-const MODELS: [&str; 2] = ["volcano", "push"];
+const MODELS: [&str; 3] = interchangedb::doombench::EXEC_MODEL_NAMES;
 
 fn session() -> (Session<BTreeEngine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();

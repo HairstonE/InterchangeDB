@@ -245,7 +245,7 @@ const SMALL_SCRIPT: &str = "wwdwwdwsdww";
 
 /// Path 2 (equivalence), reduced scale, always on. Goal: every preset in
 /// `Preset::all()`, `lsm-rows` included, under every planner and execution
-/// model (3 x 3 x 2 = 18 configurations), gives byte-identical frames. The
+/// model (3 x 3 x 3 = 27 configurations), gives byte-identical frames. The
 /// full-size table is too slow on LSM (Q-65), so this loads 4 view angles
 /// (20,480 rays rows) and plays 12 frames (the start plus 11 keys, turning
 /// only through the loaded angles). Method: one load per preset, switch
@@ -274,7 +274,11 @@ fn doombench_equivalence_every_preset_small() {
             start.elapsed().as_secs_f64()
         );
     }
-    assert_eq!(named.len(), Preset::all().len() * 6, "every configuration");
+    assert_eq!(
+        named.len(),
+        Preset::all().len() * doombench::PLANNER_NAMES.len() * doombench::EXEC_MODEL_NAMES.len(),
+        "every configuration"
+    );
     let borrowed: Vec<(&str, Vec<String>)> = named
         .iter()
         .map(|(name, frames)| (name.as_str(), frames.clone()))

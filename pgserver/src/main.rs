@@ -1,15 +1,19 @@
-//! `idb-pgserver --listen 127.0.0.1:55432 --preset default --connections-max 32 --sync none`
+//! `idb-pgserver --listen 127.0.0.1:55432 --preset default --connections-max 32 --sync none
+//! --exec-model batch`
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use idb_pgserver::Server;
+use interchangedb::doombench::exec_model_by_name;
+use interchangedb::execution::ExecModel;
 use interchangedb::preset::{open_scratch_in, Preset};
 use interchangedb::wal::SyncMode;
 use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str = "usage: idb-pgserver [--listen <addr:port>] [--preset <name>] \
-[--connections-max <n>] [--sync <none|durable>] [--scratch-dir <path>]";
+[--connections-max <n>] [--sync <none|durable>] [--scratch-dir <path>] \
+[--exec-model <volcano|push|batch>]";
 
 struct Arguments {
     listen: String,
@@ -17,6 +21,8 @@ struct Arguments {
     connections_max: usize,
     sync: SyncMode,
     scratch_dir: Option<PathBuf>,
+    /// `None` keeps the preset's model.
+    exec_model: Option<ExecModel>,
 }
 
 fn parse_arguments() -> Result<Arguments, String> {
@@ -26,6 +32,7 @@ fn parse_arguments() -> Result<Arguments, String> {
         connections_max: 32,
         sync: SyncMode::NoSync,
         scratch_dir: None,
+        exec_model: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -48,6 +55,11 @@ fn parse_arguments() -> Result<Arguments, String> {
                 };
             }
             "--scratch-dir" => arguments.scratch_dir = Some(PathBuf::from(value()?)),
+            "--exec-model" => {
+                let name = value()?;
+                arguments.exec_model =
+                    Some(exec_model_by_name(&name).ok_or(format!("unknown exec model {name:?}"))?);
+            }
             _ => return Err(format!("unknown argument {flag}")),
         }
     }
@@ -76,13 +88,17 @@ async fn main() -> ExitCode {
     // NOTE: the directory is removed on a clean stop (SIGTERM or SIGINT), not
     // on SIGKILL, which no process can handle: a killed server leaks its
     // `idb-scratch-*` directory.
-    let database = match open_scratch_in(preset, arguments.sync, arguments.scratch_dir.as_deref()) {
-        Ok(database) => database,
-        Err(error) => {
-            eprintln!("open scratch database: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let mut database =
+        match open_scratch_in(preset, arguments.sync, arguments.scratch_dir.as_deref()) {
+            Ok(database) => database,
+            Err(error) => {
+                eprintln!("open scratch database: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+    if let Some(model) = arguments.exec_model {
+        database.set_execution_model(model);
+    }
     let server = match Server::bind(&arguments.listen, database, arguments.connections_max).await {
         Ok(server) => server,
         Err(error) => {

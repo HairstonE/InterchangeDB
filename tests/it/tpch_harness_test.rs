@@ -110,10 +110,12 @@ fn rows(s: &mut Session<BTreeEngine>, sql: &str) -> Vec<Vec<interchangedb::types
     }
 }
 
-/// The six planner × execution-model configurations.
+/// Every planner × execution-model configuration.
 fn all_configs() -> Vec<(Planner, ExecModel)> {
     let mut out = Vec::new();
-    for exec in [ExecModel::Volcano, ExecModel::Push] {
+    for exec in interchangedb::doombench::EXEC_MODEL_NAMES
+        .map(|name| interchangedb::doombench::exec_model_by_name(name).unwrap())
+    {
         out.push((Planner::RuleBased(RuleBasedPlanner), exec));
         out.push((Planner::Selinger(SelingerPlanner::default()), exec));
         out.push((Planner::VolcanoMemo(VolcanoPlanner::default()), exec));

@@ -30,7 +30,7 @@ use proptest::prelude::*;
 fn float_slt_runs_under_every_configuration() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slt/float.slt");
     for planner in ["rule-based", "selinger", "memo"] {
-        for model in ["volcano", "push"] {
+        for model in interchangedb::doombench::EXEC_MODEL_NAMES {
             crate::slt::run_slt_file(&path, move || crate::slt::slt_db_with(planner, model))
                 .unwrap_or_else(|e| panic!("float.slt under {planner}/{model}: {e}"));
         }
@@ -94,7 +94,7 @@ fn result_types_follow_postgres() {
 #[test]
 fn mixed_float_int_join_matches_on_every_configuration() {
     for planner in ["rule-based", "selinger", "memo"] {
-        for model in ["volcano", "push"] {
+        for model in interchangedb::doombench::EXEC_MODEL_NAMES {
             let db = open_scratch(Preset::by_name("default").unwrap(), SyncMode::NoSync).unwrap();
             let mut s = db.session();
             s.set_planner(planner_by_name(planner).unwrap());

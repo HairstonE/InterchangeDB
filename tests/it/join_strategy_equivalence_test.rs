@@ -235,7 +235,9 @@ fn all_strategies_and_models_return_identical_rows_on_mixed_int_keys() {
     let truth = run_sorted(&env, &ExecModel::Volcano, &plans[0].1);
     assert_eq!(truth.len(), 3, "NLJ ground truth:\n{:?}", truth);
 
-    for model in &[ExecModel::Volcano, ExecModel::Push] {
+    for model in &interchangedb::doombench::EXEC_MODEL_NAMES
+        .map(|name| interchangedb::doombench::exec_model_by_name(name).unwrap())
+    {
         for (name, plan) in &plans {
             let rows = run_sorted(&env, model, plan);
             assert_eq!(
@@ -306,7 +308,9 @@ fn outer_nlj_and_hash_agree_on_compound_on() {
         .count();
     assert_eq!(padded, 4, "four unmatched lefts must pad:\n{:?}", truth);
 
-    for model in &[ExecModel::Volcano, ExecModel::Push] {
+    for model in &interchangedb::doombench::EXEC_MODEL_NAMES
+        .map(|name| interchangedb::doombench::exec_model_by_name(name).unwrap())
+    {
         for (name, plan) in [("nlj-outer", &nlj_outer), ("hash-outer", &hash_outer)] {
             let rows = run_sorted(&env, model, plan);
             assert_eq!(rows, truth, "{}/{} diverges", name, model.name());

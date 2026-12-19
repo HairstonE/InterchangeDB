@@ -14,7 +14,7 @@ fn db46_slt_files_run_under_every_configuration() {
             .join("tests/slt")
             .join(file);
         for planner in PLANNERS {
-            for model in ["volcano", "push"] {
+            for model in interchangedb::doombench::EXEC_MODEL_NAMES {
                 crate::slt::run_slt_file(&path, move || crate::slt::slt_db_with(planner, model))
                     .unwrap_or_else(|e| panic!("{file} under {planner}/{model}: {e}"));
             }

@@ -22,6 +22,7 @@
 //! impl; a push-based second impl is the Phase 15 work in progress — the
 //! interchangeability promise. TPC-C is OLTP, where Volcano is competitive.
 
+pub mod batch;
 pub mod build;
 pub mod model;
 pub mod operators;

@@ -23,7 +23,7 @@ fn hash_join_keys_slt_runs_under_every_configuration() {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slt/hash_join_keys.slt");
     for planner in PLANNERS {
-        for model in ["volcano", "push"] {
+        for model in interchangedb::doombench::EXEC_MODEL_NAMES {
             crate::slt::run_slt_file(&path, move || crate::slt::slt_db_with(planner, model))
                 .unwrap_or_else(|e| panic!("hash_join_keys.slt under {planner}/{model}: {e}"));
         }
@@ -267,7 +267,7 @@ fn seeded_tables(db: &mut Db, rng: &mut Rng) {
 #[test]
 fn hash_join_keys_equal_nested_loop_on_seeded_tables() {
     for planner in PLANNERS {
-        for model in ["volcano", "push"] {
+        for model in interchangedb::doombench::EXEC_MODEL_NAMES {
             for seed in 1..=25u64 {
                 let mut db = crate::slt::slt_db_with(planner, model);
                 let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));

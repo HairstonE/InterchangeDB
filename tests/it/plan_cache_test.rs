@@ -27,7 +27,7 @@ use interchangedb::Database;
 use crate::slt::{run_slt_file, slt_over, Exec};
 
 const PLANNERS: [&str; 3] = ["rule-based", "selinger", "memo"];
-const MODELS: [&str; 2] = ["volcano", "push"];
+const MODELS: [&str; 3] = interchangedb::doombench::EXEC_MODEL_NAMES;
 
 type Db = Session<BTreeEngine>;
 
@@ -298,7 +298,7 @@ fn same_text_under_other_switches_does_not_hit() {
     assert_eq!(moved(&same, before), (1, 0, 0), "same switches share");
 
     type Change = fn(&mut Db);
-    let changes: [(&str, Change); 5] = [
+    let changes: [(&str, Change); 6] = [
         ("selinger", |s| {
             s.set_planner(interchangedb::doombench::planner_by_name("selinger").unwrap())
         }),
@@ -307,6 +307,9 @@ fn same_text_under_other_switches_does_not_hit() {
         }),
         ("push", |s| {
             s.set_execution_model(interchangedb::doombench::exec_model_by_name("push").unwrap())
+        }),
+        ("batch", |s| {
+            s.set_execution_model(interchangedb::doombench::exec_model_by_name("batch").unwrap())
         }),
         ("no sharing", |s| s.set_derived_sharing(false)),
         ("no filter pushdown", |s| s.set_filter_pushdown(false)),

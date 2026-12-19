@@ -174,9 +174,19 @@ where
     futures::executor::block_on(runner.run_file_async(path))
 }
 
+/// Run the corpus file `name` under every execution model of the matrix
+/// (path 3, DB-79): each model must match the same golden file.
 fn run_slt(name: &str) {
     let path = format!("{}/tests/slt/{}", env!("CARGO_MANIFEST_DIR"), name);
-    run_slt_file(std::path::Path::new(&path), slt_db).unwrap();
+    for model in interchangedb::doombench::EXEC_MODEL_NAMES {
+        run_slt_file(std::path::Path::new(&path), move || {
+            let mut db = slt_db();
+            db.session
+                .set_execution_model(interchangedb::doombench::exec_model_by_name(model).unwrap());
+            db
+        })
+        .unwrap_or_else(|error| panic!("{name} under {model}: {error}"));
+    }
 }
 
 #[test]

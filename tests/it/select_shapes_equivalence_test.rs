@@ -84,7 +84,7 @@ fn select_shapes_match_across_planners_and_models() {
         let ordered = sql.contains("ORDER BY");
         let mut baseline: Option<Vec<String>> = None;
         for planner in ["rule-based", "selinger", "memo"] {
-            for model in ["volcano", "push"] {
+            for model in interchangedb::doombench::EXEC_MODEL_NAMES {
                 s.set_planner(planner_by_name(planner).unwrap());
                 s.set_execution_model(exec_model_by_name(model).unwrap());
                 let rows = match s.execute(sql) {
@@ -121,7 +121,7 @@ fn select_shapes_slt_file_runs_under_every_configuration() {
     let relaxed_path = scratch.path().join("select_shapes_relaxed.slt");
     std::fs::write(&relaxed_path, relaxed).unwrap();
     for planner in ["rule-based", "selinger", "memo"] {
-        for model in ["volcano", "push"] {
+        for model in interchangedb::doombench::EXEC_MODEL_NAMES {
             let file = if planner == "rule-based" {
                 &path
             } else {

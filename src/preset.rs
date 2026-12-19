@@ -199,6 +199,9 @@ pub struct OpenDb {
     preset: &'static Preset,
     dispatch: Dispatch,
     eviction_policy_name: Option<&'static str>,
+    /// The model every new session gets: the preset's, unless the server's
+    /// `--exec-model` set another (DB-79).
+    execution_model: ExecModel,
     // Last field: drops after the database, so files are closed before removal.
     _scratch: Arc<Scratch>,
 }
@@ -338,6 +341,7 @@ pub fn open_scratch_in(
         preset,
         dispatch,
         eviction_policy_name,
+        execution_model: preset.execution_model,
         _scratch: scratch,
     })
 }
@@ -375,8 +379,13 @@ impl OpenDb {
         self.preset
     }
 
+    /// Run every session made after this call on `model`.
+    pub fn set_execution_model(&mut self, model: ExecModel) {
+        self.execution_model = model;
+    }
+
     /// A new session over the shared database, with the preset's planner and
-    /// execution model applied.
+    /// the database's execution model applied.
     pub fn session(&self) -> AnySession {
         let inner = match &self.dispatch {
             Dispatch::BTree(h) => Inner::BTree(Session::new(h.database.clone(), h.catalog.clone())),
@@ -387,7 +396,7 @@ impl OpenDb {
             _scratch: self._scratch.clone(),
         };
         session.set_planner(self.preset.planner.build());
-        session.set_execution_model(self.preset.execution_model);
+        session.set_execution_model(self.execution_model);
         session
     }
 

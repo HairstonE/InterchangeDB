@@ -109,7 +109,9 @@ fn cast_failure_errors_in_both_models() {
 /// model, even when the surrounding transaction then commits (path 2).
 #[test]
 fn cast_failure_in_dml_writes_nothing_in_both_models() {
-    for model in [ExecModel::Volcano, ExecModel::Push] {
+    for model in interchangedb::doombench::EXEC_MODEL_NAMES
+        .map(|name| interchangedb::doombench::exec_model_by_name(name).unwrap())
+    {
         let (mut s, _dir) = setup();
         s.set_execution_model(model);
         // Row 1 ('10') matches; row 3 ('x') faults after it.
@@ -146,7 +148,9 @@ fn cast_failure_in_dml_writes_nothing_in_both_models() {
 /// characters), so both rows update; a stored value never exceeds the column's length.
 #[test]
 fn cast_to_varchar_never_exceeds_column_check() {
-    for model in [ExecModel::Volcano, ExecModel::Push] {
+    for model in interchangedb::doombench::EXEC_MODEL_NAMES
+        .map(|name| interchangedb::doombench::exec_model_by_name(name).unwrap())
+    {
         let (mut s, _dir) = setup();
         s.set_execution_model(model);
         s.execute("CREATE TABLE u (id INT PRIMARY KEY, src VARCHAR(8), dst VARCHAR(1))")
@@ -218,7 +222,8 @@ fn model_api_returns_cast_error_and_leaves_no_residue() {
 /// (`COUNT(CAST($1 AS INT))` counts every row), in both models (path 2).
 #[test]
 fn parameter_inside_an_aggregate_cast_is_substituted() {
-    for (name, model) in [("volcano", ExecModel::Volcano), ("push", ExecModel::Push)] {
+    for name in interchangedb::doombench::EXEC_MODEL_NAMES {
+        let model = interchangedb::doombench::exec_model_by_name(name).unwrap();
         let (mut s, _dir) = setup();
         s.set_execution_model(model);
         let ps = s.prepare("SELECT COUNT(CAST($1 AS INT)) FROM t").unwrap();

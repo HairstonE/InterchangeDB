@@ -618,8 +618,14 @@ pub fn step_player(session: &mut AnySession, key: char) -> crate::Result<()> {
 
 /// Planner names in the fixed order of the matrix.
 pub const PLANNER_NAMES: [&str; 3] = ["rule-based", "selinger", "memo"];
-/// Execution model names in the fixed order of the matrix.
-pub const EXEC_MODEL_NAMES: [&str; 2] = ["volcano", "push"];
+/// Execution model names in the fixed order of the matrix: every model the
+/// tests compare, and the names `--exec-model` accepts.
+pub const EXEC_MODEL_NAMES: [&str; 3] = ["volcano", "push", "batch"];
+/// The models the bench runs by default and for `--exec-model all`.
+/// NOTE (DB-79): `batch` is left out until the owner makes it a default
+/// (design step 9), and the `--frames` limit is proven for these two models
+/// only (`player_updates_per_preset_max`, Q-66).
+pub const BENCH_EXEC_MODEL_NAMES: [&str; 2] = ["volcano", "push"];
 
 /// A fresh planner by name; `None` for an unknown name.
 pub fn planner_by_name(name: &str) -> Option<Planner> {
@@ -636,6 +642,7 @@ pub fn exec_model_by_name(name: &str) -> Option<ExecModel> {
     match name {
         "volcano" => Some(ExecModel::Volcano),
         "push" => Some(ExecModel::Push),
+        "batch" => Some(ExecModel::Batch),
         _ => None,
     }
 }
@@ -834,7 +841,10 @@ pub fn player_updates_per_preset(frames: usize, configurations: usize) -> usize 
 /// 3 planners x 2 models = 6 configurations, 3 rounds, 20 + 300 + 2 updates
 /// per run, which is 6 x 3 x 322 = 5,796.
 pub fn player_updates_per_preset_max() -> usize {
-    player_updates_per_preset(FRAMES_MAX, PLANNER_NAMES.len() * EXEC_MODEL_NAMES.len())
+    player_updates_per_preset(
+        FRAMES_MAX,
+        PLANNER_NAMES.len() * BENCH_EXEC_MODEL_NAMES.len(),
+    )
 }
 
 /// Upper limit of `--frames`. Every key step updates the player row and adds
@@ -880,10 +890,11 @@ fn push_named(
     chosen: &mut Vec<&'static str>,
     name: &str,
     known: &[&'static str],
+    all: &[&'static str],
     what: &str,
 ) -> Result<(), String> {
     if name == "all" {
-        chosen.extend(known);
+        chosen.extend(all);
     } else {
         let known_name = known
             .iter()
@@ -946,7 +957,13 @@ pub fn parse_bench_args(args: Vec<OsString>) -> Result<Parsed, String> {
             }
             "--planner" => {
                 let name = text_value()?;
-                push_named(&mut config.planners, &name, &PLANNER_NAMES, "planner")?;
+                push_named(
+                    &mut config.planners,
+                    &name,
+                    &PLANNER_NAMES,
+                    &PLANNER_NAMES,
+                    "planner",
+                )?;
             }
             "--exec-model" => {
                 let name = text_value()?;
@@ -954,6 +971,7 @@ pub fn parse_bench_args(args: Vec<OsString>) -> Result<Parsed, String> {
                     &mut config.exec_models,
                     &name,
                     &EXEC_MODEL_NAMES,
+                    &BENCH_EXEC_MODEL_NAMES,
                     "exec model",
                 )?;
             }
@@ -999,7 +1017,7 @@ fn finish_bench_config(mut config: BenchConfig) -> Result<BenchConfig, String> {
         config.planners.extend(PLANNER_NAMES);
     }
     if config.exec_models.is_empty() {
-        config.exec_models.extend(EXEC_MODEL_NAMES);
+        config.exec_models.extend(BENCH_EXEC_MODEL_NAMES);
     }
     // Keep the first of each preset, in the order given; a preset that runs is
     // not also reported as skipped.
@@ -1038,7 +1056,7 @@ doombench: draw a text frame of a 3D map with one SQL query and time it.
 
   --preset <name|all>    preset to run (repeatable); `all` skips slow presets
   --planner <name|all>   rule-based, selinger, memo (default all)
-  --exec-model <name|all>  volcano, push (default all)
+  --exec-model <name|all>  volcano, push, batch (default all: volcano, push)
   --workload <a|b>       a: precomputed rays (default); b: the ray walk in SQL
   --frames N             timed frames per run, 1 to 300 (default 100)
   --script <keys>        keys w a s d for the run (default fixed script)

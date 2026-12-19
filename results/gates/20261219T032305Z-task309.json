@@ -1,0 +1,229 @@
+{
+  "task": 309,
+  "message": "DB-79: batch executor foundation with Apache Arrow",
+  "parent": "5651689b4c367a9a612843c8143c324627853bf7",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/Cargo.toml",
+    "crates/idb-sql/src/execution/batch.rs",
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/mod.rs",
+    "crates/idb-sql/src/execution/model.rs",
+    "docs/doombench.md",
+    "pgserver/src/main.rs",
+    "scripts/doombench/equiv.py",
+    "src/bin/tpch.rs",
+    "src/doombench.rs",
+    "src/preset.rs",
+    "tests/it/aggregates_more_equivalence_test.rs",
+    "tests/it/batch_bridge_proptest.rs",
+    "tests/it/boolean_expressions_equivalence_test.rs",
+    "tests/it/cast_equivalence_test.rs",
+    "tests/it/correlated_plan_once_test.rs",
+    "tests/it/cte_equivalence_test.rs",
+    "tests/it/cte_recursive_test.rs",
+    "tests/it/db46_test.rs",
+    "tests/it/derived_once_test.rs",
+    "tests/it/derived_table_test.rs",
+    "tests/it/doombench_forms_test.rs",
+    "tests/it/doombench_test.rs",
+    "tests/it/exists_join_test.rs",
+    "tests/it/filter_pushdown_test.rs",
+    "tests/it/float_test.rs",
+    "tests/it/function_equivalence_test.rs",
+    "tests/it/hash_join_keys_test.rs",
+    "tests/it/join_strategy_equivalence_test.rs",
+    "tests/it/joined_write_test.rs",
+    "tests/it/kept_scans_test.rs",
+    "tests/it/main.rs",
+    "tests/it/number_types_differential_test.rs",
+    "tests/it/number_types_test.rs",
+    "tests/it/numeric_bare_test.rs",
+    "tests/it/plan_cache_test.rs",
+    "tests/it/select_shapes_equivalence_test.rs",
+    "tests/it/slt.rs",
+    "tests/it/subquery_expr_test.rs",
+    "tests/it/table_function_test.rs",
+    "tests/it/tpch_harness_test.rs",
+    "tests/it/views_test.rs",
+    "tests/proptest-regressions/batch_bridge_proptest.txt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 59.1,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "pass",
+      "seconds": 38.6,
+      "command": "python3 -m unittest discover -s scripts/factory -p test_*.py && python3 -m unittest discover -s scripts/doombench -p test_*.py"
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 3.7,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 429.3,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1156.7,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1261.2,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1480.1,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4; teeth/run.sh Q-56"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 4428.8,
+  "started_at": "2026-12-19T03:23:05Z",
+  "finished_at": "2026-12-19T04:36:54Z",
+  "diff_stat": {
+    "files": 43,
+    "insertions": 868,
+    "deletions": 96
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-19T00:46:08+00:00",
+      "to": "2026-12-19T04:36:54+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 50,
+          "output": 20726,
+          "cache_write_5m": 0,
+          "cache_write_1h": 330766,
+          "cache_read": 3188475,
+          "responses": 21,
+          "usd": 6.759391
+        },
+        "claude-opus-5-5": {
+          "input": 678,
+          "output": 193426,
+          "cache_write_5m": 2443298,
+          "cache_write_1h": 0,
+          "cache_read": 69964233,
+          "responses": 319,
+          "usd": 30.080568600000003
+        }
+      },
+      "usd": 36.8399596
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 26,
+          "output": 5875,
+          "cache_write_5m": 65949,
+          "cache_write_1h": 0,
+          "cache_read": 739393,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.5952276
+        }
+      },
+      "usd": 0.5952276,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 37.4351872,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "src/doombench.rs",
+        "line": 846,
+        "summary": "`--exec-model` now accepts `batch` as an explicit name, but `--frames` is still capped by `player_updates_per_preset_max()`, which assumes only 2 models. A run that names all three models with 300 frames goes past the update count that has been proven safe.",
+        "failure_scenario": "`doombench --exec-model volcano --exec-model push --exec-model batch --frames 300` runs 9 configurations x 3 rounds x 322 = 8,694 player updates per preset. The proven figure is 5,796 (`a_long_run_of_player_updates_still_renders`). The versions that pile up may push a scan past the 10,000-page limit (Q-66), so the bench run fails with an error. The error is reported, and no data is lost."
+      },
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/execution/batch.rs",
+        "line": 289,
+        "summary": "A bridge reads up to 1024 rows ahead for every consumer except LIMIT. An operator that stops pulling early, such as a merge join whose other side has ended, can now evaluate rows the Volcano model never reaches.",
+        "failure_scenario": "Take a merge join where the left side runs out early, and the right input computes `10 / q` on a row past the last matching key that has q = 0. Volcano never pulls that row and answers. Under Batch, the bridge on the right input has already evaluated it, so the statement fails with a division-by-zero error. This needs a fault in rows the join never uses, so it is outside normal use."
+      },
+      {
+        "severity": "minor",
+        "file": "docs/doombench.md",
+        "line": 52,
+        "summary": "The Done-when line requires the repeated frame under Batch to be measured against the row model and the bridge cost recorded, but the diff records neither measurement.",
+        "failure_scenario": "The task closes with the batch model wired in, while the bridge overhead that the design's later steps are judged against is recorded nowhere in the repository, unless it lives in a gate artifact outside this diff."
+      }
+    ],
+    "droid_file": "results/droid/20261219T032305Z-task309-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.7930746,
+    "input_tokens": 26,
+    "output_tokens": 5875
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      309
+    ],
+    "tested_tree": "125c62a9e818b75833d7995c8dc5fa6036d3a121",
+    "position": 1
+  }
+}

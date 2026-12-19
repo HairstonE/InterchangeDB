@@ -16,7 +16,7 @@
 use sqllogictest::{DBOutput, DB};
 
 const PLANNERS: [&str; 3] = ["rule-based", "selinger", "memo"];
-const MODELS: [&str; 2] = ["volcano", "push"];
+const MODELS: [&str; 3] = interchangedb::doombench::EXEC_MODEL_NAMES;
 
 #[test]
 fn exists_join_slt_runs_under_every_configuration() {

@@ -25,7 +25,7 @@ fn boolean_expressions_slt_runs_under_every_configuration() {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slt/boolean_expressions.slt");
     for planner in ["rule-based", "selinger", "memo"] {
-        for model in ["volcano", "push"] {
+        for model in interchangedb::doombench::EXEC_MODEL_NAMES {
             crate::slt::run_slt_file(&path, move || crate::slt::slt_db_with(planner, model))
                 .unwrap_or_else(|e| panic!("boolean_expressions.slt under {planner}/{model}: {e}"));
         }
@@ -87,7 +87,7 @@ fn parameter_inside_a_boolean_expression_is_substituted() {
             "SELECT id, CASE WHEN j > 15 THEN i > 2 ELSE i IS NULL END FROM b ORDER BY id",
         ),
     ];
-    for model in ["volcano", "push"] {
+    for model in interchangedb::doombench::EXEC_MODEL_NAMES {
         let (mut s, _dir) = setup(model);
         for (with_parameter, with_literal) in cases {
             let want = rows(s.execute(with_literal).unwrap());

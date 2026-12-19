@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 
 use crate::catalog::{Catalog, Schema};
 use crate::common::{Error, Result};
+use crate::execution::batch::{build_batch, BatchToRow};
 use crate::execution::operators::derived_scan::SharedChild;
 use crate::execution::operators::recursive_union::{StepSource, WorkSlot};
 use crate::execution::{
@@ -635,8 +636,53 @@ pub(crate) fn build_executor_with_subqueries<E>(
 where
     E: StorageEngine + 'static,
 {
+    build_operator(plan, engine, catalog, subqueries, correlated, Form::Row)
+}
+
+/// The form the builder gives the operators of a plan.
+#[derive(Clone, Copy)]
+pub(crate) enum Form {
+    /// Row operators (Volcano, and the row parts of Push).
+    Row,
+    /// Batch operators (`ExecModel::Batch`): each operator is a batch
+    /// operator, given to a row operator through `BatchToRow` (DB-79).
+    Batch,
+}
+
+/// `plan` as a row operator, its operators in `form`.
+pub(crate) fn build_child<E>(
+    plan: &PhysOp,
+    engine: &Arc<E>,
+    catalog: &dyn TableSource,
+    subqueries: &[InSubquerySet],
+    correlated: &[CorrelatedEvaluator],
+    form: Form,
+) -> Result<Box<dyn Executor>>
+where
+    E: StorageEngine + 'static,
+{
+    match form {
+        Form::Row => build_operator(plan, engine, catalog, subqueries, correlated, Form::Row),
+        Form::Batch => Ok(Box::new(BatchToRow::new(build_batch(
+            plan, engine, catalog, subqueries, correlated,
+        )?))),
+    }
+}
+
+/// The row operator of `plan`'s root, with its children in `form`.
+pub(crate) fn build_operator<E>(
+    plan: &PhysOp,
+    engine: &Arc<E>,
+    catalog: &dyn TableSource,
+    subqueries: &[InSubquerySet],
+    correlated: &[CorrelatedEvaluator],
+    form: Form,
+) -> Result<Box<dyn Executor>>
+where
+    E: StorageEngine + 'static,
+{
     let build_executor = |plan: &PhysOp, engine: &Arc<E>, catalog: &dyn TableSource| {
-        build_executor_with_subqueries(plan, engine, catalog, subqueries, correlated)
+        build_child(plan, engine, catalog, subqueries, correlated, form)
     };
     match plan {
         PhysOp::SeqScan { table } => {
@@ -696,7 +742,7 @@ where
                         store: store.clone(),
                         memo: KeyMemo::default(),
                     };
-                    build_executor_with_subqueries(&plan, &engine, &source, &[], &[])
+                    build_child(&plan, &engine, &source, &[], &[], form)
                 }))
             };
             Ok(Box::new(DerivedScan::shared(
@@ -900,7 +946,13 @@ where
             Ok(Box::new(Sort::new(child, sort_keys)?))
         }
         PhysOp::Limit { input, max_rows } => {
-            let child = build_executor(input, engine, catalog)?;
+            // NOTE (DB-79, design deviation): a LIMIT's input stays in row
+            // form in every model. A bridge pulls up to 1024 rows ahead, so
+            // below a LIMIT it would evaluate rows the LIMIT never takes: an
+            // error in such a row would fail a statement the row models
+            // answer (`faults_for_rows_or_values_not_needed_do_not_fail_the_statement`).
+            // Owner question: how a batch LIMIT (design step 7) stops its input.
+            let child = build_child(input, engine, catalog, subqueries, correlated, Form::Row)?;
             Ok(Box::new(Limit::new(child, *max_rows)))
         }
         PhysOp::OneRow => Ok(Box::new(OneRow::new())),
@@ -949,14 +1001,13 @@ where
             // subquery sets and correlated evaluators, resolved once (DB-48 B).
             let start_ex = build_executor(start, engine, catalog)?;
             let source = StepSource::new(catalog);
-            build_executor_with_subqueries(step, engine, &source, subqueries, correlated)?;
+            build_child(step, engine, &source, subqueries, correlated, form)?;
             let slot = source.slot();
             let source = source.detach();
             let (engine, step) = (engine.clone(), (**step).clone());
             let (subqueries, correlated) = (subqueries.to_vec(), correlated.to_vec());
-            let rebuild = move || {
-                build_executor_with_subqueries(&step, &engine, &source, &subqueries, &correlated)
-            };
+            let rebuild =
+                move || build_child(&step, &engine, &source, &subqueries, &correlated, form);
             Ok(Box::new(RecursiveUnion::new(
                 alias,
                 schema.clone(),

@@ -24,7 +24,7 @@ fn aggregates_more_slt_file_runs_under_every_configuration() {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slt/aggregates_more.slt");
     for planner in ["rule-based", "selinger", "memo"] {
-        for model in ["volcano", "push"] {
+        for model in interchangedb::doombench::EXEC_MODEL_NAMES {
             crate::slt::run_slt_file(&path, move || crate::slt::slt_db_with(planner, model))
                 .unwrap_or_else(|e| panic!("aggregates_more.slt under {planner}/{model}: {e}"));
         }
@@ -129,7 +129,7 @@ fn doombench_real_frame_lines_come_from_string_agg() {
 /// (path 2: both models).
 #[test]
 fn parameter_inside_string_agg_is_substituted() {
-    for model in ["volcano", "push"] {
+    for model in interchangedb::doombench::EXEC_MODEL_NAMES {
         let dir = tempfile::tempdir().unwrap();
         let bpm = BufferPoolManager::new(512, MemoryDiskManager::new());
         let engine = BTreeEngine::new(bpm).unwrap();

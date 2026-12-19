@@ -16,7 +16,7 @@ use interchangedb::types::{ColumnType, Value};
 use interchangedb::wal::SyncMode;
 
 const PLANNERS: [&str; 3] = ["rule-based", "selinger", "memo"];
-const MODELS: [&str; 2] = ["volcano", "push"];
+const MODELS: [&str; 3] = interchangedb::doombench::EXEC_MODEL_NAMES;
 
 /// A scratch database for `preset` with the planner and model overridden, and
 /// the test tables loaded. The `OpenDb` keeps the scratch directory alive.

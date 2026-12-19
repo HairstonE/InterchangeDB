@@ -63,7 +63,7 @@ fn functions_match_across_planners_and_models() {
         let ordered = sql.contains("ORDER BY");
         let mut baseline: Option<Vec<String>> = None;
         for planner in ["rule-based", "selinger", "memo"] {
-            for model in ["volcano", "push"] {
+            for model in interchangedb::doombench::EXEC_MODEL_NAMES {
                 s.set_planner(planner_by_name(planner).unwrap());
                 s.set_execution_model(exec_model_by_name(model).unwrap());
                 let rows = match s.execute(sql) {
@@ -100,7 +100,7 @@ fn run_rows(s: &mut Session<BTreeEngine>, sql: &str) -> Vec<String> {
 /// checked against PostgreSQL 18 on a TEMP table with the same rows.
 #[test]
 fn unified_result_type_and_lazy_coalesce_in_both_models() {
-    for (model, name) in [("volcano", "volcano"), ("push", "push")] {
+    for (model, name) in interchangedb::doombench::EXEC_MODEL_NAMES.map(|model| (model, model)) {
         let (mut s, _dir) = setup();
         s.set_execution_model(exec_model_by_name(model).unwrap());
         for sql in [
@@ -186,7 +186,7 @@ fn concat_renders_booleans_as_postgres_does() {
 /// against PostgreSQL 18 on TEMP tables with the same rows.
 #[test]
 fn call_type_rule_in_both_models() {
-    for model in ["volcano", "push"] {
+    for model in interchangedb::doombench::EXEC_MODEL_NAMES {
         let (mut s, _dir) = setup();
         s.set_execution_model(exec_model_by_name(model).unwrap());
         for sql in [
@@ -260,7 +260,7 @@ fn call_type_rule_in_both_models() {
 /// PostgreSQL 18 on TEMP tables.
 #[test]
 fn text_never_cut_and_literal_anchor_skips_untyped() {
-    for model in ["volcano", "push"] {
+    for model in interchangedb::doombench::EXEC_MODEL_NAMES {
         let (mut s, _dir) = setup();
         s.set_execution_model(exec_model_by_name(model).unwrap());
         for sql in [

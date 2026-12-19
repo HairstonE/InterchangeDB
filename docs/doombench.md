@@ -49,7 +49,7 @@ cargo test --release --test it -j 2 doombench
 ```
 
 Flags: `--preset <name|all>` (repeatable), `--frames N` (1 to 300),
-`--planner <rule-based|selinger|memo|all>` and `--exec-model <volcano|push|all>` (both default to `all`), `--script <keys of w a s d>`, `--print`, `--record <file>`, `--json <file>`.
+`--planner <rule-based|selinger|memo|all>` and `--exec-model <volcano|push|batch|all>` (both default to `all`; the models' `all` is volcano and push), `--script <keys of w a s d>`, `--print`, `--record <file>`, `--json <file>`.
 Without `--json`, the result goes to `results/doombench/<UTC stamp>.json`.
 
 Measurement: a configuration is one (preset, planner, execution model). With

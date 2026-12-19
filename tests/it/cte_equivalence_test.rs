@@ -41,7 +41,7 @@ fn setup() -> (Session<BTreeEngine>, tempfile::TempDir) {
 }
 
 const PLANNERS: [&str; 3] = ["rule-based", "selinger", "memo"];
-const MODELS: [&str; 2] = ["volcano", "push"];
+const MODELS: [&str; 3] = interchangedb::doombench::EXEC_MODEL_NAMES;
 
 fn rows(result: QueryResult) -> Vec<String> {
     match result {

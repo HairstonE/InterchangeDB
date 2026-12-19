@@ -242,7 +242,7 @@ fn scalar_chain(levels: usize) -> String {
 #[test]
 fn nesting_bound_is_twenty_under_both_models() {
     let (derived, scalar) = (derived_chain, scalar_chain);
-    for model in ["volcano", "push"] {
+    for model in interchangedb::doombench::EXEC_MODEL_NAMES {
         let (mut s, _dir) = session();
         s.set_execution_model(interchangedb::doombench::exec_model_by_name(model).unwrap());
         s.execute("CREATE TABLE t (a INT PRIMARY KEY)").unwrap();
@@ -283,7 +283,7 @@ fn nesting_stack_probe() {
     // `STACK_PROBE_SHAPE` = derived or scalar: one chain only.
     let shape = std::env::var("STACK_PROBE_SHAPE").unwrap_or_default();
     let run = move || {
-        for model in ["volcano", "push"] {
+        for model in interchangedb::doombench::EXEC_MODEL_NAMES {
             let (mut s, _dir) = session();
             s.set_execution_model(interchangedb::doombench::exec_model_by_name(model).unwrap());
             s.execute("CREATE TABLE t (a INT PRIMARY KEY)").unwrap();

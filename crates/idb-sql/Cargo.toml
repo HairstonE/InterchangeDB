@@ -13,6 +13,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bincode = "1"
 sqlparser = { version = "0.55", default-features = false, features = ["std"] }
+# The batch executor's column arrays (DB-79, `docs/plan-batch-executor.md`).
+# Pinned: a version change is the owner's decision. Each other Arrow crate
+# the design lists is added by the step that first uses it.
+arrow-array = "=60.2.0"
 
 [dev-dependencies]
 idb-storage = { path = "../idb-storage" }

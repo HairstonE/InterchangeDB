@@ -15,9 +15,7 @@ use std::sync::Arc;
 
 use crate::catalog::{Catalog, Schema};
 use crate::common::Result;
-use crate::execution::build::{
-    build_executor_with_subqueries, SharingSource, TableCache, TableSource,
-};
+use crate::execution::build::{build_child, Form, SharingSource, TableCache, TableSource};
 use crate::execution::Tuple;
 use crate::sql::ir::cast::take_cast_fault;
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
@@ -78,7 +76,7 @@ impl ExecutionModel for Volcano {
         E: StorageEngine + 'static,
         CatE: StorageEngine,
     {
-        execute_volcano(plan, engine, catalog, subqueries, correlated)
+        execute_volcano(plan, engine, catalog, subqueries, correlated, Form::Row)
     }
 
     fn name(&self) -> &'static str {
@@ -87,20 +85,21 @@ impl ExecutionModel for Volcano {
 }
 
 /// Volcano's `execute` over any table source (a kept correlated plan reads a
-/// `TableCache`, DB-57).
+/// `TableCache`, DB-57), with the operators in `form`: the batch model is
+/// pulled through the same driver, its root behind a `BatchToRow` bridge.
 fn execute_volcano<E>(
     plan: &PhysOp,
     engine: &Arc<E>,
     catalog: &dyn TableSource,
     subqueries: &[InSubquerySet],
     correlated: &[CorrelatedEvaluator],
+    form: Form,
 ) -> Result<(Schema, Vec<Tuple>)>
 where
     E: StorageEngine + 'static,
 {
     let result = (|| {
-        let mut root =
-            build_executor_with_subqueries(plan, engine, catalog, subqueries, correlated)?;
+        let mut root = build_child(plan, engine, catalog, subqueries, correlated, form)?;
         let schema = root.schema().clone();
         // Pull discipline: ask the root for its next tuple until end-of-stream.
         // Each `?` propagates a fatal operator error.
@@ -117,7 +116,7 @@ where
 ///
 /// Enum dispatch (like the `Planner` enum) rather than `Box<dyn ExecutionModel>`
 /// because `execute` is generic over the storage engine — so the trait isn't
-/// object-safe — and the model set is closed (`Volcano`, `Push`). The session
+/// object-safe — and the model set is closed (`Volcano`, `Push`, `Batch`). The session
 /// swaps this to change evaluation strategy at runtime.
 /// `Copy` so the session can capture the active model by value into a
 /// correlated evaluator's `'static` closure (H4c).
@@ -126,6 +125,9 @@ pub enum ExecModel {
     #[default]
     Volcano,
     Push,
+    /// Column batches (`execution::batch`, DB-79): every operator behind the
+    /// row/batch bridges until later steps give it a batch form.
+    Batch,
 }
 
 impl ExecModel {
@@ -147,6 +149,9 @@ impl ExecModel {
     {
         match self {
             ExecModel::Volcano => Volcano.execute(plan, engine, catalog, subqueries, correlated),
+            ExecModel::Batch => {
+                execute_volcano(plan, engine, catalog, subqueries, correlated, Form::Batch)
+            }
             ExecModel::Push => {
                 crate::execution::push::Push.execute(plan, engine, catalog, subqueries, correlated)
             }
@@ -180,7 +185,12 @@ impl ExecModel {
         );
         let source = SharingSource::new(catalog, plan, keep_base_scans);
         match self {
-            ExecModel::Volcano => execute_volcano(plan, engine, &source, subqueries, correlated),
+            ExecModel::Volcano => {
+                execute_volcano(plan, engine, &source, subqueries, correlated, Form::Row)
+            }
+            ExecModel::Batch => {
+                execute_volcano(plan, engine, &source, subqueries, correlated, Form::Batch)
+            }
             ExecModel::Push => {
                 crate::execution::push::execute_push(plan, engine, &source, subqueries, correlated)
             }
@@ -202,7 +212,8 @@ impl ExecModel {
     {
         // A kept plan carries no subquery of its own (binder-refused).
         match self {
-            ExecModel::Volcano => execute_volcano(plan, engine, tables, &[], &[]),
+            ExecModel::Volcano => execute_volcano(plan, engine, tables, &[], &[], Form::Row),
+            ExecModel::Batch => execute_volcano(plan, engine, tables, &[], &[], Form::Batch),
             ExecModel::Push => crate::execution::push::execute_push(plan, engine, tables, &[], &[]),
         }
     }
@@ -212,6 +223,7 @@ impl ExecModel {
         match self {
             ExecModel::Volcano => Volcano.name(),
             ExecModel::Push => crate::execution::push::Push.name(),
+            ExecModel::Batch => "batch",
         }
     }
 }
@@ -228,5 +240,6 @@ mod tests {
         assert_eq!(Volcano.name(), "volcano");
         assert_eq!(ExecModel::default().name(), "volcano");
         assert_eq!(ExecModel::Push.name(), "push");
+        assert_eq!(ExecModel::Batch.name(), "batch");
     }
 }

@@ -621,9 +621,12 @@ def free_port():
         return s.getsockname()[1]
 
 
-def start_idb(binary):
+def start_idb(binary, exec_model=None):
     port = free_port()
-    proc = subprocess.Popen([binary, "--listen", f"127.0.0.1:{port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    command = [binary, "--listen", f"127.0.0.1:{port}"]
+    if exec_model:
+        command += ["--exec-model", exec_model]
+    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.time() + 30
     while time.time() < deadline:
         if proc.poll() is not None:
@@ -649,6 +652,8 @@ def stop_process(proc):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--idb-server", help="path to the idb-pgserver binary")
+    p.add_argument("--exec-model", choices=("volcano", "push", "batch"),
+                   help="execution model of the idb-pgserver sessions (default: the preset's)")
     p.add_argument("--self-check", action="store_true", help="Postgres against Postgres (two fresh databases)")
     p.add_argument("--through", choices=STAGES, default="tick")
     p.add_argument("--scenario", choices=("default", "shots"), default="default",
@@ -693,9 +698,10 @@ def main(argv=None):
             side_a = Side(args.label_a, "localhost", PG_PORT, db_a, timeout_s=args.timeout_s)
         else:
             mtime = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(args.idb_server)))
-            print(f"idb-pgserver: {args.idb_server} (mtime {mtime})")
+            print(f"idb-pgserver: {args.idb_server} (mtime {mtime}, exec model {args.exec_model or 'preset'})")
             info["idb_server"], info["idb_server_mtime"] = args.idb_server, mtime
-            proc, port = start_idb(args.idb_server)
+            info["exec_model"] = args.exec_model
+            proc, port = start_idb(args.idb_server, args.exec_model)
             print(f"started idb-pgserver pid {proc.pid} on 127.0.0.1:{port}")
             side_a = Side(args.label_a, "127.0.0.1", port, "postgres", timeout_s=args.timeout_s)
         sides.append(side_a)

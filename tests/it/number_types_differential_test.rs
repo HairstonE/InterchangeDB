@@ -1647,7 +1647,7 @@ fn class_index(class: Class) -> usize {
 fn differential(cases: u32) -> Coverage {
     let mut sessions: Vec<(String, AnySession, OpenDb)> = Vec::new();
     for preset in Preset::all() {
-        for model in ["volcano", "push"] {
+        for model in interchangedb::doombench::EXEC_MODEL_NAMES {
             let (s, db) = session(preset, model);
             sessions.push((format!("{} x {model}", preset.name), s, db));
         }

@@ -20,7 +20,7 @@ use interchangedb::types::{ColumnType, Decimal, Value};
 fn numeric_bare_slt_runs_under_every_configuration() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/slt/numeric_bare.slt");
     for planner in ["rule-based", "selinger", "memo"] {
-        for model in ["volcano", "push"] {
+        for model in interchangedb::doombench::EXEC_MODEL_NAMES {
             crate::slt::run_slt_file(&path, move || crate::slt::slt_db_with(planner, model))
                 .unwrap_or_else(|e| panic!("numeric_bare.slt under {planner}/{model}: {e}"));
         }

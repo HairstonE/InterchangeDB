@@ -20,7 +20,7 @@ use interchangedb::types::Value;
 use crate::slt::{run_slt_file, slt_db_with};
 
 const PLANNERS: [&str; 3] = ["rule-based", "selinger", "memo"];
-const MODELS: [&str; 2] = ["volcano", "push"];
+const MODELS: [&str; 3] = interchangedb::doombench::EXEC_MODEL_NAMES;
 
 type Session = interchangedb::session::Session<interchangedb::engines::btree::BTreeEngine>;
 

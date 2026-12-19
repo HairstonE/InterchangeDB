@@ -1,0 +1,58 @@
+{
+  "task": 311,
+  "message": "DB-81: second DOOMbench score",
+  "parent": "39b69f4b2a2ebd8cc9cec8dbab24d728f580ba77",
+  "tier": "docs",
+  "changed_paths": [
+    "docs/doombench-results.md"
+  ],
+  "gates": [],
+  "seconds_total": 0.0,
+  "started_at": "2026-12-19T12:35:49Z",
+  "finished_at": "2026-12-19T12:35:49Z",
+  "diff_stat": {
+    "files": 1,
+    "insertions": 74,
+    "deletions": 0
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-19T10:41:04+00:00",
+      "to": "2026-12-19T12:35:49+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 20,
+          "output": 7061,
+          "cache_write_5m": 0,
+          "cache_write_1h": 237439,
+          "cache_read": 1720543,
+          "responses": 8,
+          "usd": 4.4257326
+        }
+      },
+      "usd": 4.4257326
+    },
+    "droid": {
+      "runs": 0,
+      "by_model": {},
+      "usd": 0.0,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 4.4257326,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": null,
+  "perf": null,
+  "batch": {
+    "tasks": [
+      311
+    ],
+    "tested_tree": "81097c1ead53c3ceba15f5b073e01edfea9f90a0",
+    "position": 1
+  }
+}

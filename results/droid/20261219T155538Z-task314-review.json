@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-19T15:55:38Z",
+  "finished_at": "2026-12-19T15:57:06Z",
+  "model": "claude-opus-5-5",
+  "task": 314,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 85941,
+    "stop_reason": "end_turn",
+    "session_id": "0b324253-6d2b-4c41-9617-f2350cca0fa9",
+    "total_cost_usd": 0.6144507999999999,
+    "usage": {
+      "input_tokens": 20,
+      "cache_creation_input_tokens": 45889,
+      "cache_read_input_tokens": 324694,
+      "output_tokens": 9116,
+      "output_tokens_details": {
+        "thinking_tokens": 6797
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 45889,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 1328,
+          "cache_read_input_tokens": 47776,
+          "cache_creation_input_tokens": 1423,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 1423
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 20,
+        "outputTokens": 9116,
+        "cacheReadInputTokens": 324694,
+        "cacheCreationInputTokens": 45889,
+        "webSearchRequests": 0,
+        "costUSD": 0.6144507999999999,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 6797,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 45889,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 11,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"minor\", \"file\": \"crates/idb-wal/src/wal/recovery.rs\", \"line\": 102, \"summary\": \"Recovery no longer drops aborted writers: every writer with an Abort record after the last checkpoint goes into the recovered uncommitted set, and nothing ever removes it. Every point read and every write check copies that set (`known_not_committed`, engine.rs:123/162/276).\", \"failure_scenario\": \"Nothing on main calls `checkpoint()` outside tests, so recovery reads the whole WAL. A server with many SI write conflicts from agents accumulates N aborted transactions, then restarts. After the restart, `uncommitted_txns` holds all N ids for the life of the process, and each `get`/`txn_put` copies an N-entry HashSet. Each later restart without a checkpoint adds the new aborts on top. Before the diff these ids were filtered out (their post-checkpoint versions were already invisible because their timestamps are above the mark). Q-73 only needs the aborted writers that the checkpoint record lists to stay unresolved: drop an aborted id unless the checkpoint lists it. Answers stay correct; the cost is latency and memory that keep growing.\"}, {\"severity\": \"minor\", \"file\": \"tests/it/recovery_writer_state_test.rs\", \"line\": 144, \"summary\": \"The crash matrix opens every database with `SyncMode::NoSync`, but the confirmed reproduction and the 'Done when' line use `SyncMode::Durable`, so the durable configuration is not exercised.\", \"failure_scenario\": \"If the Durable path writes or orders the Commit/Abort/Checkpoint records differently (group commit `sync_to`), a regression that only shows under Durable would pass this matrix. The Q-123 and Q-73 cells would still go red on the old code, because the checkpoint's own `wal.sync()` makes its record reach the image.\"}, {\"severity\": \"note\", \"file\": \"src/database.rs\", \"line\": 401, \"summary\": \"I could not verify part of the 'Done when' line from this snapshot: the step 5 crash cases `removed_at_commit` and `aborted_tombstone` (task 312) are in neither the repository nor the diff.\", \"failure_scenario\": \"The cases live in the task 312 worktree. Whether they pass with this change has to be confirmed by the gate run, not by this diff.\"}]}",
+    "ttft_ms": 5205,
+    "type": "result",
+    "duration_ms": 86163,
+    "uuid": "87d3ed7b-d495-4a00-a140-8ef16351d974",
+    "ttft_stream_ms": 519,
+    "time_to_request_ms": 65,
+    "first_content_frame_ms": 519,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

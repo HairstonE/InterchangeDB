@@ -348,6 +348,22 @@ the running writers. Readers read it before the committed map. Test:
 `gc_keeps_committed_version_below_running_writer_after_checkpoint`; the
 path 4 proptest now runs checkpoints while transactions are open.
 
+The heuristic holds only if no unfinished writer reaches it after a restart.
+Q-123 and Q-73 broke that. Recovery reads the log from the last checkpoint,
+so a writer whose records all precede the checkpoint was in no recovered
+set. A writer still open at the checkpoint, and a writer that aborted
+before or after it, were then judged committed after a crash. As built, the
+checkpoint record lists every writer that is not known to have committed:
+the running writers, the aborted writers, and the writers left unresolved
+by an earlier crash (`Database::checkpoint`). Recovery keeps the listed
+writers and every aborted writer in the recovered uncommitted set, unless a
+Commit record follows the checkpoint (`recovery::recover`). A recovered
+writer is never forgotten, so the set survives the next checkpoint and the
+next reopen. A commit cannot fall between the list and the record
+(`Database::commit_record_gate`), and a `gc` cannot forget an aborted
+writer between the flush and the list (`checkpoint_gate`). Test: the
+writer-state matrix in `tests/it/recovery_writer_state_test.rs`.
+
 `gc` runs one at a time (`Database::gc_gate`). A `gc` forgets an aborted
 writer after it removed the writer's versions. A concurrent `gc` that had
 scanned such a version before the removal would find the writer in no set,

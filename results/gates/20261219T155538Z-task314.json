@@ -1,0 +1,212 @@
+{
+  "task": 314,
+  "message": "Q-123: recovery keeps writers that were open at a checkpoint unresolved",
+  "parent": "354dd298d5e05521fde11fed29be70ad84645f12",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-wal/src/wal/record.rs",
+    "crates/idb-wal/src/wal/recovery.rs",
+    "docs/plan-version-cleanup.md",
+    "src/database.rs",
+    "tests/it/main.rs",
+    "tests/it/recovery_writer_state_test.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 87.6,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.6,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 27.2,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 680.3,
+      "command": "cargo test -p idb-pgserver -p idb-txn -p idb-wal -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-sql, idb-storage",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-txn",
+          "idb-wal",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-sql",
+          "idb-storage"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1144.4,
+      "command": "cargo test -p idb-pgserver -p idb-txn -p idb-wal -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-sql, idb-storage",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-txn",
+          "idb-wal",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-sql",
+          "idb-storage"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "pass",
+      "seconds": 1000.2,
+      "command": "cargo test --release --features shuttle --test it shuttle -j 2"
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 2512.2,
+      "command": "teeth/run.sh Q-54; teeth/run.sh Q-55; teeth/run.sh Q-53; teeth/run.sh Q-63; teeth/run.sh T-4; teeth/run.sh Q-56"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 5454.4,
+  "started_at": "2026-12-19T15:55:38Z",
+  "finished_at": "2026-12-19T17:26:32Z",
+  "diff_stat": {
+    "files": 6,
+    "insertions": 418,
+    "deletions": 18
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-19T14:02:21+00:00",
+      "to": "2026-12-19T17:26:32+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 62,
+          "output": 18545,
+          "cache_write_5m": 0,
+          "cache_write_1h": 49578,
+          "cache_read": 6559519,
+          "responses": 21,
+          "usd": 2.8474478
+        },
+        "claude-opus-5-5": {
+          "input": 554,
+          "output": 142068,
+          "cache_write_5m": 2834413,
+          "cache_write_1h": 0,
+          "cache_read": 52089709,
+          "responses": 246,
+          "usd": 27.4335828
+        }
+      },
+      "usd": 30.2810306
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 20,
+          "output": 9116,
+          "cache_write_5m": 45889,
+          "cache_write_1h": 0,
+          "cache_read": 324694,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.4767838
+        }
+      },
+      "usd": 0.4767838,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 30.7578144,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-wal/src/wal/recovery.rs",
+        "line": 102,
+        "summary": "Recovery no longer drops aborted writers: every writer with an Abort record after the last checkpoint goes into the recovered uncommitted set, and nothing ever removes it. Every point read and every write check copies that set (`known_not_committed`, engine.rs:123/162/276).",
+        "failure_scenario": "Nothing on main calls `checkpoint()` outside tests, so recovery reads the whole WAL. A server with many SI write conflicts from agents accumulates N aborted transactions, then restarts. After the restart, `uncommitted_txns` holds all N ids for the life of the process, and each `get`/`txn_put` copies an N-entry HashSet. Each later restart without a checkpoint adds the new aborts on top. Before the diff these ids were filtered out (their post-checkpoint versions were already invisible because their timestamps are above the mark). Q-73 only needs the aborted writers that the checkpoint record lists to stay unresolved: drop an aborted id unless the checkpoint lists it. Answers stay correct; the cost is latency and memory that keep growing."
+      },
+      {
+        "severity": "minor",
+        "file": "tests/it/recovery_writer_state_test.rs",
+        "line": 144,
+        "summary": "The crash matrix opens every database with `SyncMode::NoSync`, but the confirmed reproduction and the 'Done when' line use `SyncMode::Durable`, so the durable configuration is not exercised.",
+        "failure_scenario": "If the Durable path writes or orders the Commit/Abort/Checkpoint records differently (group commit `sync_to`), a regression that only shows under Durable would pass this matrix. The Q-123 and Q-73 cells would still go red on the old code, because the checkpoint's own `wal.sync()` makes its record reach the image."
+      },
+      {
+        "severity": "note",
+        "file": "src/database.rs",
+        "line": 401,
+        "summary": "I could not verify part of the 'Done when' line from this snapshot: the step 5 crash cases `removed_at_commit` and `aborted_tombstone` (task 312) are in neither the repository nor the diff.",
+        "failure_scenario": "The cases live in the task 312 worktree. Whether they pass with this change has to be confirmed by the gate run, not by this diff."
+      }
+    ],
+    "droid_file": "results/droid/20261219T155538Z-task314-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.6144507999999999,
+    "input_tokens": 20,
+    "output_tokens": 9116
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      314
+    ],
+    "tested_tree": "4dc3bb46c204320acc8f793a8a2566a448f3740d",
+    "position": 1
+  }
+}

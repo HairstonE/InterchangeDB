@@ -96,6 +96,14 @@ pub enum LogPayload {
     /// Checkpoint with list of active transaction IDs, oracle timestamp,
     /// and the next txn-id high-water mark.
     ///
+    /// Q-123: `active_txn_ids` holds every writer not known to have committed
+    /// when the checkpoint was taken (running, aborted, or left unresolved by
+    /// an earlier crash), not only the running ones. Recovery keeps them
+    /// unresolved unless a Commit record after the checkpoint says otherwise.
+    ///
+    /// NOTE (Q-123): the field keeps its name, so the record format does not
+    /// change; its meaning is wider than the name.
+    ///
     /// `next_txn_id` is persisted so recovery never re-issues a txn id that
     /// could match a still-resident MVCC version (committed, aborted, or
     /// uncommitted) — even if that version's records were truncated by this

@@ -34,8 +34,9 @@ pub struct RecoveryStats {
     /// Oracle timestamp from the last checkpoint record.
     /// Used to restore the oracle on reopen so timestamps don't collide.
     pub checkpoint_oracle_ts: u64,
-    /// Transactions that have WAL records but no Commit or Abort record.
-    /// These are genuinely uncommitted — their versions must be invisible.
+    /// Transactions not known to have committed: every writer with a record
+    /// after the checkpoint or listed in it, and no Commit record after it.
+    /// Aborted writers are among them. Their versions must stay invisible.
     pub uncommitted_txns: HashSet<u64>,
     /// Highest txn_id observed during recovery — across all post-checkpoint
     /// records and the persisted `next_txn_id` from the last Checkpoint.
@@ -67,15 +68,25 @@ pub fn recover<E: StorageEngine>(
 
     // Phase 1: Analysis — who committed, who aborted, last checkpoint
     // oracle_ts, and the txn-id high-water mark recorded at that checkpoint.
-    let (committed_map, aborted, checkpoint_oracle_ts, checkpoint_max_txn_id) =
+    let (committed_map, checkpoint_unresolved, checkpoint_oracle_ts, checkpoint_max_txn_id) =
         analyze_transactions(&records);
 
     // Phase 2: Redo — replay committed operations.
     let committed_set: HashSet<u64> = committed_map.keys().copied().collect();
     let records_redone = redo_committed(engine, &records, &committed_set)?;
 
-    // Phase 3: Identify uncommitted transactions (Begin but no Commit/Abort).
-    // Their versions are in the engine but must be invisible.
+    // Phase 3: Identify the transactions not known to have committed. Their
+    // versions are in the engine but must be invisible.
+    //
+    // Q-123 and Q-73: a version whose writer is in no set and whose write
+    // timestamp is at or below the checkpoint mark is judged committed (the
+    // pre-checkpoint heuristic, `mvcc::is_visible`). Writers whose records
+    // all precede the checkpoint are not seen here, so the checkpoint record
+    // lists every writer not known to have committed then
+    // (`Database::checkpoint`): they stay unresolved unless a Commit record
+    // follows the checkpoint. An aborted writer stays unresolved too: before
+    // Q-73 the aborted ids were filtered out here, and the heuristic then
+    // judged an aborted writer's pre-checkpoint version committed.
     // Also track the highest txn_id seen so the txn manager can advance
     // past it on reopen (prevents id reuse → wrong-visibility bugs).
     let mut seen_txns: HashSet<u64> = HashSet::new();
@@ -90,8 +101,8 @@ pub fn recover<E: StorageEngine>(
     }
     let uncommitted_txns: HashSet<u64> = seen_txns
         .into_iter()
+        .chain(checkpoint_unresolved)
         .filter(|id| !committed_set.contains(id))
-        .filter(|id| !aborted.contains(id))
         .collect();
 
     let max_txn_id = max_txn_id_records.max(checkpoint_max_txn_id);
@@ -111,13 +122,13 @@ pub fn recover<E: StorageEngine>(
 /// Phase 1: Forward scan to classify transactions.
 /// Returns:
 /// - committed: txn_id -> commit_ts
-/// - aborted: set of aborted txn_ids
+/// - the writers the last Checkpoint record lists as not committed
 /// - last checkpoint's oracle_ts (0 if no checkpoint)
 /// - txn-id high-water mark seeded by the last Checkpoint record
 ///   (covers ids whose original records were truncated by that checkpoint)
 fn analyze_transactions(records: &[LogRecord]) -> (HashMap<u64, u64>, HashSet<u64>, u64, u64) {
     let mut committed = HashMap::new();
-    let mut aborted = HashSet::new();
+    let mut checkpoint_unresolved = HashSet::new();
     let mut checkpoint_oracle_ts: u64 = 0;
     let mut checkpoint_max_txn_id: u64 = 0;
 
@@ -126,15 +137,19 @@ fn analyze_transactions(records: &[LogRecord]) -> (HashMap<u64, u64>, HashSet<u6
             LogPayload::Commit { commit_ts } => {
                 committed.insert(record.txn_id, *commit_ts);
             }
-            LogPayload::Abort => {
-                aborted.insert(record.txn_id);
-            }
             LogPayload::Checkpoint {
                 oracle_ts,
                 next_txn_id,
                 active_txn_ids,
             } => {
                 checkpoint_oracle_ts = *oracle_ts;
+                // Ids are never reused: every listed writer is below the
+                // next id (0 in records older than that field).
+                assert!(
+                    *next_txn_id == 0 || active_txn_ids.iter().all(|id| id < next_txn_id),
+                    "a checkpoint lists a transaction id at or above its next id"
+                );
+                checkpoint_unresolved = active_txn_ids.iter().copied().collect();
                 // The persisted next_txn_id is the authoritative high-water
                 // mark; active_txn_ids is included as a defensive fallback
                 // for older checkpoint records that lack next_txn_id (read
@@ -152,7 +167,7 @@ fn analyze_transactions(records: &[LogRecord]) -> (HashMap<u64, u64>, HashSet<u6
 
     (
         committed,
-        aborted,
+        checkpoint_unresolved,
         checkpoint_oracle_ts,
         checkpoint_max_txn_id,
     )

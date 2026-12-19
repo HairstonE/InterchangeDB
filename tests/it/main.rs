@@ -154,6 +154,7 @@ mod page_journal_test;
 // Unix only: the tests assert death by SIGABRT (`ExitStatusExt::signal`).
 #[cfg(unix)]
 mod page_journal_wal_rule_test;
+mod recovery_writer_state_test;
 // Unix only: the tests assert death by SIGABRT.
 #[cfg(unix)]
 mod wal_commit_failure_test;

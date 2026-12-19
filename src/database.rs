@@ -54,6 +54,13 @@ pub struct Database<E: StorageEngine> {
     /// first log record to its last engine write; `checkpoint` holds it
     /// exclusive. So no checkpoint falls inside a catalog statement.
     checkpoint_gate: idb_core::sync::RwLock<()>,
+    /// Q-123: a commit holds it shared from drawing its commit timestamp to
+    /// appending its Commit record; `checkpoint` holds it exclusive from
+    /// listing the writers not known to have committed to appending the
+    /// Checkpoint record. So a writer the record lists has no Commit record
+    /// before it: recovery keeps listed writers unresolved unless a Commit
+    /// record follows the checkpoint, and a commit in between would be lost.
+    commit_record_gate: idb_core::sync::RwLock<()>,
     /// DB-74: a `gc` forgets an aborted writer after its pass removed the
     /// writer's versions. Another prune could have scanned such a version
     /// before the removal and judge it after the forget: in no set, so
@@ -126,6 +133,7 @@ impl<E: StorageEngine> Database<E> {
             wal: None,
             txn_manager: None,
             checkpoint_gate: idb_core::sync::RwLock::new(()),
+            commit_record_gate: idb_core::sync::RwLock::new(()),
             gc_gate: idb_core::sync::RwLock::new(()),
             commit_prune_failures: idb_core::sync::AtomicU64::new(0),
             commit_prune_first_error: std::sync::OnceLock::new(),
@@ -262,6 +270,7 @@ impl<E: StorageEngine> Database<E> {
             wal: Some(Arc::new(wal)),
             txn_manager: Some(Arc::new(txn_mgr)),
             checkpoint_gate: idb_core::sync::RwLock::new(()),
+            commit_record_gate: idb_core::sync::RwLock::new(()),
             gc_gate: idb_core::sync::RwLock::new(()),
             commit_prune_failures: idb_core::sync::AtomicU64::new(0),
             commit_prune_first_error: std::sync::OnceLock::new(),
@@ -398,23 +407,41 @@ impl<E: StorageEngine> Database<E> {
         // Step 1: Flush engine data to disk.
         self.engine.flush()?;
 
-        let active_txn_ids = self
-            .txn_manager
-            .as_ref()
-            .map(|mgr| mgr.active_txn_ids())
-            .unwrap_or_default();
+        // Q-123: the mark is read before the writers are listed, so a writer
+        // that begins after the list draws its write timestamps above the
+        // mark, and the pre-checkpoint heuristic never applies to it. The
+        // list holds every writer not known to have committed (running,
+        // aborted, unresolved since an earlier crash), so recovery keeps them
+        // unresolved (`recovery::recover`). Commits wait from the list to the
+        // record (`commit_record_gate`); a writer already in the committed map
+        // has its Commit record before this one, so it is left out.
+        let commit_records = self.commit_record_gate.write();
         let oracle_ts = self
             .txn_manager
             .as_ref()
             .map(|mgr| mgr.ts_oracle_peek().0)
             .unwrap_or(0);
+        let not_committed_ids = self
+            .txn_manager
+            .as_ref()
+            .map(|mgr| {
+                let not_committed = mgr.known_not_committed();
+                let committed = mgr.committed_txns_read();
+                not_committed
+                    .into_iter()
+                    .filter(|id| !committed.contains_key(id))
+                    .map(|id| id.0)
+                    .collect()
+            })
+            .unwrap_or_default();
         let next_txn_id = self
             .txn_manager
             .as_ref()
             .map(|mgr| mgr.next_txn_id_peek())
             .unwrap_or(1);
-        let mut record = LogRecord::checkpoint(active_txn_ids, oracle_ts, next_txn_id);
+        let mut record = LogRecord::checkpoint(not_committed_ids, oracle_ts, next_txn_id);
         let checkpoint_lsn = wal.append(&mut record)?;
+        drop(commit_records);
 
         // Step 3: Sync WAL.
         wal.sync()?;
@@ -487,6 +514,12 @@ impl<E: StorageEngine> Database<E> {
             .difference(&stats.not_committed_left)
             .copied()
             .collect();
+        // Q-123: no checkpoint is between its engine flush and its list of
+        // writers not known to have committed. A writer forgotten there would
+        // be missing from the list while the flushed engine may still hold a
+        // version the pass removed after the flush. Taken before `gc_gate`:
+        // `commit_rows` holds this gate when its commit prune takes `gc_gate`.
+        let _no_checkpoint = self.checkpoint_gate.read();
         // Exclusive: no prune is between its scan and its judgment.
         let _forget = self.gc_gate.write();
         txn_mgr.remove_aborted_txns(&safe_to_forget);
@@ -556,6 +589,12 @@ impl<E: StorageEngine> Database<E> {
 
         // Validate at commit and assign commit_ts via the isolation policy
         // (SI: just assigns from the oracle; SSI would validate first).
+        // Q-123: from the commit timestamp to the Commit record, no
+        // checkpoint lists the writers (see `commit_record_gate`). A read-only
+        // transaction has no versions and no Commit record. Held to the end
+        // of the commit: order `commit_record_gate`, then `gc_gate` (the
+        // commit prune); no holder of `gc_gate` waits for this gate.
+        let _commit_record = is_read_write.then(|| self.commit_record_gate.read());
         let commit_ts = txn_mgr.policy().validate_commit(txn_id, txn_mgr)?;
 
         if is_read_write {

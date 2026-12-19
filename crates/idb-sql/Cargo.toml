@@ -17,10 +17,17 @@ sqlparser = { version = "0.55", default-features = false, features = ["std"] }
 # Pinned: a version change is the owner's decision. Each other Arrow crate
 # the design lists is added by the step that first uses it.
 arrow-array = "=60.2.0"
+# DB-80: the expression kernels (`execution/kernel.rs`).
+arrow-arith = "=60.2.0"
+arrow-ord = "=60.2.0"
+arrow-select = "=60.2.0"
 
 [dev-dependencies]
 idb-storage = { path = "../idb-storage" }
 tempfile = "3.10"
+# DB-80: the kernel property tests read the crate-private fault cell, so
+# they are unit tests of this crate (path 4).
+proptest = "1.0"
 
 [lints.clippy]
 all = "warn"

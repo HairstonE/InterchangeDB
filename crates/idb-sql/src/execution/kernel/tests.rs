@@ -1,0 +1,492 @@
+//! DB-80, path 4: every kernel against the row evaluator.
+//!
+//! WHAT: `ColumnExpression::evaluate` gives, per row, the value the row
+//! evaluator gives (same `Value` variant, same float bits), and leaves the
+//! same first fault in the fault cell (same error variant and text). Where
+//! the row evaluator raises nothing on an Arrow-only input, the kernels must
+//! also finish without falling back ("complete").
+//! WHY: the row evaluator is the oracle of the batch model. The complete
+//! check is what makes the rules visible: a kernel that falls back on every
+//! batch is always equal, but a kernel that evaluates a side the row
+//! evaluator skips falls back where it must not.
+//! HOW: proptest draws rows over a fixed schema (two columns each of Int32,
+//! Int64 and Float8, one Boolean, one Varchar), NULL one time in four, with
+//! extreme integers, -0.0, NaN and the infinities, and 0, 1, 1024 or 1025
+//! rows (1025 rows are two batches, so a fault of the second batch is
+//! checked behind a clean first one). One test per difference rule of the
+//! design (1 to 5 and 7), one over random typed expression trees, and one
+//! over `Column::Values` columns, which always fall back.
+
+use proptest::prelude::*;
+use proptest::strategy::Union;
+
+use super::*;
+use crate::execution::batch::BATCH_ROW_COUNT_MAX;
+use crate::sql::ir::cast::{clear_cast_fault, take_cast_fault};
+use crate::types::{ColumnType, Decimal};
+
+/// Column types of the test schema.
+#[derive(Clone, Copy, Debug)]
+enum Ty {
+    I32,
+    I64,
+    F64,
+    Bool,
+    Text,
+}
+
+const TYPES: [Ty; 5] = [Ty::I32, Ty::I64, Ty::F64, Ty::Bool, Ty::Text];
+
+/// The test schema: the type of each column.
+const SCHEMA: [Ty; 8] = [
+    Ty::I32,
+    Ty::I32,
+    Ty::I64,
+    Ty::I64,
+    Ty::F64,
+    Ty::F64,
+    Ty::Bool,
+    Ty::Text,
+];
+
+fn float() -> BoxedStrategy<f64> {
+    prop_oneof![
+        any::<f64>(),
+        (-4..=4i32).prop_map(|n| f64::from(n) / 2.0),
+        Just(0.0),
+        Just(-0.0),
+        Just(f64::NAN),
+        Just(-f64::NAN),
+        Just(f64::INFINITY),
+        Just(f64::NEG_INFINITY),
+        Just(f64::MAX),
+        Just(f64::MIN_POSITIVE),
+        Just(1e-300),
+        Just(2147483647.5),
+        Just(9.3e18),
+    ]
+    .boxed()
+}
+
+fn value(ty: Ty) -> BoxedStrategy<Value> {
+    match ty {
+        Ty::I32 => prop_oneof![any::<i32>(), Just(i32::MIN), Just(i32::MAX), -2..=2i32]
+            .prop_map(Value::Int32)
+            .boxed(),
+        Ty::I64 => prop_oneof![any::<i64>(), Just(i64::MIN), Just(i64::MAX), -2..=2i64]
+            .prop_map(Value::Int64)
+            .boxed(),
+        Ty::F64 => float().prop_map(|x| Value::Float8(Float8(x))).boxed(),
+        Ty::Bool => any::<bool>().prop_map(Value::Boolean).boxed(),
+        Ty::Text => "[a-cA-C ]{0,4}".prop_map(Value::Varchar).boxed(),
+    }
+}
+
+/// A value of `ty`, or NULL one time in four.
+fn cell(ty: Ty) -> BoxedStrategy<Value> {
+    prop_oneof![1 => Just(Value::Null), 3 => value(ty)].boxed()
+}
+
+fn row_count() -> BoxedStrategy<usize> {
+    let max = BATCH_ROW_COUNT_MAX;
+    prop_oneof![Just(0), Just(1), Just(max), Just(max + 1), 2..40usize].boxed()
+}
+
+fn rows() -> BoxedStrategy<Vec<Tuple>> {
+    let row: Vec<BoxedStrategy<Value>> = SCHEMA.iter().map(|&ty| cell(ty)).collect();
+    row_count()
+        .prop_flat_map(move |count| proptest::collection::vec(row.clone(), count))
+        .boxed()
+}
+
+/// The values (as exact bytes) and the first fault of one model.
+type Outcome = (Vec<u8>, Option<String>);
+
+fn row_model(expression: &Expression, rows: &[Tuple]) -> Outcome {
+    clear_cast_fault();
+    let row = expression.clone().compile();
+    let values: Vec<Value> = rows.iter().map(row).collect();
+    let fault = take_cast_fault().map(|error| format!("{error:?}"));
+    (bincode::serialize(&values).unwrap(), fault)
+}
+
+/// The batches of `rows`; zero rows are one empty batch.
+fn batches(rows: &[Tuple]) -> Vec<Batch> {
+    if rows.is_empty() {
+        return vec![Batch::from_rows(&[])];
+    }
+    rows.chunks(BATCH_ROW_COUNT_MAX)
+        .map(Batch::from_rows)
+        .collect()
+}
+
+fn batch_model(expression: &Expression, rows: &[Tuple]) -> Outcome {
+    clear_cast_fault();
+    let kernel = ColumnExpression::new(expression.clone(), &[], &[]);
+    let mut values = Vec::new();
+    for batch in batches(rows) {
+        values.extend(column_values(kernel.evaluate(&batch)));
+    }
+    let fault = take_cast_fault().map(|error| format!("{error:?}"));
+    (bincode::serialize(&values).unwrap(), fault)
+}
+
+/// The assertion of every test: equal values and fault; and, when
+/// `complete`, no fallback on a non-empty batch the row evaluator passes.
+fn check(expression: &Expression, rows: &[Tuple], complete: bool) -> Result<(), TestCaseError> {
+    let expected = row_model(expression, rows);
+    let got = batch_model(expression, rows);
+    prop_assert_eq!(&got.1, &expected.1, "fault of {:?}", expression);
+    prop_assert!(got.0 == expected.0, "values of {:?}", expression);
+    if complete && expected.1.is_none() {
+        for batch in batches(rows).iter().filter(|batch| batch.row_count() > 0) {
+            let result = evaluate(expression, &Input::of(batch));
+            prop_assert!(result.is_ok(), "{:?} fell back", expression);
+        }
+    }
+    Ok(())
+}
+
+fn column(index: usize) -> Expression {
+    Expression::Column(index)
+}
+
+fn literal(value: Value) -> Expression {
+    Expression::Literal(value)
+}
+
+fn binary(op: BinaryOp, left: Expression, right: Expression) -> Expression {
+    Expression::BinaryOp {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
+}
+
+fn compare(op: CompareOp, left: Expression, right: Expression) -> Predicate {
+    Predicate::Compare { op, left, right }
+}
+
+fn function(id: FunctionId, args: Vec<Expression>) -> Expression {
+    Expression::Function { id, args }
+}
+
+fn binary_op() -> impl Strategy<Value = BinaryOp> {
+    prop_oneof![
+        Just(BinaryOp::Add),
+        Just(BinaryOp::Sub),
+        Just(BinaryOp::Mul),
+        Just(BinaryOp::Div)
+    ]
+}
+
+fn compare_op() -> impl Strategy<Value = CompareOp> {
+    prop_oneof![
+        Just(CompareOp::Eq),
+        Just(CompareOp::Neq),
+        Just(CompareOp::Lt),
+        Just(CompareOp::Lte),
+        Just(CompareOp::Gt),
+        Just(CompareOp::Gte)
+    ]
+}
+
+/// A column of `ty`, or a literal of `ty` (or NULL).
+fn leaf(ty: Ty) -> BoxedStrategy<Expression> {
+    let columns: Vec<usize> = (0..SCHEMA.len())
+        .filter(|&index| std::mem::discriminant(&SCHEMA[index]) == std::mem::discriminant(&ty))
+        .collect();
+    prop_oneof![
+        2 => proptest::sample::select(columns).prop_map(column),
+        1 => cell(ty).prop_map(literal),
+    ]
+    .boxed()
+}
+
+/// A random expression of type `ty`, `depth` levels at most, built the way
+/// the binder builds them (both operands of one type).
+fn expression(ty: Ty, depth: u32) -> BoxedStrategy<Expression> {
+    if depth == 0 {
+        return leaf(ty);
+    }
+    let below = depth - 1;
+    let case = (
+        proptest::collection::vec((predicate(below), expression(ty, below)), 1..3),
+        proptest::option::of(expression(ty, below)),
+    )
+        .prop_map(|(branches, else_expr)| Expression::Case {
+            branches,
+            else_expr: else_expr.map(Box::new),
+        });
+    let coalesce = proptest::collection::vec(expression(ty, below), 1..4)
+        .prop_map(|args| function(FunctionId::Coalesce, args));
+    let mut options = vec![leaf(ty), case.boxed(), coalesce.boxed()];
+    let target = match ty {
+        Ty::I32 => Some(ColumnType::Int32),
+        Ty::I64 => Some(ColumnType::Int64),
+        Ty::F64 => Some(ColumnType::Float8),
+        Ty::Text => Some(ColumnType::Varchar(u16::MAX)),
+        Ty::Bool => None,
+    };
+    if let Some(to) = target {
+        let cast = proptest::sample::select(TYPES.to_vec())
+            .prop_flat_map(move |from| expression(from, below))
+            .prop_map(move |input| Expression::Cast {
+                input: Box::new(input),
+                to,
+            });
+        options.push(cast.boxed());
+    }
+    match ty {
+        Ty::I32 | Ty::I64 | Ty::F64 => {
+            let arithmetic = (binary_op(), expression(ty, below), expression(ty, below))
+                .prop_map(|(op, left, right)| binary(op, left, right));
+            options.push(arithmetic.boxed());
+        }
+        Ty::Bool => options.push(
+            predicate(below)
+                .prop_map(|p| Expression::Predicate(Box::new(p)))
+                .boxed(),
+        ),
+        Ty::Text => {}
+    }
+    // Two-argument functions have no kernel: the row evaluator runs them.
+    let pairs: &[FunctionId] = match ty {
+        Ty::I32 | Ty::I64 => &[FunctionId::Greatest, FunctionId::Mod],
+        Ty::F64 | Ty::Text => &[FunctionId::Greatest],
+        Ty::Bool => &[],
+    };
+    if !pairs.is_empty() {
+        let call = (
+            proptest::sample::select(pairs.to_vec()),
+            expression(ty, below),
+            expression(ty, below),
+        )
+            .prop_map(|(id, a, b)| function(id, vec![a, b]));
+        options.push(call.boxed());
+    }
+    let functions: &[FunctionId] = match ty {
+        Ty::I32 => &[FunctionId::Abs, FunctionId::Sign],
+        Ty::I64 => &[FunctionId::Abs],
+        Ty::F64 => &[FunctionId::Cos, FunctionId::Sin, FunctionId::Floor],
+        Ty::Text => &[FunctionId::Lower, FunctionId::Upper],
+        Ty::Bool => &[],
+    };
+    if !functions.is_empty() {
+        let call = (
+            proptest::sample::select(functions.to_vec()),
+            expression(ty, below),
+        )
+            .prop_map(|(id, arg)| function(id, vec![arg]));
+        options.push(call.boxed());
+    }
+    Union::new(options).boxed()
+}
+
+/// A random predicate, `depth` levels at most.
+fn predicate(depth: u32) -> BoxedStrategy<Predicate> {
+    let comparison = proptest::sample::select(TYPES.to_vec())
+        .prop_flat_map(move |ty| (compare_op(), expression(ty, depth), expression(ty, depth)))
+        .prop_map(|(op, left, right)| compare(op, left, right));
+    if depth == 0 {
+        return comparison.boxed();
+    }
+    let below = depth - 1;
+    let and = (predicate(below), predicate(below))
+        .prop_map(|(a, b)| Predicate::And(Box::new(a), Box::new(b)));
+    let or = (predicate(below), predicate(below))
+        .prop_map(|(a, b)| Predicate::Or(Box::new(a), Box::new(b)));
+    let not = predicate(below).prop_map(|p| Predicate::Not(Box::new(p)));
+    prop_oneof![comparison, and, or, not].boxed()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    // Rule 1: float division by zero, overflow and underflow are errors,
+    // where Arrow gives an infinity, a NaN or a zero.
+    #[test]
+    fn rule_1_float_arithmetic_raises_like_the_engine(
+        op in binary_op(),
+        nested in any::<bool>(),
+        rows in rows(),
+    ) {
+        let simple = binary(op, column(4), column(5));
+        let expression = if nested { binary(op, simple, column(4)) } else { simple };
+        check(&expression, &rows, true)?;
+    }
+
+    // Rule 2: integer overflow and division by zero are errors (checked
+    // kernels only), and the error is the row evaluator's for the first
+    // failing row.
+    #[test]
+    fn rule_2_integer_arithmetic_is_checked(
+        op in binary_op(),
+        wide in any::<bool>(),
+        with_literal in proptest::option::of(-2..=2i32),
+        rows in rows(),
+    ) {
+        let (left, right) = if wide { (2, 3) } else { (0, 1) };
+        let right = match with_literal {
+            Some(n) if wide => literal(Value::Int64(i64::from(n))),
+            Some(n) => literal(Value::Int32(n)),
+            None => column(right),
+        };
+        check(&binary(op, column(left), right), &rows, true)?;
+    }
+
+    // Rule 3: -0.0 equals 0.0 and NaN equals NaN and sorts above infinity.
+    #[test]
+    fn rule_3_float_comparison_uses_the_engine_comparator(
+        op in compare_op(),
+        constant in proptest::option::of(float()),
+        rows in rows(),
+    ) {
+        let right = match constant {
+            Some(x) => literal(Value::Float8(Float8(x))),
+            None => column(5),
+        };
+        let truth = compare(op, column(4), right);
+        check(&Expression::Predicate(Box::new(truth)), &rows, true)?;
+    }
+
+    // Rule 4: float to integer rounds half to even and raises out of range
+    // (NaN and the infinities included), where Arrow truncates.
+    #[test]
+    fn rule_4_float_to_integer_cast_rounds_like_the_engine(
+        wide in any::<bool>(),
+        rows in rows(),
+    ) {
+        let to = if wide { ColumnType::Int64 } else { ColumnType::Int32 };
+        let expression = Expression::Cast { input: Box::new(column(4)), to };
+        check(&expression, &rows, true)?;
+    }
+
+    // Rule 5: functions with no Arrow kernel run the engine's function.
+    #[test]
+    fn rule_5_functions_run_the_engine_function(
+        call in prop_oneof![
+            proptest::sample::select(vec![
+                FunctionId::Cos, FunctionId::Sin, FunctionId::Tan,
+                FunctionId::Floor, FunctionId::Round,
+            ]).prop_map(|id| (id, 4)),
+            proptest::sample::select(vec![FunctionId::Abs, FunctionId::Sign])
+                .prop_map(|id| (id, 0)),
+            proptest::sample::select(vec![
+                FunctionId::Lower, FunctionId::Upper, FunctionId::Length,
+            ]).prop_map(|id| (id, 7)),
+        ],
+        rows in rows(),
+    ) {
+        let (id, argument) = call;
+        check(&function(id, vec![column(argument)]), &rows, true)?;
+    }
+
+    // Rule 7: the right side of AND / OR, a CASE result, and a later
+    // COALESCE argument run only on the rows the row evaluator runs them on,
+    // so `100 / c0` never divides by zero here.
+    #[test]
+    fn rule_7_and_or_case_coalesce_are_lazy(shape in 0..4u8, rows in rows()) {
+        let zero = || literal(Value::Int32(0));
+        let quotient = || binary(BinaryOp::Div, literal(Value::Int32(100)), column(0));
+        let is_zero = || compare(CompareOp::Eq, column(0), zero());
+        let positive = || compare(CompareOp::Gt, quotient(), zero());
+        let expression = match shape {
+            0 => Expression::Predicate(Box::new(Predicate::And(
+                Box::new(Predicate::Not(Box::new(is_zero()))),
+                Box::new(positive()),
+            ))),
+            1 => Expression::Predicate(Box::new(Predicate::Or(
+                Box::new(is_zero()),
+                Box::new(positive()),
+            ))),
+            2 => Expression::Case {
+                branches: vec![(is_zero(), zero())],
+                else_expr: Some(Box::new(quotient())),
+            },
+            _ => function(FunctionId::Coalesce, vec![
+                Expression::Case { branches: vec![(is_zero(), zero())], else_expr: None },
+                quotient(),
+            ]),
+        };
+        check(&expression, &rows, true)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // Random typed expression trees over every kernel at once.
+    #[test]
+    fn random_expressions_equal_the_row_evaluator(
+        expression in proptest::sample::select(TYPES.to_vec())
+            .prop_flat_map(|ty| expression(ty, 3)),
+        rows in rows(),
+    ) {
+        // A two-argument function has no kernel, so its tree falls back.
+        let text = format!("{expression:?}");
+        let complete = !text.contains("Greatest") && !text.contains("Mod");
+        check(&expression, &rows, complete)?;
+    }
+
+    // `Column::Values` columns (Decimal, Char, Date, Timestamp, mixed
+    // variants) have no kernel: the row evaluator runs, with equal results.
+    #[test]
+    fn values_columns_fall_back_to_the_row_evaluator(
+        shape in 0..5u8,
+        rows in row_count().prop_flat_map(|count| proptest::collection::vec(
+            (
+                prop_oneof![1 => Just(Value::Null), 3 => (-99_999_999_999_999_999..=99_999_999_999_999_999i64, 0..=4u8)
+                    .prop_map(|(m, s)| Value::Decimal(Decimal::from_i64_with_scale(m, s)))],
+                prop_oneof![Just(Value::Null), "[ab ]{0,3}".prop_map(Value::Char)],
+                prop_oneof![Just(Value::Null), any::<i32>().prop_map(Value::Date)],
+                prop_oneof![
+                    Just(Value::Null),
+                    any::<i32>().prop_map(Value::Int32),
+                    any::<i64>().prop_map(Value::Int64),
+                ],
+            ).prop_map(|(a, b, c, d)| vec![a, b, c, d]),
+            count,
+        )),
+    ) {
+        let expression = match shape {
+            0 => binary(BinaryOp::Add, column(0), column(0)),
+            1 => Expression::Cast { input: Box::new(column(0)), to: ColumnType::Float8 },
+            2 => Expression::Predicate(Box::new(compare(CompareOp::Lt, column(1), column(1)))),
+            3 => function(FunctionId::Coalesce, vec![column(2), column(2)]),
+            _ => binary(BinaryOp::Mul, column(3), column(3)),
+        };
+        check(&expression, &rows, false)?;
+    }
+}
+
+// WHAT: two rows that fail with different errors; the statement raises the
+// earlier row's error, from either side of the batch boundary. WHY: this is
+// the error rule of the module, pinned without randomness. HOW: `(c0 + 1) /
+// c1`, an overflow in one row and a division by zero in the other, in both
+// orders, then the same two rows 1024 rows apart (two batches).
+#[test]
+fn the_first_failing_row_raises_its_error() {
+    let overflow = vec![Value::Int32(i32::MAX), Value::Int32(5)];
+    let zero = vec![Value::Int32(1), Value::Int32(0)];
+    let clean = vec![Value::Int32(1), Value::Int32(1)];
+    let expression = binary(
+        BinaryOp::Div,
+        binary(BinaryOp::Add, column(0), literal(Value::Int32(1))),
+        column(1),
+    );
+    let mut spread = vec![zero.clone()];
+    spread.extend(std::iter::repeat_n(clean, BATCH_ROW_COUNT_MAX));
+    spread.push(overflow.clone());
+    let cases = [
+        (vec![overflow.clone(), zero.clone()], "out of range"),
+        (vec![zero.clone(), overflow.clone()], "division by zero"),
+        (spread, "division by zero"),
+    ];
+    for (rows, error) in cases {
+        let got = batch_model(&expression, &rows);
+        assert_eq!(got, row_model(&expression, &rows));
+        let fault = got.1.expect("a row fails");
+        assert!(fault.contains(error), "{fault}");
+    }
+}

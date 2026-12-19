@@ -1,0 +1,476 @@
+//! Expression kernels of the batch model (DB-80, step 2 of
+//! `docs/plan-batch-executor.md`): an `Expression` evaluated over a whole
+//! `Batch`, one column at a time.
+//!
+//! The row evaluator (`Expression::compile_value`) is the oracle. The entry
+//! point, `ColumnExpression::evaluate`, first tries the kernels. A kernel
+//! declines (`Fallback`) on an expression or a type it does not cover, on a
+//! `Column::Values` column, and on any row that fails. The entry point then
+//! runs the row evaluator over the batch, row by row, so its result is the
+//! row evaluator's in every case.
+//!
+//! Error rule: the kernels are pure and record no fault. When one row of a
+//! batch fails, the whole batch runs through the row evaluator in row order,
+//! and that records the fault (`record_cast_fault`). So the fault the
+//! statement raises is the row evaluator's: the first failing row in row
+//! order, and in that row the first failing node in the row evaluator's
+//! order. A fault recorded by an earlier batch stays first, because the cell
+//! keeps the first fault.
+//!
+//! The rules where Arrow differs from the engine (the design's numbering):
+//! 1. float arithmetic runs `float8_op` per row (`float_arithmetic`);
+//! 2. integer arithmetic uses only the checked Arrow kernels (`arithmetic`);
+//! 3. a float comparison runs the engine comparator per row (`compare`);
+//! 4. a CAST runs `cast_value` per row, so float to integer rounds half to
+//!    even with the engine range check (`per_row`);
+//! 5. a one-argument function runs `function::call` per row (`per_row`);
+//! 7. AND, OR, CASE and COALESCE evaluate each later operand only on the rows
+//!    the earlier ones leave open (`kleene`, `case`, `coalesce`).
+
+use std::sync::Arc;
+
+use arrow_arith::{boolean, numeric};
+use arrow_array::{
+    new_null_array, Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, NullArray,
+    UInt32Array,
+};
+use arrow_ord::cmp;
+use arrow_select::{interleave::interleave, take::take};
+
+use crate::execution::batch::{column_values, Batch, Column};
+use crate::sql::ir::cast::cast_value;
+use crate::sql::ir::expr::{
+    eval_compare, float8_op, BinaryOp, CompareOp, CorrelatedEvaluator, Expression, InSubquerySet,
+    Predicate,
+};
+use crate::sql::ir::function::{self, FunctionId};
+use crate::types::{Float8, Tuple, Value};
+
+/// A kernel declines this input: an uncovered expression or type, or a row
+/// that fails. The entry point then runs the row evaluator.
+#[derive(Debug)]
+struct Fallback;
+
+/// An expression compiled for batches: the kernels, and the row evaluator
+/// they fall back to.
+pub struct ColumnExpression {
+    expression: Expression,
+    row: Box<dyn Fn(&Tuple) -> Value + Send>,
+}
+
+impl ColumnExpression {
+    /// `subqueries` and `correlated` are the statement's, as for
+    /// `Expression::compile_value`. The kernels cover no subquery form; the
+    /// row evaluator runs those.
+    pub fn new(
+        expression: Expression,
+        subqueries: &[InSubquerySet],
+        correlated: &[CorrelatedEvaluator],
+    ) -> ColumnExpression {
+        let row = expression.clone().compile_value(subqueries, correlated);
+        ColumnExpression { expression, row }
+    }
+
+    /// The value of the expression for each row of `batch`, in row order.
+    /// Equal to the row evaluator's values and faults (see the module doc).
+    pub fn evaluate(&self, batch: &Batch) -> Column {
+        if let Ok(array) = evaluate(&self.expression, &Input::of(batch)) {
+            assert_eq!(array.len(), batch.row_count(), "a kernel keeps every row");
+            return Column::Arrow(array);
+        }
+        let rows = batch.clone().into_rows();
+        let column = Column::from_values(rows.iter().map(|row| (self.row)(row)).collect());
+        assert_eq!(column.len(), batch.row_count());
+        column
+    }
+}
+
+/// The columns a kernel reads: the batch's Arrow arrays, `None` for a
+/// `Column::Values` column (a kernel that reads one declines).
+struct Input {
+    columns: Vec<Option<ArrayRef>>,
+    row_count: usize,
+}
+
+impl Input {
+    fn of(batch: &Batch) -> Input {
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| match column {
+                Column::Arrow(array) => Some(array.clone()),
+                Column::Values(_) => None,
+            })
+            .collect();
+        Input {
+            columns,
+            row_count: batch.row_count(),
+        }
+    }
+
+    /// The rows at `rows` (indexes into this input), in that order.
+    fn take(&self, rows: &[usize]) -> Input {
+        assert!(rows.iter().all(|&row| row < self.row_count));
+        let indices = UInt32Array::from_iter_values(
+            rows.iter()
+                .map(|&row| u32::try_from(row).expect("a batch row index fits u32")),
+        );
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| {
+                column.as_ref().map(|array| {
+                    take(array.as_ref(), &indices, None).expect("the indices are rows of the input")
+                })
+            })
+            .collect();
+        Input {
+            columns,
+            row_count: rows.len(),
+        }
+    }
+}
+
+/// The Arrow array of `values`, as `Batch::from_rows` would build it, or
+/// `Fallback` when it would stay a list of `Value`.
+fn arrow_of(values: Vec<Value>) -> Result<ArrayRef, Fallback> {
+    match Column::from_values(values) {
+        Column::Arrow(array) => Ok(array),
+        Column::Values(_) => Err(Fallback),
+    }
+}
+
+fn is_null_array(array: &ArrayRef) -> bool {
+    array.as_any().is::<NullArray>()
+}
+
+fn evaluate(expression: &Expression, input: &Input) -> Result<ArrayRef, Fallback> {
+    let array = match expression {
+        // `get`: a batch of zero rows has zero columns.
+        Expression::Column(index) => input
+            .columns
+            .get(*index)
+            .cloned()
+            .flatten()
+            .ok_or(Fallback)?,
+        Expression::Literal(value) => {
+            // One row, repeated by `take`: `from_values` of the whole batch
+            // would build a row per value (measured 4 times the row path).
+            let one = arrow_of(vec![value.clone()])?;
+            let zeros = UInt32Array::from(vec![0; input.row_count]);
+            take(one.as_ref(), &zeros, None).expect("row 0 of a one-row array")
+        }
+        Expression::BinaryOp { op, left, right } => {
+            arithmetic(*op, &evaluate(left, input)?, &evaluate(right, input)?)?
+        }
+        Expression::Predicate(predicate) => Arc::new(evaluate_predicate(predicate, input)?),
+        Expression::Case {
+            branches,
+            else_expr,
+        } => case(branches, else_expr.as_deref(), input)?,
+        Expression::Cast { input: inner, to } => {
+            per_row(&evaluate(inner, input)?, |value| cast_value(value, to))?
+        }
+        Expression::Function {
+            id: FunctionId::Coalesce,
+            args,
+        } => coalesce(args, input)?,
+        // Every one-argument function is pure (`NextValue` takes three).
+        Expression::Function { id, args } if args.len() == 1 => {
+            let def = function::def_of(*id);
+            per_row(&evaluate(&args[0], input)?, |value| {
+                function::call(def, &[value])
+            })?
+        }
+        _ => return Err(Fallback),
+    };
+    assert_eq!(array.len(), input.row_count);
+    Ok(array)
+}
+
+/// Rules 4 and 5: `f` (the row evaluator's own function) on each row.
+///
+/// NOTE (design deviation): the design asks for a loop over the Arrow
+/// buffers; this one goes through `Value` (`column_values`, then
+/// `Column::from_values`), which is exact by construction for every CAST and
+/// every one-argument function, at the cost of a `Value` per row. A typed
+/// loop is a later optimization, measured in step 3.
+fn per_row(
+    array: &ArrayRef,
+    f: impl Fn(Value) -> crate::common::Result<Value>,
+) -> Result<ArrayRef, Fallback> {
+    let values = column_values(Column::Arrow(array.clone()))
+        .into_iter()
+        .map(|value| f(value).map_err(|_| Fallback))
+        .collect::<Result<Vec<Value>, Fallback>>()?;
+    arrow_of(values)
+}
+
+/// `left op right`. A NULL operand gives NULL before any type check, as in
+/// `eval_binary_op`, so an all-NULL operand gives an all-NULL result.
+fn arithmetic(op: BinaryOp, left: &ArrayRef, right: &ArrayRef) -> Result<ArrayRef, Fallback> {
+    assert_eq!(left.len(), right.len());
+    if is_null_array(left) || is_null_array(right) {
+        return Ok(Arc::new(NullArray::new(left.len())));
+    }
+    let floats = (
+        left.as_any().downcast_ref::<Float64Array>(),
+        right.as_any().downcast_ref::<Float64Array>(),
+    );
+    if let (Some(left), Some(right)) = floats {
+        return float_arithmetic(op, left, right);
+    }
+    let integers = left.data_type() == right.data_type()
+        && (left.as_any().is::<Int32Array>() || left.as_any().is::<Int64Array>());
+    if !integers {
+        // Mixed or non-number operands: the row evaluator converts or fails.
+        return Err(Fallback);
+    }
+    // Rule 2: the checked kernels only; an overflow or a zero divisor is an
+    // Arrow error, and the row evaluator gives the engine's error.
+    let result = match op {
+        BinaryOp::Add => numeric::add(left, right),
+        BinaryOp::Sub => numeric::sub(left, right),
+        BinaryOp::Mul => numeric::mul(left, right),
+        BinaryOp::Div => numeric::div(left, right),
+    };
+    result.map_err(|_| Fallback)
+}
+
+/// Rule 1: the engine's `float8_op` per row, which raises where Arrow gives
+/// an infinity, a NaN or a zero.
+///
+/// NOTE (design deviation): the design's first choice is the Arrow kernel
+/// plus a post-check; the post-check would repeat `float8_op`'s conditions
+/// (dividend NaN, finite operands, zero from nonzero), so this is the
+/// design's fallback choice, the custom loop, calling `float8_op` itself.
+fn float_arithmetic(
+    op: BinaryOp,
+    left: &Float64Array,
+    right: &Float64Array,
+) -> Result<ArrayRef, Fallback> {
+    let mut values = Vec::with_capacity(left.len());
+    for row in 0..left.len() {
+        if left.is_null(row) || right.is_null(row) {
+            values.push(None);
+            continue;
+        }
+        match float8_op(op, left.value(row), right.value(row)) {
+            Ok(Value::Float8(result)) => values.push(Some(result.0)),
+            Ok(other) => unreachable!("float8_op gives a float8, not {other:?}"),
+            Err(_) => return Err(Fallback),
+        }
+    }
+    Ok(Arc::new(Float64Array::from(values)))
+}
+
+fn evaluate_predicate(predicate: &Predicate, input: &Input) -> Result<BooleanArray, Fallback> {
+    let truth = match predicate {
+        Predicate::Compare { op, left, right } => {
+            compare(*op, &evaluate(left, input)?, &evaluate(right, input)?)?
+        }
+        Predicate::And(left, right) => kleene(left, right, false, input)?,
+        Predicate::Or(left, right) => kleene(left, right, true, input)?,
+        Predicate::Not(inner) => {
+            boolean::not(&evaluate_predicate(inner, input)?).expect("NOT of a boolean array")
+        }
+        _ => return Err(Fallback),
+    };
+    assert_eq!(truth.len(), input.row_count);
+    Ok(truth)
+}
+
+/// `left op right` in three-valued logic: NULL is UNKNOWN.
+fn compare(op: CompareOp, left: &ArrayRef, right: &ArrayRef) -> Result<BooleanArray, Fallback> {
+    assert_eq!(left.len(), right.len());
+    if is_null_array(left) || is_null_array(right) {
+        return Ok(BooleanArray::new_null(left.len()));
+    }
+    let floats = (
+        left.as_any().downcast_ref::<Float64Array>(),
+        right.as_any().downcast_ref::<Float64Array>(),
+    );
+    if let (Some(left), Some(right)) = floats {
+        // Rule 3: the engine comparator; Arrow's total order splits -0.0
+        // from 0.0 and orders NaNs by their bits.
+        return Ok((0..left.len())
+            .map(|row| {
+                let value = |array: &Float64Array| Value::Float8(Float8(array.value(row)));
+                if left.is_null(row) || right.is_null(row) {
+                    return None;
+                }
+                eval_compare(op, &value(left), &value(right))
+            })
+            .collect());
+    }
+    if left.data_type() != right.data_type() {
+        // Int32 against Int64, or a pair `compare_sql` calls UNKNOWN.
+        return Err(Fallback);
+    }
+    // One type of Int32, Int64, Boolean, Utf8 or Binary: Arrow's order is
+    // the engine's (numbers, false before true, bytewise strings).
+    let result = match op {
+        CompareOp::Eq => cmp::eq(left, right),
+        CompareOp::Neq => cmp::neq(left, right),
+        CompareOp::Lt => cmp::lt(left, right),
+        CompareOp::Lte => cmp::lt_eq(left, right),
+        CompareOp::Gt => cmp::gt(left, right),
+        CompareOp::Gte => cmp::gt_eq(left, right),
+    };
+    Ok(result.expect("two arrays of one ordered type"))
+}
+
+/// Rule 7: Kleene AND (`decides` false) or OR (`decides` true). The right
+/// side runs only on the rows the left side leaves open, as in the row
+/// evaluator, so it cannot fail on a row the left side decides.
+///
+/// NOTE: the open rows are a copy of every column of the input (`take`), not
+/// a selection vector, which the design leaves to step 8.
+fn kleene(
+    left: &Predicate,
+    right: &Predicate,
+    decides: bool,
+    input: &Input,
+) -> Result<BooleanArray, Fallback> {
+    let left = evaluate_predicate(left, input)?;
+    let open: Vec<usize> = (0..left.len())
+        .filter(|&row| left.is_null(row) || left.value(row) != decides)
+        .collect();
+    if open.is_empty() {
+        return Ok(left);
+    }
+    let right = evaluate_predicate(right, &input.take(&open))?;
+    // Back to full length: UNKNOWN on the decided rows, where the left side
+    // wins the Kleene combination.
+    let mut scattered = vec![None; left.len()];
+    for (offset, &row) in open.iter().enumerate() {
+        scattered[row] = right.is_valid(offset).then(|| right.value(offset));
+    }
+    let scattered = BooleanArray::from(scattered);
+    let combined = if decides {
+        boolean::or_kleene(&left, &scattered)
+    } else {
+        boolean::and_kleene(&left, &scattered)
+    };
+    Ok(combined.expect("two boolean arrays of one length"))
+}
+
+/// Rule 7 for CASE: each condition runs on the rows no earlier branch took,
+/// and each result only on the rows its branch takes.
+fn case(
+    branches: &[(Predicate, Expression)],
+    else_expr: Option<&Expression>,
+    input: &Input,
+) -> Result<ArrayRef, Fallback> {
+    let mut assembly = Assembly::new(input.row_count);
+    let mut open: Vec<usize> = (0..input.row_count).collect();
+    for (condition, result) in branches {
+        if open.is_empty() {
+            break;
+        }
+        let rows = input.take(&open);
+        let truth = evaluate_predicate(condition, &rows)?;
+        let (taken, rest): (Vec<usize>, Vec<usize>) =
+            (0..open.len()).partition(|&k| truth.is_valid(k) && truth.value(k));
+        if !taken.is_empty() {
+            let values = evaluate(result, &rows.take(&taken))?;
+            assembly.add(values, taken.iter().enumerate().map(|(j, &k)| (open[k], j)));
+        }
+        open = rest.iter().map(|&k| open[k]).collect();
+    }
+    if let (Some(else_expr), false) = (else_expr, open.is_empty()) {
+        let values = evaluate(else_expr, &input.take(&open))?;
+        assembly.add(values, open.iter().enumerate().map(|(j, &row)| (row, j)));
+    }
+    assembly.finish()
+}
+
+/// Rule 7 for COALESCE: each argument runs only on the rows every earlier
+/// argument left NULL.
+fn coalesce(args: &[Expression], input: &Input) -> Result<ArrayRef, Fallback> {
+    let mut assembly = Assembly::new(input.row_count);
+    let mut open: Vec<usize> = (0..input.row_count).collect();
+    for arg in args {
+        if open.is_empty() {
+            break;
+        }
+        let values = evaluate(arg, &input.take(&open))?;
+        // `logical_nulls`: a `NullArray` has no null buffer of its own.
+        let nulls = values.logical_nulls();
+        let (found, rest): (Vec<usize>, Vec<usize>) =
+            (0..open.len()).partition(|&k| nulls.as_ref().is_none_or(|nulls| nulls.is_valid(k)));
+        assembly.add(values, found.iter().map(|&k| (open[k], k)));
+        open = rest.iter().map(|&k| open[k]).collect();
+    }
+    assembly.finish()
+}
+
+/// A result put together from parts: each output row comes from one row of
+/// one part, or is NULL.
+struct Assembly {
+    parts: Vec<ArrayRef>,
+    sources: Vec<Option<(usize, usize)>>,
+}
+
+impl Assembly {
+    fn new(row_count: usize) -> Assembly {
+        Assembly {
+            parts: Vec::new(),
+            sources: vec![None; row_count],
+        }
+    }
+
+    /// Output row `row` takes row `offset` of `part`, for each pair.
+    fn add(&mut self, part: ArrayRef, targets: impl Iterator<Item = (usize, usize)>) {
+        let index = self.parts.len();
+        for (row, offset) in targets {
+            assert!(offset < part.len());
+            assert!(self.sources[row].is_none(), "each row comes from one part");
+            self.sources[row] = Some((index, offset));
+        }
+        self.parts.push(part);
+    }
+
+    /// The parts must share one type; an all-NULL part takes it. Parts of
+    /// two types decline, as `Batch::from_rows` keeps such a column a list.
+    fn finish(self) -> Result<ArrayRef, Fallback> {
+        let typed: Vec<&ArrayRef> = self.parts.iter().filter(|p| !is_null_array(p)).collect();
+        let Some(first) = typed.first() else {
+            return Ok(Arc::new(NullArray::new(self.sources.len())));
+        };
+        if typed
+            .iter()
+            .any(|part| part.data_type() != first.data_type())
+        {
+            return Err(Fallback);
+        }
+        // One typed NULL stands for every NULL row, and for each all-NULL
+        // part: `interleave` takes arrays of one type only.
+        let null_part = new_null_array(first.data_type(), 1);
+        let null = self.parts.len();
+        let arrays: Vec<&dyn Array> = self
+            .parts
+            .iter()
+            .map(|part| {
+                if is_null_array(part) {
+                    null_part.as_ref()
+                } else {
+                    part.as_ref()
+                }
+            })
+            .chain(std::iter::once(null_part.as_ref()))
+            .collect();
+        let indices: Vec<(usize, usize)> = self
+            .sources
+            .iter()
+            .map(|source| match source {
+                Some((part, offset)) if !is_null_array(&self.parts[*part]) => (*part, *offset),
+                _ => (null, 0),
+            })
+            .collect();
+        Ok(interleave(&arrays, &indices).expect("parts of one type, indices in bounds"))
+    }
+}
+
+#[cfg(test)]
+mod tests;

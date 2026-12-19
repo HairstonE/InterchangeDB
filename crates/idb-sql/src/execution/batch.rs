@@ -37,22 +37,37 @@ pub const BATCH_ROW_COUNT_MAX: usize = 1024;
 /// column is either form. `Timestamp` counts as a date value here, and a
 /// column whose values are of more than one `Value` variant also stays a
 /// list, so no value changes its variant on the way through a batch.
+#[derive(Clone)]
 pub enum Column {
     Arrow(ArrayRef),
     Values(Vec<Value>),
 }
 
 impl Column {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Column::Arrow(array) => array.len(),
             Column::Values(values) => values.len(),
         }
     }
+
+    /// The column of `values`, in the form `Batch::from_rows` gives it.
+    pub(crate) fn from_values(values: Vec<Value>) -> Column {
+        let rows: Vec<Tuple> = values.into_iter().map(|value| vec![value]).collect();
+        let mut batch = Batch::from_rows(&rows);
+        // Zero rows have zero columns (`from_rows`); their column is empty.
+        let column = batch
+            .columns
+            .pop()
+            .unwrap_or_else(|| Column::Arrow(Arc::new(NullArray::new(0))));
+        assert_eq!(column.len(), rows.len());
+        column
+    }
 }
 
 /// Up to `BATCH_ROW_COUNT_MAX` rows, stored column by column. A batch of
 /// zero-column rows still counts its rows, so `row_count` is its own field.
+#[derive(Clone)]
 pub struct Batch {
     columns: Vec<Column>,
     row_count: usize,
@@ -169,7 +184,7 @@ fn arrow_column(rows: &[Tuple], index: usize) -> Option<ArrayRef> {
 }
 
 /// The values of `column`, in row order: the inverse of `arrow_column`.
-fn column_values(column: Column) -> Vec<Value> {
+pub(crate) fn column_values(column: Column) -> Vec<Value> {
     let array = match column {
         Column::Values(values) => return values,
         Column::Arrow(array) => array,

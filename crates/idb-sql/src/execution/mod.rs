@@ -24,6 +24,7 @@
 
 pub mod batch;
 pub mod build;
+pub mod kernel;
 pub mod model;
 pub mod operators;
 pub mod push;

@@ -1840,7 +1840,7 @@ fn eval_binary_op(op: BinaryOp, l: Value, r: Value) -> Value {
 /// from finite operands is `value out of range: overflow`; a `*` or `/`
 /// result of zero from nonzero (and, for `/`, finite-divisor) operands is
 /// `value out of range: underflow`. Infinities and NaN otherwise propagate.
-fn float8_op(op: BinaryOp, a: f64, b: f64) -> Result<Value> {
+pub(crate) fn float8_op(op: BinaryOp, a: f64, b: f64) -> Result<Value> {
     if op == BinaryOp::Div && b == 0.0 && !a.is_nan() {
         return Err(division_by_zero());
     }
@@ -1910,7 +1910,7 @@ fn apply_decimal_op(op: BinaryOp, a: &Decimal, b: &Decimal) -> Result<Value> {
 /// UNKNOWN: a NULL operand, or a type pair no value coercion can relate
 /// (Int vs Varchar). Covers the full orderable matrix — Int32↔Int64,
 /// Int↔Decimal, cross-scale Decimal, Varchar/Char/Bytes/Timestamp/Boolean.
-fn eval_compare(op: CompareOp, l: &Value, r: &Value) -> Option<bool> {
+pub(crate) fn eval_compare(op: CompareOp, l: &Value, r: &Value) -> Option<bool> {
     use std::cmp::Ordering::*;
     let ord = l.compare_sql(r)?;
     Some(match op {

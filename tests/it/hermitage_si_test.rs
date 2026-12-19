@@ -29,6 +29,8 @@ fn fresh_db() -> (Database<interchangedb::BTreeEngine>, TempDir) {
     let engine = interchangedb::BTreeEngine::new(bpm).unwrap();
     // Open (not new) — txn manager + WAL required for explicit transactions.
     let db = Database::open_with_sync_mode(dir.path(), engine, SyncMode::NoSync).unwrap();
+    // DB-78: the anomalies stay prevented with the commit-time prune on.
+    db.set_commit_prune(true);
     (db, dir)
 }
 

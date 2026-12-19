@@ -10,3 +10,5 @@ cc f09d0aee53a6d31e6922f89a8be74ccbb2148c79bae601fd2af436611c716054 # shrinks to
 cc 9a411963d3b5d26e29c18547f0c959bd123f8f47fae9f67ff0d50641fd7fd69f # shrinks to ops = [Begin(0), ScanWithCleanup(0, 0), Cleanup]
 cc 2557e4ece476f952786946477bb75dec857b78438175f5d07613a6756684564d # shrinks to ops = [Begin(1), AutoPut([107], [118, 48]), Put(1, [107], [118, 48]), Checkpoint, ScanWithCleanup(0, 0)]
 cc 2e620eaea96b2db8c4b7eea6f5be4381ecd46894d5af7a2652d1d0f3ff87d870 # shrinks to ops = [Begin(1), Begin(0), ScanWithCleanup(0, 0), Checkpoint, Put(0, [107], [118, 48]), ScanWithCleanup(1, 0)]
+cc 339ee7cf5bf236cd708189be748dde07b9e28071fbaf9c6e28a8164dfa6c5d7f # shrinks to ops = [Begin(1), ScanWithCleanup(0, 0), ScanWithCleanup(0, 0), Put(1, [107, 107], [118, 48]), AutoPut([107, 107], [118, 48])]
+cc 7fbedae4861e08853379bede77538a464a9c687df3664b5849cb9117a0999958 # shrinks to ops = [ScanWithCleanup(0, 0), Begin(2), AutoPut([107, 107, 107], [118, 48]), Begin(0), Put(2, [107, 107, 107], [118, 48]), Put(0, [107, 107, 107], [118, 48]), AutoPut([107, 107, 107], [118, 48])]

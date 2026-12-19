@@ -255,6 +255,8 @@ fn fresh_db_btree(
     let db =
         Database::open_with_isolation_and_sync_mode(dir.path(), engine, policy, SyncMode::NoSync)
             .unwrap();
+    // DB-78: the histories are checked with the commit-time prune on.
+    db.set_commit_prune(true);
     (db, dir)
 }
 
@@ -271,6 +273,8 @@ fn fresh_db_lsm(
     let db =
         Database::open_with_isolation_and_sync_mode(dir.path(), engine, policy, SyncMode::NoSync)
             .unwrap();
+    // DB-78: the histories are checked with the commit-time prune on.
+    db.set_commit_prune(true);
     (db, dir)
 }
 

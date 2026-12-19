@@ -215,7 +215,8 @@ impl<E: StorageEngine> StorageEngine for TxnEngine<E> {
         );
         let lsn = self.wal.append(&mut record)?;
         self.txn_mgr.update_last_lsn(self.txn_id, lsn)?;
-        self.engine.put(&mvcc_key, &mvcc_val)
+        self.engine.put(&mvcc_key, &mvcc_val)?;
+        self.txn_mgr.record_write(self.txn_id, key)
     }
 
     /// MVCC delete: writes a `Tombstone` version under the bound txn.
@@ -249,7 +250,8 @@ impl<E: StorageEngine> StorageEngine for TxnEngine<E> {
         );
         let lsn = self.wal.append(&mut record)?;
         self.txn_mgr.update_last_lsn(self.txn_id, lsn)?;
-        self.engine.put(&mvcc_key, &mvcc_val)
+        self.engine.put(&mvcc_key, &mvcc_val)?;
+        self.txn_mgr.record_write(self.txn_id, key)
     }
 
     /// MVCC scan: newest visible version per user-key across the given bound

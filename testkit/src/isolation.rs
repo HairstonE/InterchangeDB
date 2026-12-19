@@ -44,6 +44,8 @@ fn fresh_db(policy: Arc<dyn IsolationPolicy>) -> (Database<BTreeEngine>, TempDir
     );
     let engine = BTreeEngine::new(bpm).unwrap();
     let db = Database::open_with_isolation(dir.path(), engine, policy).unwrap();
+    // DB-78: the contract holds with the commit-time prune on (design step 4).
+    db.set_commit_prune(true);
     (db, dir)
 }
 

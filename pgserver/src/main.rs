@@ -4,10 +4,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use idb_pgserver::Server;
+use idb_pgserver::{open_server_database, Server};
 use interchangedb::doombench::exec_model_by_name;
 use interchangedb::execution::ExecModel;
-use interchangedb::preset::{open_scratch_in, Preset};
+use interchangedb::preset::Preset;
 use interchangedb::wal::SyncMode;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -89,7 +89,7 @@ async fn main() -> ExitCode {
     // on SIGKILL, which no process can handle: a killed server leaks its
     // `idb-scratch-*` directory.
     let mut database =
-        match open_scratch_in(preset, arguments.sync, arguments.scratch_dir.as_deref()) {
+        match open_server_database(preset, arguments.sync, arguments.scratch_dir.as_deref()) {
             Ok(database) => database,
             Err(error) => {
                 eprintln!("open scratch database: {error}");

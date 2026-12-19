@@ -54,12 +54,25 @@ pub struct Database<E: StorageEngine> {
     /// first log record to its last engine write; `checkpoint` holds it
     /// exclusive. So no checkpoint falls inside a catalog statement.
     checkpoint_gate: idb_core::sync::RwLock<()>,
-    /// DB-74: one `gc` at a time. A `gc` forgets an aborted writer after its
-    /// pass removed the writer's versions. A second, concurrent `gc` could
-    /// have scanned such a version before the removal and judge it after the
-    /// forget: in no set, so committed by the pre-checkpoint heuristic, and
-    /// the committed version below it would be removed.
-    gc_gate: idb_core::sync::Mutex<()>,
+    /// DB-74: a `gc` forgets an aborted writer after its pass removed the
+    /// writer's versions. Another prune could have scanned such a version
+    /// before the removal and judge it after the forget: in no set, so
+    /// committed by the pre-checkpoint heuristic, and the committed version
+    /// below it would be removed.
+    ///
+    /// DB-78: so every prune holds this gate shared, from its scan of a key
+    /// to its judgment of the writers (the pass of `gc`, and the commit-time
+    /// prune of `prune_write_set`), and the forget holds it exclusive. Prunes
+    /// run side by side; none of them forgets anything.
+    ///
+    /// NOTE (DB-78): DB-74 made this a mutex held for the whole `gc`. A
+    /// commit-time prune must not wait for a whole `gc` pass, so the gate is
+    /// a shared/exclusive lock, exclusive only for the forget.
+    gc_gate: idb_core::sync::RwLock<()>,
+    /// DB-78, owner decision 112: commit-time prunes that failed after their
+    /// commit or abort was durable, and the text of the first such error.
+    commit_prune_failures: idb_core::sync::AtomicU64,
+    commit_prune_first_error: std::sync::OnceLock<String>,
 }
 
 /// B-tree backed database (point-lookup optimized).
@@ -113,7 +126,9 @@ impl<E: StorageEngine> Database<E> {
             wal: None,
             txn_manager: None,
             checkpoint_gate: idb_core::sync::RwLock::new(()),
-            gc_gate: idb_core::sync::Mutex::new(()),
+            gc_gate: idb_core::sync::RwLock::new(()),
+            commit_prune_failures: idb_core::sync::AtomicU64::new(0),
+            commit_prune_first_error: std::sync::OnceLock::new(),
         }
     }
 
@@ -247,7 +262,9 @@ impl<E: StorageEngine> Database<E> {
             wal: Some(Arc::new(wal)),
             txn_manager: Some(Arc::new(txn_mgr)),
             checkpoint_gate: idb_core::sync::RwLock::new(()),
-            gc_gate: idb_core::sync::Mutex::new(()),
+            gc_gate: idb_core::sync::RwLock::new(()),
+            commit_prune_failures: idb_core::sync::AtomicU64::new(0),
+            commit_prune_first_error: std::sync::OnceLock::new(),
         })
     }
 
@@ -446,7 +463,7 @@ impl<E: StorageEngine> Database<E> {
     /// Run garbage collection — remove old MVCC versions no longer visible.
     pub fn gc(&self) -> Result<GcStats> {
         let txn_mgr = self.txn_manager.as_ref().ok_or(Error::TxnNotSupported)?;
-        let _one_gc = self.gc_gate.lock();
+        let pass = self.gc_gate.read();
 
         // DB-63 bug 2: the horizon reads the oracle peek before the live
         // snapshots, so a snapshot taken between the two reads is at or above
@@ -461,6 +478,7 @@ impl<E: StorageEngine> Database<E> {
             checkpoint_ts: txn_mgr.checkpoint_ts(),
         };
         let stats = gc::gc_collect(&*self.engine, &horizon, &view)?;
+        drop(pass);
 
         // Step 2.D, folded into the pass (DB-74): the pass met every version
         // of every snapshotted aborted writer, so one with no version left is
@@ -469,6 +487,8 @@ impl<E: StorageEngine> Database<E> {
             .difference(&stats.not_committed_left)
             .copied()
             .collect();
+        // Exclusive: no prune is between its scan and its judgment.
+        let _forget = self.gc_gate.write();
         txn_mgr.remove_aborted_txns(&safe_to_forget);
 
         Ok(stats)
@@ -491,6 +511,11 @@ impl<E: StorageEngine> Database<E> {
             committed_txns_tracked: txn_mgr.committed_txns_len(),
             aborted_txns_tracked: txn_mgr.aborted_txns().len(),
             current_timestamp,
+            write_set_overflows: txn_mgr.write_set_overflow_count(),
+            commit_prune_failures: self
+                .commit_prune_failures
+                .load(idb_core::sync::Ordering::Relaxed),
+            commit_prune_first_error: self.commit_prune_first_error.get().cloned(),
         })
     }
 
@@ -547,8 +572,100 @@ impl<E: StorageEngine> Database<E> {
         }
 
         txn_mgr.lock_manager().release_all(txn_id);
-        txn_mgr.commit(txn_id)?;
+        let write_set = txn_mgr.commit(txn_id)?;
+        self.prune_write_set(txn_mgr, &write_set);
+        Ok(())
+    }
 
+    /// Turn the commit-time prune on or off (DB-78, design section 4, trigger
+    /// A). When on, each transaction records the keys it writes, and its
+    /// commit or abort prunes them. Off by default.
+    ///
+    /// NOTE (DB-78): the design has the commit thread always prune. It is a
+    /// switch, off by default in the library (owner decision 110): with it on
+    /// `gc` finds less to remove, and existing tests assert exact `gc` counts
+    /// after auto-commit writes (`tests/it/gc_test.rs` and others). The
+    /// server turns it on for B+Tree presets (`idb-pgserver`, owner decision
+    /// 111). The design's equivalence path (cleanup off, cleanup at commit)
+    /// needs the switch either way. No-op without a transaction manager.
+    pub fn set_commit_prune(&self, on: bool) {
+        if let Some(txn_mgr) = &self.txn_manager {
+            txn_mgr.set_commit_prune(on);
+        }
+    }
+
+    /// Whether the commit-time prune is on; false without a transaction
+    /// manager.
+    pub fn commit_prune(&self) -> bool {
+        self.txn_manager
+            .as_ref()
+            .is_some_and(|txn_mgr| txn_mgr.commit_prune())
+    }
+
+    /// The commit-time prune (DB-78): prune each key a finished transaction
+    /// wrote, with the rule of `gc` (`gc::prune_key`).
+    ///
+    /// Called after the transaction left the active set and the registry, so
+    /// its own snapshot no longer holds versions back, and after its log
+    /// record is durable, so group commit does not wait on it. Its key locks
+    /// are already released: a writer that writes a key meanwhile adds a newer
+    /// version, which `prune_key` keeps (running) and which only makes it keep
+    /// more (see its proof). Each key's writers are judged in one consistent
+    /// read, the active mutex first (`gc::classify_writers`, Q-122), so a
+    /// running writer is never judged committed.
+    ///
+    /// Locks: `gc_gate` shared (see the field), then per key the engine's own
+    /// latches for the scan, then the transaction manager's sets for the
+    /// judgment, then the engine for the deletes. No transaction-manager lock
+    /// is held across engine I/O, and `begin` and `commit` never take the
+    /// gate, so neither waits on a prune. The exclusive holder of the gate (the
+    /// forget in `gc`) takes only the aborted set under it.
+    ///
+    /// Read committed: every statement snapshot is in the registry while it
+    /// reads (`TxnEngine::read_view`), so the horizon holds it. A transaction
+    /// that wrote nothing has an empty write set and takes no lock here.
+    ///
+    /// Errors (owner decision 112): the commit or abort is durable and
+    /// visible before the prune runs, so a failed prune does not fail it. The
+    /// failure is counted in `gc_status` (with the first error's text), and
+    /// the keys it did not finish are left for `gc`; a partial prune removed
+    /// only versions the rule found dead. The abort path prunes the aborted
+    /// versions the same way, but does not forget the writer: only `gc`
+    /// forgets, under the exclusive gate.
+    fn prune_write_set(
+        &self,
+        txn_mgr: &crate::txn::TransactionManager,
+        write_set: &crate::txn::WriteSet,
+    ) {
+        if write_set.is_empty() {
+            return;
+        }
+        if let Err(error) = self.prune_keys(txn_mgr, write_set) {
+            self.commit_prune_failures
+                .fetch_add(1, idb_core::sync::Ordering::Relaxed);
+            // Only the first text is kept: a later `set` finds it set.
+            let _ = self.commit_prune_first_error.set(error.to_string());
+        }
+    }
+
+    /// The loop of [`Self::prune_write_set`], stopping at the first error.
+    fn prune_keys(
+        &self,
+        txn_mgr: &crate::txn::TransactionManager,
+        write_set: &crate::txn::WriteSet,
+    ) -> Result<()> {
+        let _prune = self.gc_gate.read();
+        // As in `gc`: the checkpoint mark is read before the writers are
+        // judged, so a checkpoint in between leaves a lower mark, which judges
+        // more versions running and keeps them (design section 2).
+        let horizon = txn_mgr.horizon();
+        let view = gc::PruneView {
+            txn_mgr,
+            checkpoint_ts: txn_mgr.checkpoint_ts(),
+        };
+        for user_key in write_set.keys() {
+            gc::prune_key(&*self.engine, user_key, &horizon, &view)?;
+        }
         Ok(())
     }
 
@@ -611,8 +728,8 @@ impl<E: StorageEngine> Database<E> {
         wal.sync_to(abort_lsn)?;
 
         txn_mgr.lock_manager().release_all(txn_id);
-        txn_mgr.abort(txn_id)?;
-
+        let write_set = txn_mgr.abort(txn_id)?;
+        self.prune_write_set(txn_mgr, &write_set);
         Ok(())
     }
 }

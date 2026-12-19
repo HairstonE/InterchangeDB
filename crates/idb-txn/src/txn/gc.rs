@@ -87,6 +87,14 @@ pub struct GcStatus {
     /// Latest timestamp issued by the oracle. The watermark would
     /// advance to this if every active transaction committed or aborted.
     pub current_timestamp: Timestamp,
+    /// Transactions whose write set reached its bound, so the commit-time
+    /// prune left some of their keys to `gc` (DB-78).
+    pub write_set_overflows: u64,
+    /// Commit-time prunes that failed after their commit or abort was
+    /// durable; their keys are left for `gc` (DB-78, owner decision 112).
+    pub commit_prune_failures: u64,
+    /// The text of the first such failure, for diagnosis.
+    pub commit_prune_first_error: Option<String>,
 }
 
 /// Run garbage collection on the engine: one pass over the engine, and

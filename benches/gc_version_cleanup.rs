@@ -17,6 +17,9 @@
 //! kept; for the interval rule and, once, the simple minimum-snapshot rule as
 //! the reference.
 //!
+//! Part 1 runs twice (DB-78, step 4): with the commit-time prune off, which is
+//! the database of `main`, and on (`Database::set_commit_prune`).
+//!
 //! Run: `cargo bench -j 2 --bench gc_version_cleanup`
 //! Both parts run per engine of `testkit::for_each_engine!`, 3 passes each;
 //! the tables print the median and the min..max spread over the passes.
@@ -123,10 +126,11 @@ fn count_versions<E: StorageEngine>(engine: &E, user_key: &[u8]) -> usize {
 
 /// One pass of part 1 on one engine: a single database grows through the
 /// stages, so stage 3000 is stage 1000 plus 2000 more pairs.
-fn run_stages<E: StorageEngine>(built: Built<E>) -> (Vec<Stage>, GcRun) {
+fn run_stages<E: StorageEngine>(built: Built<E>, commit_prune: bool) -> (Vec<Stage>, GcRun) {
     let (engine, _engine_dir) = built.into_parts();
     let wal_dir = tempfile::tempdir().unwrap();
     let db = Database::open_with_sync_mode(wal_dir.path(), engine, SYNC_MODE).unwrap();
+    db.set_commit_prune(commit_prune);
     for index in 0..HOT_KEYS {
         db.put(&hot_key(index), b"v0").unwrap();
     }
@@ -383,8 +387,8 @@ fn spread(mut values: Vec<f64>, precision: usize) -> String {
     )
 }
 
-fn report_stages(engine: &str, passes: &[Vec<Stage>]) {
-    println!("\n[{engine}] part 1: hot-key workload, {HOT_KEYS} hot keys, median (min..max) of {PASSES} passes");
+fn report_stages(engine: &str, commit_prune: bool, passes: &[Vec<Stage>]) {
+    println!("\n[{engine}] part 1: hot-key workload, {HOT_KEYS} hot keys, commit-time prune {}, median (min..max) of {PASSES} passes", if commit_prune { "on" } else { "off" });
     println!(
         "{:>6} | {:>16} | {:>16} | {:>22} | {:>24} | {:>24}",
         "pairs",
@@ -416,9 +420,9 @@ fn report_stages(engine: &str, passes: &[Vec<Stage>]) {
     }
 }
 
-fn report_gc(engine: &str, passes: &[GcRun]) {
+fn report_gc(engine: &str, commit_prune: bool, passes: &[GcRun]) {
     let pairs = PAIR_STAGES[PAIR_STAGES.len() - 1];
-    println!("\n[{engine}] part 3: gc on the {pairs}-pair database, median (min..max)");
+    println!("\n[{engine}] part 3: gc on the {pairs}-pair database, commit-time prune {}, median (min..max)", if commit_prune { "on" } else { "off" });
     println!(
         "{:>24} | {:>24} | {:>16}",
         "peak heap growth KiB", "gc ms", "versions removed"
@@ -457,9 +461,19 @@ fn report_micro(engine: &str, passes: &[Vec<(f64, f64)>]) {
 
 macro_rules! run_engine {
     ($name:ident, $ty:ty, $ctor:path) => {
-        let (stages, gc): (Vec<_>, Vec<_>) = (0..PASSES).map(|_| run_stages($ctor())).unzip();
-        report_stages(stringify!($name), &stages);
-        report_gc(stringify!($name), &gc);
+        // Off and on interleaved, pass by pass, so machine noise hits both.
+        let mut runs: [(Vec<Vec<Stage>>, Vec<GcRun>); 2] = Default::default();
+        for _ in 0..PASSES {
+            for (index, commit_prune) in [false, true].into_iter().enumerate() {
+                let (stages, gc) = run_stages($ctor(), commit_prune);
+                runs[index].0.push(stages);
+                runs[index].1.push(gc);
+            }
+        }
+        for (index, (stages, gc)) in runs.iter().enumerate() {
+            report_stages(stringify!($name), index == 1, stages);
+            report_gc(stringify!($name), index == 1, gc);
+        }
         let micro: Vec<_> = (0..PASSES).map(|_| run_micro::<$ty>($ctor)).collect();
         report_micro(stringify!($name), &micro);
         for shape in PRUNE_SHAPES {

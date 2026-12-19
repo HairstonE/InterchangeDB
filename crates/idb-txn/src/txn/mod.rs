@@ -33,7 +33,7 @@ use std::fmt;
 use crate::common::{Error, Result};
 use crate::txn::isolation::{IsolationPolicy, SnapshotIsolation};
 use crate::wal::Lsn;
-use idb_core::sync::{AtomicU64, Ordering};
+use idb_core::sync::{AtomicBool, AtomicU64, Ordering};
 use idb_core::sync::{Mutex, RwLock};
 pub use lock_manager::{LockManager, LockMode};
 use snapshot_registry::{Horizon, SnapshotGuard, SnapshotRegistry};
@@ -216,6 +216,56 @@ pub struct Transaction {
     pub begin_ts: Timestamp,
     pub commit_ts: Option<Timestamp>,
     pub snapshot: Snapshot,
+    /// The user keys this transaction wrote, for the commit-time prune.
+    write_set: WriteSet,
+}
+
+/// Bound on the keys one transaction records for the commit-time prune
+/// (design section 9, open list item 3). Keys written after the bound is
+/// reached are left to `Database::gc` (the later sweep, design step 8).
+pub const MAX_WRITE_SET_KEYS: usize = 1024;
+
+/// The user keys a transaction wrote, in key order, at most
+/// [`MAX_WRITE_SET_KEYS`] of them: the first distinct keys in write order
+/// (design open list item 4, option a). `commit` and `abort` hand it to the
+/// caller, which prunes these keys (DB-78, design section 4, trigger A).
+///
+/// NOTE (DB-78): the design records pairs of (engine id, user key), so the
+/// prune can reach index engines (section 8). Every `TxnEngine` of a
+/// `Database` wraps its one engine today, so only the user key is kept; the
+/// engine id comes with the index engines (Q-57).
+#[derive(Debug, Default)]
+pub struct WriteSet {
+    keys: std::collections::BTreeSet<Vec<u8>>,
+    /// A key was dropped because the set was full.
+    overflowed: bool,
+}
+
+impl WriteSet {
+    /// The recorded keys, ascending.
+    pub fn keys(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.keys.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Record `user_key`. Returns true if this is the first key the bound
+    /// dropped.
+    fn record(&mut self, user_key: &[u8]) -> bool {
+        if self.keys.contains(user_key) {
+            return false;
+        }
+        if self.keys.len() == MAX_WRITE_SET_KEYS {
+            let first_overflow = !self.overflowed;
+            self.overflowed = true;
+            return first_overflow;
+        }
+        assert!(self.keys.len() < MAX_WRITE_SET_KEYS);
+        self.keys.insert(user_key.to_vec());
+        false
+    }
 }
 
 impl Transaction {
@@ -236,6 +286,7 @@ impl Transaction {
             begin_ts,
             commit_ts: None,
             snapshot,
+            write_set: WriteSet::default(),
         }
     }
 }
@@ -278,6 +329,12 @@ pub struct TransactionManager {
     /// Live snapshots, for cleanup (DB-63). Lock order: `active_txns`, then
     /// this registry's mutex.
     snapshots: SnapshotRegistry,
+    /// Whether writes are recorded in the write set for the commit-time
+    /// prune (DB-78). Off by default; see `Database::set_commit_prune`.
+    commit_prune: AtomicBool,
+    /// Transactions whose write set reached [`MAX_WRITE_SET_KEYS`] and
+    /// dropped a key.
+    write_set_overflows: AtomicU64,
 }
 
 impl Default for TransactionManager {
@@ -307,7 +364,43 @@ impl TransactionManager {
             checkpoint_ts: AtomicU64::new(Timestamp::ZERO.0),
             policy,
             snapshots: SnapshotRegistry::new(),
+            commit_prune: AtomicBool::new(false),
+            write_set_overflows: AtomicU64::new(0),
         }
+    }
+
+    /// Turn the recording of write sets for the commit-time prune on or off
+    /// (DB-78). A transaction running when it changes records only the
+    /// writes made while it was on; what it missed is left to `gc`.
+    pub fn set_commit_prune(&self, on: bool) {
+        self.commit_prune.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the commit-time prune is on.
+    pub fn commit_prune(&self) -> bool {
+        self.commit_prune.load(Ordering::Relaxed)
+    }
+
+    /// Record that `txn_id` wrote `user_key`, if the commit-time prune is on.
+    /// Called by `TxnEngine::put` and `delete` after the version is written.
+    pub fn record_write(&self, txn_id: TxnId, user_key: &[u8]) -> Result<()> {
+        if !self.commit_prune() {
+            return Ok(());
+        }
+        let mut active = self.active_txns.lock();
+        let txn = active
+            .get_mut(&txn_id)
+            .ok_or(Error::TxnNotActive(txn_id.0))?;
+        if txn.write_set.record(user_key) {
+            self.write_set_overflows.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Transactions whose write set dropped keys at the bound, so that the
+    /// commit-time prune left those keys to `gc`.
+    pub fn write_set_overflow_count(&self) -> u64 {
+        self.write_set_overflows.load(Ordering::Relaxed)
     }
 
     /// Access the lock manager (for Database to acquire/release locks).
@@ -359,16 +452,17 @@ impl TransactionManager {
         Ok(id)
     }
 
-    /// Mark a transaction as committed and remove from active set.
-    pub fn commit(&self, txn_id: TxnId) -> Result<()> {
+    /// Mark a transaction as committed and remove from active set. Returns
+    /// the keys it wrote, for the commit-time prune (DB-78).
+    pub fn commit(&self, txn_id: TxnId) -> Result<WriteSet> {
         let mut active = self.active_txns.lock();
         let txn = active
             .get_mut(&txn_id)
             .ok_or(Error::TxnNotActive(txn_id.0))?;
         txn.state = TxnState::Committed;
         self.snapshots.unregister(txn.begin_ts);
-        active.remove(&txn_id);
-        Ok(())
+        let txn = active.remove(&txn_id).expect("found above");
+        Ok(txn.write_set)
     }
 
     /// Mark a transaction as aborted and remove from active set.
@@ -376,8 +470,9 @@ impl TransactionManager {
     /// Inserts into `aborted_txns` while still holding the active-set lock so
     /// no concurrent `begin()` can produce a snapshot that sees this txn as
     /// "neither active nor aborted" (a window that would re-open the ghost
-    /// commit race).
-    pub fn abort(&self, txn_id: TxnId) -> Result<()> {
+    /// commit race). Returns the keys it wrote, for the prune of its versions
+    /// (DB-78).
+    pub fn abort(&self, txn_id: TxnId) -> Result<WriteSet> {
         let mut active = self.active_txns.lock();
         let txn = active
             .get_mut(&txn_id)
@@ -385,8 +480,8 @@ impl TransactionManager {
         txn.state = TxnState::Aborted;
         self.snapshots.unregister(txn.begin_ts);
         self.aborted_txns.write().insert(txn_id);
-        active.remove(&txn_id);
-        Ok(())
+        let txn = active.remove(&txn_id).expect("found above");
+        Ok(txn.write_set)
     }
 
     /// Update the last LSN for a transaction after a WAL append.
@@ -829,6 +924,74 @@ mod tests {
 
         assert_eq!(mgr.mode(rw).unwrap(), TxnMode::ReadWrite);
         assert_eq!(mgr.mode(ro).unwrap(), TxnMode::ReadOnly);
+    }
+
+    fn write_set_keys(write_set: &WriteSet) -> Vec<Vec<u8>> {
+        write_set.keys().cloned().collect()
+    }
+
+    /// DB-78: with the commit-time prune off, nothing is recorded, so a
+    /// commit or abort hands back an empty write set and prunes nothing.
+    #[test]
+    fn write_set_is_empty_while_commit_prune_is_off() {
+        let mgr = TransactionManager::new();
+        let id = mgr.begin(TxnMode::ReadWrite, Lsn::new(0)).unwrap();
+        mgr.record_write(id, b"k").unwrap();
+        assert!(mgr.commit(id).unwrap().is_empty());
+    }
+
+    /// DB-78: a write set holds each key once, in key order, and `commit`
+    /// and `abort` both hand it back. Recording for a finished transaction
+    /// is an error, not a silent drop.
+    #[test]
+    fn write_set_records_each_key_once() {
+        let mgr = TransactionManager::new();
+        mgr.set_commit_prune(true);
+        let id = mgr.begin(TxnMode::ReadWrite, Lsn::new(0)).unwrap();
+        for key in [&b"b"[..], b"a", b"b"] {
+            mgr.record_write(id, key).unwrap();
+        }
+        assert_eq!(
+            write_set_keys(&mgr.commit(id).unwrap()),
+            vec![b"a".to_vec(), b"b".to_vec()]
+        );
+        assert!(mgr.record_write(id, b"c").is_err());
+
+        let id = mgr.begin(TxnMode::ReadWrite, Lsn::new(1)).unwrap();
+        mgr.record_write(id, b"x").unwrap();
+        assert_eq!(write_set_keys(&mgr.abort(id).unwrap()), vec![b"x".to_vec()]);
+    }
+
+    /// DB-78: the bound keeps the first `MAX_WRITE_SET_KEYS` distinct keys in
+    /// write order. A key already held is not a new key at the bound. The
+    /// overflow counts once per transaction, at its first dropped key.
+    #[test]
+    fn write_set_is_bounded_and_counts_overflowing_transactions() {
+        let mgr = TransactionManager::new();
+        mgr.set_commit_prune(true);
+        let key = |index: usize| format!("k{index:05}").into_bytes();
+        let id = mgr.begin(TxnMode::ReadWrite, Lsn::new(0)).unwrap();
+        // Descending, so the first keys written are not the smallest.
+        for index in (0..MAX_WRITE_SET_KEYS).rev() {
+            mgr.record_write(id, &key(index + 10)).unwrap();
+        }
+        mgr.record_write(id, &key(10)).unwrap();
+        assert_eq!(mgr.write_set_overflow_count(), 0, "a key already held");
+        mgr.record_write(id, &key(1)).unwrap();
+        assert_eq!(mgr.write_set_overflow_count(), 1, "the first dropped key");
+        mgr.record_write(id, &key(2)).unwrap();
+        assert_eq!(mgr.write_set_overflow_count(), 1, "once per transaction");
+
+        let write_set = mgr.commit(id).unwrap();
+        let expected: Vec<Vec<u8>> = (10..MAX_WRITE_SET_KEYS + 10).map(key).collect();
+        assert_eq!(write_set_keys(&write_set), expected);
+
+        let id = mgr.begin(TxnMode::ReadWrite, Lsn::new(1)).unwrap();
+        for index in 0..=MAX_WRITE_SET_KEYS {
+            mgr.record_write(id, &key(index)).unwrap();
+        }
+        assert_eq!(mgr.abort(id).unwrap().keys().count(), MAX_WRITE_SET_KEYS);
+        assert_eq!(mgr.write_set_overflow_count(), 2);
     }
 
     #[test]

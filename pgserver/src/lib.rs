@@ -14,11 +14,30 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use interchangedb::preset::OpenDb;
+use interchangedb::preset::{open_scratch_in, EngineKind, OpenDb, Preset};
+use interchangedb::wal::SyncMode;
 use pgwire::api::{auth, query, PgWireServerHandlers};
 use pgwire::tokio::process_socket;
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::Semaphore;
+
+/// Open the server's scratch database for `preset` (see `open_scratch_in`),
+/// with the commit-time prune on for B+Tree presets and off for the others.
+///
+/// DB-78, owner decisions 110 and 111: the library default stays off; the
+/// server turns it on. On the LSM the prune's range scans step over the engine
+/// tombstones its deletes leave until compaction, so commit latency grows
+/// with the history (`docs/plan-version-cleanup.md`, "Measured in step 4");
+/// LSM presets keep it off until the scan seek (design steps 6 and 7).
+pub fn open_server_database(
+    preset: &'static Preset,
+    sync_mode: SyncMode,
+    parent: Option<&std::path::Path>,
+) -> interchangedb::Result<OpenDb> {
+    let database = open_scratch_in(preset, sync_mode, parent)?;
+    database.set_commit_prune(preset.engine == EngineKind::BTree);
+    Ok(database)
+}
 
 /// Per-connection handler set. `admitted` is false for a connection beyond the
 /// cap: its startup is answered with a FATAL error.

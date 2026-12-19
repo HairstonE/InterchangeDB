@@ -760,6 +760,63 @@ The owner decided (2026-12-18) that the LSM scan becomes lazy before step
 4, so that a commit-time prune of one key does not pay for a collected
 range.
 
+## Measured in step 4
+
+Harness: `benches/gc_version_cleanup.rs`, part 1, with the commit-time
+prune off (the code path of `main`) and on, interleaved pass by pass. The
+machine was shared and not quiet, and the WAL sits on tmpfs, so the fsync is
+nearly free. The numbers are rough (3 passes, medians).
+
+| Engine | Prune | Versions per hot key at 3000 pairs | Hot scan at 3000 pairs | Commit p50 | Commit p99 |
+|---|---|---|---|---|---|
+| B+Tree | off | 1501 | 1.53 ms | 3.7 us | 14.5 us |
+| B+Tree | on | 1 | 0.05 ms | 7.8 us | 16.2 us |
+| LSM | off | 1501 | 2.12 ms | 3.6 us | 9.4 us |
+| LSM | on | 1 | 1.34 ms | 132 us | 218 us |
+
+- B+Tree: the hot scan after 3000 pairs is about 30 times faster, close to
+  the clean figure (0.009 ms for 4 rows). The prune adds about 4 us to the
+  commit p50; the p99 moves within noise.
+- LSM: the chain stays at one version, but an LSM delete writes an engine
+  tombstone, and the tombstones stay until compaction. Each prune's range
+  scan of the key and the hot scan step over them. So the hot scan gains
+  less (2.1 to 1.3 ms), and the commit cost grows with the history: p50
+  about 40 us at 1000 pairs and 132 us at 3000. This is the risk named in
+  "Risks" (LSM tombstones add reads until compaction). It is not a step 4
+  fix; it needs compaction to drop the tombstones, or the seek of steps 6
+  and 7. By owner decision 111 the prune stays off in the server for LSM
+  presets until then, and step 4's Done-when is amended for it ("Plan in
+  steps", item 4).
+- With the prune on, a later `gc` removes nothing (0 versions on both
+  engines).
+
+As built (DB-78):
+
+- The commit-time prune is a switch, `Database::set_commit_prune`, off by
+  default in the library (owner decision 110; with it on by default, `gc`
+  finds less to remove, and existing tests assert exact `gc` counts). The
+  server, `idb-pgserver`, turns it on for B+Tree presets and leaves it off
+  for LSM presets (`open_server_database`, owner decision 111). The suites
+  of step 4 (Hermitage, the isolation contract, the Elle generators, the
+  path 4 proptest) run with it on.
+- A prune that fails after its commit or abort is durable does not fail the
+  call (owner decision 112). The failure is counted in
+  `GcStatus::commit_prune_failures`, with the first error's text in
+  `commit_prune_first_error`, and the keys are left for `gc`. Test:
+  `gc_commit_prune_fault_test.rs`, through `Database` and `Session`.
+- The write set holds user keys only, not (engine id, user key): every
+  transaction handle of a `Database` wraps its one engine. The engine id
+  comes with the index engines (Q-57).
+- `gc_gate` is a shared/exclusive lock, not a mutex. Every prune (the pass
+  of `gc`, and the commit-time prune) holds it shared from its scan of a key
+  to its judgment of the writers; the forget of aborted writers in `gc`
+  holds it exclusive. Without the shared hold in the commit-time prune, the
+  shuttle model `gc_commit_prune_shuttle.rs` finds a schedule where a
+  forgotten aborted writer is judged committed and a reader's version is
+  removed.
+- The abort path prunes the aborted versions, but does not forget the
+  writer; only `gc` forgets.
+
 ## Plan in steps
 
 No step starts before the first valid DOOMbench score. Within the list, no
@@ -790,7 +847,10 @@ candidates tried are recorded at close.
 4. Commit-time prune with the write set. Add the write set, its bound, and
    the prune in `commit_txn` after the fsync (and on abort). Done when the
    frame after 3000 pairs is measured against the control, commit p99 is
-   within noise, and Hermitage and Elle pass with it on.
+   within noise, and Hermitage and Elle pass with it on. Amended by the
+   owner (2026-12-19): commit p99 within noise on the B+Tree; on the LSM
+   the cost is recorded and the prune stays off in the server until steps 6
+   and 7.
 5. Tombstone removal and the crash sweep. Add tombstone removal below the
    last checkpoint, with the cases of path 5. Done when the crash cases
    pass on both engines and tombstone removal is enabled only after they
@@ -945,6 +1005,16 @@ in step 9, but they do not reopen level 2 by themselves.
     The test is renamed `gc_keeps_reader_version_and_newest`, because the
     old name says the opposite of the new expectation. The LSM scan becomes
     lazy before step 4.
+110. 2026-12-19: the commit-time prune switch is on in the server only.
+     `idb-pgserver` turns it on; the library default stays off. No existing
+     test changes.
+111. 2026-12-19: in the server it is on for B+Tree presets only. LSM presets
+     keep it off until the scan seek (steps 6 and 7) lands and the cost is
+     measured again.
+112. 2026-12-19: if the prune fails after the commit or abort is durable,
+     the call returns success, the failure is counted in the cleanup status,
+     and the keys are left for the later full `gc`. No error is returned from
+     commit or abort because of the prune.
 
 ## Open list (questions that these decisions created)
 

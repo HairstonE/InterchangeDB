@@ -19,7 +19,9 @@ use tempfile::TempDir;
 use interchangedb::database::Database;
 use interchangedb::storage::StorageEngine;
 use interchangedb::txn::isolation::{IsolationPolicy, SnapshotIsolation};
-use interchangedb::txn::mvcc::{decode_mvcc_key, decode_mvcc_value, MvccValue};
+use interchangedb::txn::mvcc::{
+    decode_mvcc_key, decode_mvcc_value, encode_mvcc_key_end, encode_mvcc_key_start, MvccValue,
+};
 use interchangedb::txn::{TxnId, TxnMode};
 use interchangedb::wal::SyncMode;
 use interchangedb::Error;
@@ -228,6 +230,8 @@ struct Run<'a, E: StorageEngine> {
     model: Model,
     slots: Vec<Option<Open>>,
     mid_scan_writes: u64,
+    /// DB-78: the commit-time prune is on.
+    commit_prune: bool,
 }
 
 impl<E: StorageEngine> Run<'_, E> {
@@ -388,6 +392,42 @@ impl<E: StorageEngine> Run<'_, E> {
         }
     }
 
+    /// DB-78, with the commit-time prune on: right after a commit or an
+    /// abort, outside any scan, each key it wrote holds exactly the committed
+    /// values the interval prune keeps (see `Model::kept_values`), with no
+    /// `gc`. The held snapshots are the open slots, which are all the live
+    /// snapshots then. Values of open slots are not counted; values of
+    /// aborted writers on these keys must be gone.
+    fn assert_keys_pruned(&self, keys: &[Vec<u8>]) {
+        if !self.commit_prune {
+            return;
+        }
+        let open_txns: Vec<TxnId> = self.slots.iter().flatten().map(|open| open.txn).collect();
+        let held: Vec<u64> = self.slots.iter().flatten().map(|open| open.begin).collect();
+        for key in keys {
+            let range = encode_mvcc_key_start(key)..=encode_mvcc_key_end(key);
+            let stored = self
+                .db
+                .engine()
+                .scan(range)
+                .filter(|row| {
+                    let (_, encoded_value) = row.as_ref().unwrap();
+                    match decode_mvcc_value(encoded_value).unwrap() {
+                        MvccValue::Value { txn_id, .. } => !open_txns.contains(&txn_id),
+                        MvccValue::Tombstone { .. } => false,
+                    }
+                })
+                .count();
+            assert_eq!(
+                stored,
+                self.model.kept_values(key, &held),
+                "{}: committed values of {:?} after the commit-time prune",
+                self.config,
+                String::from_utf8_lossy(key)
+            );
+        }
+    }
+
     fn apply(&mut self, op: &TxnOp, key_space: usize) {
         match op {
             TxnOp::Begin(slot) => {
@@ -405,15 +445,26 @@ impl<E: StorageEngine> Run<'_, E> {
             TxnOp::Commit(slot) => {
                 if let Some(open) = self.slots[*slot].take() {
                     self.db.commit_txn(open.txn).unwrap();
+                    let keys: Vec<Vec<u8>> = open.writes.keys().cloned().collect();
                     self.model.commit(open.writes);
+                    self.assert_keys_pruned(&keys);
                 }
             }
             TxnOp::Abort(slot) => {
                 if let Some(open) = self.slots[*slot].take() {
                     self.db.txn_abort(open.txn).unwrap();
+                    let keys: Vec<Vec<u8>> = open.writes.keys().cloned().collect();
+                    self.assert_keys_pruned(&keys);
                 }
             }
-            TxnOp::AutoPut(key, value) => self.auto_put(key, value),
+            TxnOp::AutoPut(key, value) => {
+                // A put skipped for a slot's lock commits nothing to check.
+                let commits = !self.locked(key);
+                self.auto_put(key, value);
+                if commits {
+                    self.assert_keys_pruned(std::slice::from_ref(key));
+                }
+            }
             TxnOp::Read(slot, key) => self.read(*slot, key),
             TxnOp::ScanWithCleanup(slot, rows_before) => {
                 self.scan_with_cleanup(*slot, *rows_before, key_space)
@@ -439,15 +490,19 @@ const SLOTS: usize = 3;
 /// model's latest state. DB-74 step 3: after every cleanup outside a scan,
 /// the stored versions are exactly what the interval prune keeps
 /// (`Run::assert_pruned`). The stream also runs checkpoints while slots
-/// hold uncommitted writes, and those slots may then abort.
+/// hold uncommitted writes, and those slots may then abort. DB-78: the
+/// stream runs with the commit-time prune off and on; with it on, every
+/// commit and abort outside a scan is checked by `Run::assert_keys_pruned`.
 fn model_check<E: StorageEngine>(
     config: &str,
     built: Built<E>,
     policy: Arc<dyn IsolationPolicy>,
     ops: &[TxnOp],
+    commit_prune: bool,
 ) {
     let snapshot_isolation = policy.name() == "si";
     let opened = open(built, policy);
+    opened.db.set_commit_prune(commit_prune);
     let mut run = Run {
         db: &opened.db,
         config,
@@ -455,6 +510,7 @@ fn model_check<E: StorageEngine>(
         model: Model::default(),
         slots: (0..SLOTS).map(|_| None).collect(),
         mid_scan_writes: 0,
+        commit_prune,
     };
     for op in ops {
         run.apply(op, KEY_SPACE);
@@ -493,8 +549,14 @@ macro_rules! engine_tests {
                     ops in txn_op_strategy(60, KEY_SPACE, SLOTS)
                 ) {
                     for (level, policy) in isolation_levels() {
-                        let config = format!("{}/{level}", stringify!($engine));
-                        model_check(&config, $ctor(), policy, &ops);
+                        // DB-78: with the commit-time prune off and on.
+                        for commit_prune in [false, true] {
+                            let config = format!(
+                                "{}/{level}/commit_prune={commit_prune}",
+                                stringify!($engine)
+                            );
+                            model_check(&config, $ctor(), policy.clone(), &ops, commit_prune);
+                        }
                     }
                 }
             }

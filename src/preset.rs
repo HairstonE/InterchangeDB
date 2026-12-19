@@ -400,6 +400,22 @@ impl OpenDb {
         session
     }
 
+    /// Turn the commit-time prune on or off (`Database::set_commit_prune`).
+    pub fn set_commit_prune(&self, on: bool) {
+        match &self.dispatch {
+            Dispatch::BTree(h) => h.database.set_commit_prune(on),
+            Dispatch::Lsm(h) => h.database.set_commit_prune(on),
+        }
+    }
+
+    /// Whether the commit-time prune is on.
+    pub fn commit_prune(&self) -> bool {
+        match &self.dispatch {
+            Dispatch::BTree(h) => h.database.commit_prune(),
+            Dispatch::Lsm(h) => h.database.commit_prune(),
+        }
+    }
+
     /// The private scratch directory holding this database's files.
     pub fn scratch_dir(&self) -> &Path {
         self._scratch.path()

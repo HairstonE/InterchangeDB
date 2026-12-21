@@ -63,14 +63,27 @@ impl Column {
 
     /// The column of `values`, in the form `Batch::from_rows` gives it.
     pub(crate) fn from_values(values: Vec<Value>) -> Column {
-        let rows: Vec<Tuple> = values.into_iter().map(|value| vec![value]).collect();
-        let mut batch = Batch::from_rows(&rows);
-        // Zero rows have zero columns (`from_rows`); their column is empty.
-        let column = batch
-            .columns
-            .pop()
-            .unwrap_or_else(|| Column::Arrow(Arc::new(NullArray::new(0))));
-        assert_eq!(column.len(), rows.len());
+        // The list form keeps the values as given, so they move, not clone.
+        let len = values.len();
+        let column = match arrow_column(values.iter(), len) {
+            Some(array) => Column::Arrow(array),
+            None => Column::Values(values),
+        };
+        assert_eq!(column.len(), len);
+        column
+    }
+
+    /// The column of `values`, `len` of them, in the form `from_rows` gives
+    /// it, without first collecting them into a `Vec`.
+    pub(crate) fn from_refs<'a>(
+        values: impl Iterator<Item = &'a Value> + Clone,
+        len: usize,
+    ) -> Column {
+        let column = match arrow_column(values.clone(), len) {
+            Some(array) => Column::Arrow(array),
+            None => Column::Values(values.cloned().collect()),
+        };
+        assert_eq!(column.len(), len);
         column
     }
 }
@@ -96,10 +109,7 @@ impl Batch {
             "every row of a batch has the same width"
         );
         let columns: Vec<Column> = (0..width)
-            .map(|index| match arrow_column(rows, index) {
-                Some(array) => Column::Arrow(array),
-                None => Column::Values(rows.iter().map(|row| row[index].clone()).collect()),
-            })
+            .map(|index| Column::from_refs(rows.iter().map(|row| &row[index]), rows.len()))
             .collect();
         assert!(columns.iter().all(|column| column.len() == rows.len()));
         Batch {
@@ -149,51 +159,50 @@ impl Batch {
     }
 }
 
-/// The values of column `index` of `rows` with one getter, or `None` when a
-/// non-NULL value is of another variant.
+/// The `values` with one getter, or `None` when a non-NULL value is of
+/// another variant.
 fn typed<'a, T>(
-    rows: &'a [Tuple],
-    index: usize,
+    values: impl Iterator<Item = &'a Value>,
     get: impl Fn(&'a Value) -> Option<T>,
 ) -> Option<Vec<Option<T>>> {
-    rows.iter()
-        .map(|row| match &row[index] {
+    values
+        .map(|value| match value {
             Value::Null => Some(None),
             value => get(value).map(Some),
         })
         .collect()
 }
 
-/// The Arrow form of column `index` of `rows`, or `None` when it stays a
+/// The Arrow form of `values` (`len` of them), or `None` when they stay a
 /// list of `Value` (see `Column`). The first non-NULL value picks the form.
-fn arrow_column(rows: &[Tuple], index: usize) -> Option<ArrayRef> {
-    let first = rows
-        .iter()
-        .map(|row| &row[index])
-        .find(|value| !matches!(value, Value::Null));
+fn arrow_column<'a>(
+    values: impl Iterator<Item = &'a Value> + Clone,
+    len: usize,
+) -> Option<ArrayRef> {
+    let first = values.clone().find(|value| !matches!(value, Value::Null));
     let array: ArrayRef = match first {
-        None => Arc::new(NullArray::new(rows.len())),
-        Some(Value::Int32(_)) => Arc::new(Int32Array::from(typed(rows, index, |v| match v {
+        None => Arc::new(NullArray::new(len)),
+        Some(Value::Int32(_)) => Arc::new(Int32Array::from(typed(values, |v| match v {
             Value::Int32(x) => Some(*x),
             _ => None,
         })?)),
-        Some(Value::Int64(_)) => Arc::new(Int64Array::from(typed(rows, index, |v| match v {
+        Some(Value::Int64(_)) => Arc::new(Int64Array::from(typed(values, |v| match v {
             Value::Int64(x) => Some(*x),
             _ => None,
         })?)),
-        Some(Value::Float8(_)) => Arc::new(Float64Array::from(typed(rows, index, |v| match v {
+        Some(Value::Float8(_)) => Arc::new(Float64Array::from(typed(values, |v| match v {
             Value::Float8(x) => Some(x.0),
             _ => None,
         })?)),
-        Some(Value::Boolean(_)) => Arc::new(BooleanArray::from(typed(rows, index, |v| match v {
+        Some(Value::Boolean(_)) => Arc::new(BooleanArray::from(typed(values, |v| match v {
             Value::Boolean(x) => Some(*x),
             _ => None,
         })?)),
-        Some(Value::Varchar(_)) => Arc::new(StringArray::from(typed(rows, index, |v| match v {
+        Some(Value::Varchar(_)) => Arc::new(StringArray::from(typed(values, |v| match v {
             Value::Varchar(x) => Some(x.as_str()),
             _ => None,
         })?)),
-        Some(Value::Bytes(_)) => Arc::new(BinaryArray::from(typed(rows, index, |v| match v {
+        Some(Value::Bytes(_)) => Arc::new(BinaryArray::from(typed(values, |v| match v {
             Value::Bytes(x) => Some(x.as_slice()),
             _ => None,
         })?)),
@@ -201,6 +210,8 @@ fn arrow_column(rows: &[Tuple], index: usize) -> Option<ArrayRef> {
             Value::Decimal(_) | Value::Char(_) | Value::Date(_) | Value::Timestamp(_) | Value::Null,
         ) => return None,
     };
+    // A typed array has one slot per value, so a short or long iterator shows.
+    assert_eq!(array.len(), len);
     Some(array)
 }
 
@@ -450,6 +461,7 @@ mod tests {
     use crate::common::Error;
     use crate::execution::test_util::VecExecutor;
     use crate::types::{ColumnType, Decimal};
+    use proptest::prelude::*;
 
     // Exact equality: the bincode bytes tell apart the `Value` variants and
     // every float bit (NaN payloads, -0.0), which `Value`'s `==` merges.
@@ -655,5 +667,107 @@ mod tests {
             BatchToRow::new(Box::new(RowToBatch::new(Box::new(Failing(0, schema(1))))));
         let error = bridged.next().expect_err("row 3 fails");
         assert!(error.to_string().contains("row 3 fails"), "{error}");
+    }
+
+    // The old `Column::from_values`, kept as an independent reference.
+    fn from_values_reference(values: Vec<Value>) -> Column {
+        let rows: Vec<Tuple> = values.into_iter().map(|value| vec![value]).collect();
+        let mut batch = Batch::from_rows(&rows);
+        batch
+            .columns
+            .pop()
+            .unwrap_or_else(|| Column::Arrow(Arc::new(NullArray::new(0))))
+    }
+
+    // The form (Arrow type or list) and the exact values of a column.
+    fn shape(column: Column) -> (String, Vec<u8>) {
+        let form = match &column {
+            Column::Arrow(array) => format!("{:?}", array.data_type()),
+            Column::Values(_) => "Values".to_string(),
+        };
+        (form, exact(&[column_values(column)]))
+    }
+
+    // The form the design gives a list, worked out from the variants alone:
+    // the first non-NULL value picks it, a mix or a list-only type is a list.
+    fn expected_form(values: &[Value]) -> &'static str {
+        let mut non_null = values.iter().filter(|value| **value != Value::Null);
+        let Some(first) = non_null.next() else {
+            return "Null";
+        };
+        if non_null.any(|value| std::mem::discriminant(value) != std::mem::discriminant(first)) {
+            return "Values";
+        }
+        match first {
+            Value::Int32(_) => "Int32",
+            Value::Int64(_) => "Int64",
+            Value::Float8(_) => "Float64",
+            Value::Boolean(_) => "Boolean",
+            Value::Varchar(_) => "Utf8",
+            Value::Bytes(_) => "Binary",
+            _ => "Values",
+        }
+    }
+
+    fn any_value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            3 => Just(Value::Null),
+            2 => any::<i32>().prop_map(Value::Int32),
+            2 => any::<i64>().prop_map(Value::Int64),
+            2 => any::<u64>().prop_map(|bits| Value::Float8(Float8(f64::from_bits(bits)))),
+            1 => any::<bool>().prop_map(Value::Boolean),
+            2 => ".{0,4}".prop_map(Value::Varchar),
+            1 => ".{0,4}".prop_map(Value::Char),
+            1 => proptest::collection::vec(any::<u8>(), 0..4).prop_map(Value::Bytes),
+            1 => (any::<i64>(), 0u8..6)
+                .prop_map(|(x, scale)| Value::Decimal(Decimal::from_i64_with_scale(x, scale))),
+            1 => any::<i64>().prop_map(Value::Timestamp),
+            1 => any::<i32>().prop_map(Value::Date),
+        ]
+    }
+
+    // A list of one variant (or NULL) so the Arrow forms are reached often;
+    // the mixed lists above reach the list fallback.
+    fn value_list() -> impl Strategy<Value = Vec<Value>> {
+        let uniform = any_value().prop_flat_map(|first| {
+            let kind = std::mem::discriminant(&first);
+            proptest::collection::vec(
+                any_value().prop_map(move |value| {
+                    if std::mem::discriminant(&value) == kind || value == Value::Null {
+                        value
+                    } else {
+                        first.clone()
+                    }
+                }),
+                0..=BATCH_ROW_COUNT_MAX,
+            )
+        });
+        prop_oneof![
+            uniform,
+            proptest::collection::vec(any_value(), 0..=BATCH_ROW_COUNT_MAX),
+            proptest::collection::vec(Just(Value::Null), 0..=8),
+        ]
+    }
+
+    // WHAT: `Column::from_values` and `Column::from_refs` give the column the
+    // old one-value-row path gave: same form, same values bit for bit.
+    // WHY: the builder takes a shortcut around `Batch::from_rows` for speed;
+    // it must not change an answer. HOW: random lists of every variant (NULLs
+    // anywhere, type mixes, empty, up to 1024) against the old code, kept
+    // above as the reference, and against the input itself.
+    proptest! {
+        #[test]
+        fn column_builders_match_the_row_path(values in value_list()) {
+            let expected = shape(from_values_reference(values.clone()));
+            prop_assert_eq!(&shape(Column::from_values(values.clone())), &expected);
+            let refs = Column::from_refs(values.iter(), values.len());
+            prop_assert_eq!(&shape(refs), &expected);
+            let rows: Vec<Tuple> = values.iter().map(|value| vec![value.clone()]).collect();
+            let mut batch = Batch::from_rows(&rows);
+            prop_assert_eq!(shape(batch.columns.pop().unwrap_or_else(
+                || Column::Arrow(Arc::new(NullArray::new(0))))), expected.clone());
+            prop_assert_eq!(&expected.0, expected_form(&values));
+            prop_assert_eq!(expected.1, exact(&[values]));
+        }
     }
 }

@@ -33,6 +33,9 @@ use crate::sql::ir::expr::{Expression, InSubquerySet, Predicate};
 use crate::sql::ir::logical::JoinKind;
 use crate::types::Value;
 
+/// The value a NULL pad refers to in `joined`.
+static NULL: Value = Value::Null;
+
 /// One outer batch being probed, and how far.
 struct Probe {
     batch: Batch,
@@ -289,11 +292,10 @@ impl BatchHashJoin {
             })
             .collect();
         for index in 0..self.right_width {
-            let values = inner
-                .iter()
-                .map(|row| row.map_or(Value::Null, |row| row[index].clone()))
-                .collect();
-            columns.push(Column::from_values(values));
+            // A NULL pad is a reference to `NULL`, so no value is cloned
+            // unless the column stays a list.
+            let values = inner.iter().map(|row| row.map_or(&NULL, |row| &row[index]));
+            columns.push(Column::from_refs(values, inner.len()));
         }
         assert_eq!(columns.len(), self.schema.columns.len());
         Batch::from_columns(columns, rows.len())

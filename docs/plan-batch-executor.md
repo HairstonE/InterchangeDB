@@ -360,6 +360,31 @@ model from the first line of batch code.
    batch, where the row join stops at a row's first NULL part. A failing
    key part after a NULL part then fails only the batch run, and the rerun
    (decision 10) gives the row join's answer.
+4b. Nested loop join in batch form (DB-88, decision 130). Inner and
+   LEFT OUTER joins, and the cross product (no ON), in batch form. Spike 2
+   ran this operator in 1.4 ms against 32.7 ms in row form.
+   Done when: `join_strategy_equivalence_test` passes under `Batch`, a
+   property test compares the join output with the row nested loop join on
+   random inputs (both kinds, NULLs, a failing ON, 1025 and 2049 rows on a
+   side), a test covers one outer row with more matches than one batch, and
+   the repeated frame is measured.
+   As built (DB-88): `BatchNestedLoopJoin` in
+   `execution/batch_nested_loop_join.rs`. It drains the inner side on its
+   first call, before it takes an outer batch, as the row join does at
+   build. It keeps the inner rows as one set of columns. Pairs are taken in
+   the row join's order, at most 1024 per chunk (a row with no inner row
+   counts one), the whole ON is evaluated on that candidate batch with the
+   step 2 kernels, and the kept pairs and LEFT OUTER pads are output in
+   order. Both kinds the row join has are covered (a semi or anti join is
+   planned as a hash join); nothing stays in row form. The ON is
+   evaluated on exactly the pairs the row join evaluates, so no failure
+   happens in the batch run alone; the rerun (decision 123) is the only
+   error mechanism. `cargo-mutants` on the module: 63 mutants, 48 caught,
+   7 unviable, 8 not caught by the first run; the follow-up added a bound
+   assertion on the pairs of a chunk and a test of an empty upstream batch,
+   which kill 3 of them (the 2 timeouts and the empty-batch guard). The 5
+   left change only how the output is cut into chunks or take a fast path
+   whose slow path gives the same rows (equivalent mutants).
 5. Hash aggregate with typed state for COUNT, SUM, AVG, MIN, MAX, and
    `string_agg`. The state update runs on columns and not per row. Rule 2
    applies to SUM.

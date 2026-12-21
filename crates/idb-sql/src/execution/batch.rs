@@ -22,6 +22,7 @@ use crate::catalog::Schema;
 use crate::common::Result;
 use crate::execution::batch_aggregate::BatchHashAggregate;
 use crate::execution::batch_join::BatchHashJoin;
+use crate::execution::batch_nested_loop_join::BatchNestedLoopJoin;
 use crate::execution::batch_operators::{
     BatchCompute, BatchDerivedScan, BatchFilter, BatchProjection, BatchUnionAll,
 };
@@ -415,6 +416,24 @@ where
                 residual.clone(),
                 subqueries,
                 kept,
+            ))
+        }
+        PhysOp::NestedLoopJoin {
+            outer,
+            inner,
+            on,
+            kind,
+        } => {
+            let (outer, inner) = (input(outer)?, input(inner)?);
+            if let Some(on) = on {
+                check_join_on(on)?;
+            }
+            Box::new(BatchNestedLoopJoin::new(
+                outer,
+                inner,
+                on.clone(),
+                *kind,
+                subqueries,
             ))
         }
         _ => {

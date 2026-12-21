@@ -1,0 +1,199 @@
+{
+  "task": 328,
+  "message": "DB-90: a declined kernel expression converts its batch to rows once",
+  "parent": "bc5eddb9ef580b59344c6258ce924f1d0f8c05b5",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/proptest-regressions/execution/batch_operators/tests.txt",
+    "crates/idb-sql/src/execution/batch_aggregate.rs",
+    "crates/idb-sql/src/execution/batch_join.rs",
+    "crates/idb-sql/src/execution/batch_operators.rs",
+    "crates/idb-sql/src/execution/batch_operators/tests.rs",
+    "crates/idb-sql/src/execution/kernel.rs",
+    "crates/idb-sql/src/execution/kernel/tests.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 45.4,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.3,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 23.8,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 482.6,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 705.7,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 64.8,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 1324.3,
+  "started_at": "2026-12-21T22:23:55Z",
+  "finished_at": "2026-12-21T22:45:59Z",
+  "diff_stat": {
+    "files": 7,
+    "insertions": 141,
+    "deletions": 8
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-21T21:39:53+00:00",
+      "to": "2026-12-21T22:45:59+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 44,
+          "output": 14882,
+          "cache_write_5m": 0,
+          "cache_write_1h": 19978,
+          "cache_read": 5591929,
+          "responses": 16,
+          "usd": 2.0336658
+        },
+        "claude-sonnet-5-5": {
+          "input": 46,
+          "output": 9993,
+          "cache_write_5m": 14820,
+          "cache_write_1h": 0,
+          "cache_read": 3235224,
+          "responses": 22,
+          "usd": 0.4605944
+        }
+      },
+      "usd": 2.4942602000000003
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 12,
+          "output": 1581,
+          "cache_write_5m": 226724,
+          "cache_write_1h": 0,
+          "cache_read": 1108423,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 1.3869726
+        }
+      },
+      "usd": 1.3869726,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 3.8812328000000003,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/execution/batch_join.rs",
+        "line": 144,
+        "summary": "The shared `RowsOnce` in the batch join's `keys` and in the batch aggregate's argument loop (batch_aggregate.rs:154) has no test of its own with declined expressions; only BatchCompute's sharing is covered by the new property test.",
+        "failure_scenario": "No wrong answer exists today: each operator makes a new `RowsOnce` per batch and never keeps it across batches. But a later edit that moves the `RowsOnce` out of the per-batch loop in the join or the aggregate would only be caught by the `rows.len() == batch.row_count()` assertion, and only when the next batch has a different row count. Two batches with the same row count would silently evaluate declined expressions against the previous batch's rows, and no test of these two operators would catch it."
+      }
+    ],
+    "droid_file": "results/droid/20261221T222355Z-task328-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 2.0671446,
+    "input_tokens": 12,
+    "output_tokens": 1581
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      328
+    ],
+    "tested_tree": "61bbbd5c3cc24c4d2701a3d3813744d3fd84c942",
+    "position": 1
+  }
+}

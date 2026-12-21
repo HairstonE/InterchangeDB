@@ -429,6 +429,30 @@ proptest! {
         check(&expression, &rows, complete)?;
     }
 
+    // `IS NULL` has a kernel (DB-90): never NULL itself, so it equals the
+    // row evaluator over every operand, a NULL literal (a `NullArray`)
+    // included.
+    #[test]
+    fn is_null_equals_the_row_evaluator(
+        operand in proptest::sample::select(TYPES.to_vec())
+            .prop_flat_map(|ty| expression(ty, 2)),
+        shape in 0..3u8,
+        rows in rows(),
+    ) {
+        let operand = match shape {
+            2 => literal(Value::Null),
+            _ => operand,
+        };
+        let is_null = Predicate::IsNull(operand.clone());
+        let is_null = match shape {
+            1 => Predicate::Not(Box::new(is_null)),
+            _ => is_null,
+        };
+        let text = format!("{operand:?}");
+        let complete = !text.contains("Greatest") && !text.contains("Mod");
+        check(&Expression::Predicate(Box::new(is_null)), &rows, complete)?;
+    }
+
     // `Column::Values` columns (Decimal, Char, Date, Timestamp, mixed
     // variants) have no kernel: the row evaluator runs, with equal results.
     #[test]

@@ -26,6 +26,8 @@ use crate::execution::kernel::tests::{cell, expression, predicate, Ty, SCHEMA, T
 use crate::execution::operators::derived_scan::DerivedScan;
 use crate::execution::{Compute, Executor, Filter, Projection, UnionAll};
 use crate::sql::ir::cast::{clear_cast_fault, take_cast_fault};
+use crate::sql::ir::expr::BinaryOp;
+use crate::sql::ir::function::FunctionId;
 use crate::types::{ColumnType, Decimal, Value};
 
 /// The error of a source that fails after its rows.
@@ -323,4 +325,56 @@ proptest! {
     fn every_batch_operator_equals_its_row_operator(op in op(), input in input()) {
         check(&op, &input)?;
     }
+}
+
+// WHAT: a BatchCompute whose expressions are some kernel and some declined
+// (a Decimal column has no kernel, a two-argument function has none) gives
+// the row Compute's rows, over inputs of several batches of different rows.
+// WHY (path 4): a declined expression shares one row form of its batch with
+// the others (DB-90); a row form kept from another batch, or built from
+// another column set, would give another batch's values here.
+// HOW: two to four expressions, each a random typed tree or one of four
+// fixed declined forms over the Decimal column (c8) and two integer columns,
+// through the contract's own `check`.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn compute_with_declined_and_kernel_expressions_equals_the_row_compute(
+        exprs in proptest::collection::vec(
+            prop_oneof![
+                proptest::sample::select(TYPES.to_vec()).prop_flat_map(|ty| expression(ty, 2)),
+                proptest::sample::select(declined()),
+            ],
+            2..5,
+        ),
+        input in input(),
+    ) {
+        check(&Op::Compute(exprs), &input)?;
+    }
+}
+
+/// Expressions the kernels decline: over the Decimal column (`Values`), and
+/// a two-argument function.
+fn declined() -> Vec<Expression> {
+    let decimal = || Box::new(Expression::Column(SCHEMA.len()));
+    vec![
+        Expression::BinaryOp {
+            op: BinaryOp::Add,
+            left: decimal(),
+            right: decimal(),
+        },
+        Expression::Cast {
+            input: decimal(),
+            to: ColumnType::Float8,
+        },
+        Expression::Function {
+            id: FunctionId::Coalesce,
+            args: vec![*decimal(), *decimal()],
+        },
+        Expression::Function {
+            id: FunctionId::Greatest,
+            args: vec![Expression::Column(0), Expression::Column(1)],
+        },
+    ]
 }

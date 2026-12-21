@@ -37,7 +37,7 @@ use arrow_array::{Array, Int32Array, Int64Array, NullArray};
 use crate::catalog::Schema;
 use crate::common::Result;
 use crate::execution::batch::{column_values, Batch, BatchOperator, Column, BATCH_ROW_COUNT_MAX};
-use crate::execution::kernel::ColumnExpression;
+use crate::execution::kernel::{ColumnExpression, RowsOnce};
 use crate::execution::operators::hash_aggregate::{
     aggregate_schema, check_group_limit, checked_sum, compare_keys, compare_values, finalize_state,
     update_state, AggState, MAX_GROUP_COUNT,
@@ -151,9 +151,15 @@ impl BatchHashAggregate {
             } else {
                 vec![0; batch.row_count()]
             };
+            let rows = RowsOnce::new();
             for (k, agg) in self.aggregates.iter().enumerate() {
-                let argument = self.arguments[k].as_ref().map(|e| e.evaluate(&batch));
-                let extra: Vec<Column> = self.extra[k].iter().map(|e| e.evaluate(&batch)).collect();
+                let argument = self.arguments[k]
+                    .as_ref()
+                    .map(|e| e.evaluate_with(&batch, &rows));
+                let extra: Vec<Column> = self.extra[k]
+                    .iter()
+                    .map(|e| e.evaluate_with(&batch, &rows))
+                    .collect();
                 update_column(agg, k, &mut groups.states, &ids, argument, extra)?;
             }
         }

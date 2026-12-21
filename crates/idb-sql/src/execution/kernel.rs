@@ -27,6 +27,7 @@
 //! 7. AND, OR, CASE and COALESCE evaluate each later operand only on the rows
 //!    the earlier ones leave open (`kleene`, `case`, `coalesce`).
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use arrow_arith::{boolean, numeric};
@@ -74,14 +75,46 @@ impl ColumnExpression {
     /// The value of the expression for each row of `batch`, in row order.
     /// Equal to the row evaluator's values and faults (see the module doc).
     pub fn evaluate(&self, batch: &Batch) -> Column {
+        self.evaluate_with(batch, &RowsOnce::new())
+    }
+
+    /// `evaluate`, for an operator that evaluates several expressions on
+    /// `batch`: `rows` is made once for the batch, and shared by every
+    /// expression that declines. `rows` must be this batch's, and only its.
+    pub fn evaluate_with(&self, batch: &Batch, rows: &RowsOnce) -> Column {
         if let Ok(array) = evaluate(&self.expression, &Input::of(batch)) {
             assert_eq!(array.len(), batch.row_count(), "a kernel keeps every row");
             return Column::Arrow(array);
         }
-        let rows = batch.clone().into_rows();
+        let rows = rows.of(batch);
+        assert_eq!(rows.len(), batch.row_count(), "the rows are this batch's");
         let column = Column::from_values(rows.iter().map(|row| (self.row)(row)).collect());
         assert_eq!(column.len(), batch.row_count());
         column
+    }
+}
+
+/// The rows of one batch, made when the first expression declines and kept
+/// for the others (DB-90): a declined expression cost a conversion of the
+/// whole batch to rows each, before.
+///
+/// NOTE: one holder serves one batch. It does not hold the batch, so that an
+/// operator makes it per batch with no borrow; `of` checks the row count.
+pub struct RowsOnce(OnceCell<Vec<Tuple>>);
+
+impl RowsOnce {
+    pub fn new() -> RowsOnce {
+        RowsOnce(OnceCell::new())
+    }
+
+    fn of(&self, batch: &Batch) -> &[Tuple] {
+        self.0.get_or_init(|| batch.clone().into_rows())
+    }
+}
+
+impl Default for RowsOnce {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -273,6 +306,15 @@ fn evaluate_predicate(predicate: &Predicate, input: &Input) -> Result<BooleanArr
         Predicate::Or(left, right) => kleene(left, right, true, input)?,
         Predicate::Not(inner) => {
             boolean::not(&evaluate_predicate(inner, input)?).expect("NOT of a boolean array")
+        }
+        // Never NULL: IS NULL turns a NULL into a truth value, and a NULL
+        // array (`NullArray`) is NULL in every row.
+        Predicate::IsNull(inner) => {
+            let inner = evaluate(inner, input)?;
+            match is_null_array(&inner) {
+                true => BooleanArray::from(vec![true; input.row_count]),
+                false => boolean::is_null(inner.as_ref()).expect("IS NULL of an array"),
+            }
         }
         _ => return Err(Fallback),
     };

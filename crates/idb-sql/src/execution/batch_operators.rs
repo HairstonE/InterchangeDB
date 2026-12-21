@@ -20,7 +20,7 @@ use arrow_select::filter::{prep_null_mask_filter, FilterBuilder};
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
 use crate::execution::batch::{Batch, BatchOperator, Column, BATCH_ROW_COUNT_MAX};
-use crate::execution::kernel::ColumnExpression;
+use crate::execution::kernel::{ColumnExpression, RowsOnce};
 use crate::execution::operators::compute::build_compute_schema;
 use crate::execution::operators::derived_scan::{SharedChild, SharedPlan, MAX_DERIVED_ROWS};
 use crate::execution::operators::projection::projection_schema;
@@ -180,7 +180,12 @@ impl BatchOperator for BatchCompute {
         let Some(batch) = self.input.next_batch()? else {
             return Ok(None);
         };
-        let columns: Vec<Column> = self.exprs.iter().map(|e| e.evaluate(&batch)).collect();
+        let rows = RowsOnce::new();
+        let columns: Vec<Column> = self
+            .exprs
+            .iter()
+            .map(|e| e.evaluate_with(&batch, &rows))
+            .collect();
         assert_eq!(columns.len(), self.exprs.len());
         Ok(Some(Batch::from_columns(columns, batch.row_count())))
     }

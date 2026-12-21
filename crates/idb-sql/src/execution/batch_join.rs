@@ -26,7 +26,7 @@ use crate::catalog::Schema;
 use crate::common::Result;
 use crate::execution::batch::{column_values, Batch, BatchOperator, Column, BATCH_ROW_COUNT_MAX};
 use crate::execution::batch_operators::{passing, select};
-use crate::execution::kernel::ColumnExpression;
+use crate::execution::kernel::{ColumnExpression, RowsOnce};
 use crate::execution::operators::join::{concat_schemas, normalized_key, HashTable};
 use crate::execution::{KeptHashTable, Tuple};
 use crate::sql::ir::expr::{Expression, InSubquerySet, Predicate};
@@ -141,9 +141,10 @@ impl BatchHashJoin {
 
     /// The hash key of each row of `batch` (`normalized_key`).
     fn keys(parts: &[ColumnExpression], batch: &Batch) -> Vec<Option<Vec<Value>>> {
+        let rows = RowsOnce::new();
         let mut parts: Vec<std::vec::IntoIter<Value>> = parts
             .iter()
-            .map(|part| column_values(part.evaluate(batch)).into_iter())
+            .map(|part| column_values(part.evaluate_with(batch, &rows)).into_iter())
             .collect();
         let keys: Vec<Option<Vec<Value>>> = (0..batch.row_count())
             .map(|_| {

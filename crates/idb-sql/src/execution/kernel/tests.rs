@@ -27,7 +27,7 @@ use crate::types::{ColumnType, Decimal};
 
 /// Column types of the test schema.
 #[derive(Clone, Copy, Debug)]
-enum Ty {
+pub(crate) enum Ty {
     I32,
     I64,
     F64,
@@ -35,10 +35,10 @@ enum Ty {
     Text,
 }
 
-const TYPES: [Ty; 5] = [Ty::I32, Ty::I64, Ty::F64, Ty::Bool, Ty::Text];
+pub(crate) const TYPES: [Ty; 5] = [Ty::I32, Ty::I64, Ty::F64, Ty::Bool, Ty::Text];
 
 /// The test schema: the type of each column.
-const SCHEMA: [Ty; 8] = [
+pub(crate) const SCHEMA: [Ty; 8] = [
     Ty::I32,
     Ty::I32,
     Ty::I64,
@@ -83,7 +83,7 @@ fn value(ty: Ty) -> BoxedStrategy<Value> {
 }
 
 /// A value of `ty`, or NULL one time in four.
-fn cell(ty: Ty) -> BoxedStrategy<Value> {
+pub(crate) fn cell(ty: Ty) -> BoxedStrategy<Value> {
     prop_oneof![1 => Just(Value::Null), 3 => value(ty)].boxed()
 }
 
@@ -205,7 +205,7 @@ fn leaf(ty: Ty) -> BoxedStrategy<Expression> {
 
 /// A random expression of type `ty`, `depth` levels at most, built the way
 /// the binder builds them (both operands of one type).
-fn expression(ty: Ty, depth: u32) -> BoxedStrategy<Expression> {
+pub(crate) fn expression(ty: Ty, depth: u32) -> BoxedStrategy<Expression> {
     if depth == 0 {
         return leaf(ty);
     }
@@ -284,7 +284,7 @@ fn expression(ty: Ty, depth: u32) -> BoxedStrategy<Expression> {
 }
 
 /// A random predicate, `depth` levels at most.
-fn predicate(depth: u32) -> BoxedStrategy<Predicate> {
+pub(crate) fn predicate(depth: u32) -> BoxedStrategy<Predicate> {
     let comparison = proptest::sample::select(TYPES.to_vec())
         .prop_flat_map(move |ty| (compare_op(), expression(ty, depth), expression(ty, depth)))
         .prop_map(|(op, left, right)| compare(op, left, right));

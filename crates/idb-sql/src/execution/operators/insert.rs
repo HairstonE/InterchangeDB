@@ -50,6 +50,7 @@ impl<E: StorageEngine + 'static, L: DataLayout> Executor for Insert<E, L> {
             !cast_fault_pending(),
             "a cast fault is pending at INSERT's write"
         );
+        crate::execution::model::enter_write_phase();
         let rows = self.rows.take().unwrap_or_default();
         // Every row passes the table's checks before the first is written.
         for row in &rows {

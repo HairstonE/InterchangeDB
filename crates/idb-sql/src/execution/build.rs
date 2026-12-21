@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use crate::catalog::{Catalog, Schema};
 use crate::common::{Error, Result};
 use crate::execution::batch::{build_batch, BatchToRow};
-use crate::execution::operators::derived_scan::SharedChild;
+use crate::execution::operators::derived_scan::{SharedChild, SharedPlan};
 use crate::execution::operators::recursive_union::{StepSource, WorkSlot};
 use crate::execution::{
     AggregateFn, Compute, Delete, DerivedScan, Executor, Filter, HashAggregate, HashJoin,
@@ -718,39 +718,20 @@ where
             // in a DerivedScan carrying the alias-named output schema. No
             // catalog lookup — the schema travels in the IR (a derived table
             // has no catalog entry).
-            let shared = catalog
-                .derived_store()
-                .and_then(|store| Some((catalog.shared_plan_key(subplan)?, store)));
-            let Some((key, store)) = shared else {
-                let child = build_executor(subplan, engine, catalog)?;
-                return Ok(Box::new(DerivedScan::new(
-                    alias.clone(),
-                    child,
-                    schema.clone(),
-                )));
+            let build = move |plan: &PhysOp,
+                              engine: &Arc<E>,
+                              source: &dyn TableSource,
+                              subqueries: &[InSubquerySet],
+                              correlated: &[CorrelatedEvaluator]| {
+                build_child(plan, engine, source, subqueries, correlated, form)
             };
-            // DB-62: the first use builds now, as an unshared one would; a
-            // later use builds only if it runs before the rows are stored
-            // (or they did not fit). It needs no statement slot: its plan
-            // reads none (`share_key`).
-            let child = if store.first_build(&key) {
-                SharedChild::Built(build_executor(subplan, engine, catalog)?)
-            } else {
-                let (plan, engine, store) = ((**subplan).clone(), engine.clone(), store.clone());
-                SharedChild::Later(Box::new(move || {
-                    let source = LateSource {
-                        store: store.clone(),
-                        memo: KeyMemo::default(),
-                    };
-                    build_child(&plan, &engine, &source, &[], &[], form)
-                }))
-            };
+            let (child, shared) =
+                derived_child(subplan, engine, catalog, subqueries, correlated, build)?;
             Ok(Box::new(DerivedScan::shared(
                 alias.clone(),
                 schema.clone(),
                 child,
-                store,
-                key,
+                shared,
             )))
         }
         PhysOp::Filter { input, predicate } => {
@@ -1035,6 +1016,53 @@ where
             Ok(Box::new(Delete::new(tbl, child)))
         }
     }
+}
+
+/// The child of a derived scan of `subplan`, built by `build`, and its
+/// store and key when the statement shares its plan (DB-62). The first use
+/// builds now, as an unshared one would; a later use builds only if it runs
+/// before the rows are stored (or they did not fit). It needs no statement
+/// slot: its plan reads none (`share_key`).
+pub(crate) fn derived_child<E, T, F>(
+    subplan: &PhysOp,
+    engine: &Arc<E>,
+    catalog: &dyn TableSource,
+    subqueries: &[InSubquerySet],
+    correlated: &[CorrelatedEvaluator],
+    build: F,
+) -> Result<(SharedChild<T>, Option<SharedPlan>)>
+where
+    E: StorageEngine + 'static,
+    F: Fn(
+            &PhysOp,
+            &Arc<E>,
+            &dyn TableSource,
+            &[InSubquerySet],
+            &[CorrelatedEvaluator],
+        ) -> Result<T>
+        + Send
+        + 'static,
+{
+    let shared = catalog
+        .derived_store()
+        .and_then(|store| Some((catalog.shared_plan_key(subplan)?, store)));
+    let Some((key, store)) = shared else {
+        let child = build(subplan, engine, catalog, subqueries, correlated)?;
+        return Ok((SharedChild::Built(child), None));
+    };
+    let child = if store.first_build(&key) {
+        SharedChild::Built(build(subplan, engine, catalog, subqueries, correlated)?)
+    } else {
+        let (plan, engine, late) = (subplan.clone(), engine.clone(), store.clone());
+        SharedChild::Later(Box::new(move || {
+            let source = LateSource {
+                store: late.clone(),
+                memo: KeyMemo::default(),
+            };
+            build(&plan, &engine, &source, &[], &[])
+        }))
+    };
+    Ok((child, Some((store, key))))
 }
 
 /// Whether `plan` reads one base table: a scan or a key lookup, under

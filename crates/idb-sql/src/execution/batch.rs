@@ -2,11 +2,11 @@
 //! rows move through the plan in groups of up to `BATCH_ROW_COUNT_MAX`, one
 //! column array per column.
 //!
-//! Step 1 (DB-79) has no operator in batch form yet. Every operator runs as
-//! its row form inside the two bridges: `RowToBatch` collects the rows of a
+//! Step 1 (DB-79) added the two bridges: `RowToBatch` collects the rows of a
 //! row operator into batches, and `BatchToRow` gives a batch operator's rows
-//! to a row operator. `build_batch` puts that pair on every edge of the plan,
-//! so each later step replaces one bridged operator with its batch form.
+//! to a row operator. Step 3 (DB-84) gave five operators a batch form
+//! (`batch_operators`); `build_batch` puts a bridge only on an edge between a
+//! batch operator and a row operator.
 //!
 //! The engine's `Value` semantics win over Arrow's: a batch gives back
 //! exactly the values it was given, variant for variant.
@@ -20,7 +20,10 @@ use arrow_array::{
 
 use crate::catalog::Schema;
 use crate::common::Result;
-use crate::execution::build::{build_operator, Form, TableSource};
+use crate::execution::batch_operators::{
+    BatchCompute, BatchDerivedScan, BatchFilter, BatchProjection, BatchUnionAll,
+};
+use crate::execution::build::{build_operator, derived_child, Form, TableSource};
 use crate::execution::{Executor, Tuple};
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
 use crate::sql::ir::physical::PhysOp;
@@ -96,6 +99,17 @@ impl Batch {
             columns,
             row_count: rows.len(),
         }
+    }
+
+    /// The batch of `columns`, each `row_count` long. `row_count` is given
+    /// apart from the columns because a batch may have none.
+    pub(crate) fn from_columns(columns: Vec<Column>, row_count: usize) -> Batch {
+        assert!(row_count <= BATCH_ROW_COUNT_MAX);
+        assert!(
+            columns.iter().all(|column| column.len() == row_count),
+            "every column of a batch has every row"
+        );
+        Batch { columns, row_count }
     }
 
     pub fn row_count(&self) -> usize {
@@ -287,9 +301,11 @@ impl Executor for BatchToRow {
     }
 }
 
-/// Build `plan` as a batch operator. No operator has a batch form in step 1:
-/// each runs as its row form behind `RowToBatch`, and its children are built
-/// here in turn, behind `BatchToRow`.
+/// Build `plan` as a batch operator. Filter, projection, compute, derived
+/// scan and union all have batch forms (DB-84, `batch_operators`), whose
+/// batch inputs are built here in turn, so batches flow between adjacent
+/// batch operators without a bridge. Every other operator runs as its row
+/// form behind `RowToBatch`, its children built behind `BatchToRow`.
 ///
 /// NOTE: a bridge pulls up to 1024 rows of its child before its parent sees
 /// the first, so the input of a LIMIT is built without bridges (see the
@@ -304,8 +320,57 @@ pub(crate) fn build_batch<E>(
 where
     E: StorageEngine + 'static,
 {
-    let row = build_operator(plan, engine, catalog, subqueries, correlated, Form::Batch)?;
-    Ok(Box::new(RowToBatch::new(row)))
+    let input = |plan: &PhysOp| build_batch(plan, engine, catalog, subqueries, correlated);
+    Ok(match plan {
+        PhysOp::Filter {
+            input: child,
+            predicate,
+        } => Box::new(BatchFilter::new(
+            input(child)?,
+            predicate.clone(),
+            subqueries,
+            correlated,
+        )),
+        PhysOp::Projection { input: child, cols } => {
+            Box::new(BatchProjection::new(input(child)?, cols.clone())?)
+        }
+        PhysOp::Compute {
+            input: child,
+            exprs,
+        } => Box::new(BatchCompute::new(
+            input(child)?,
+            exprs.clone(),
+            subqueries,
+            correlated,
+        )?),
+        PhysOp::UnionAll { inputs } => Box::new(BatchUnionAll::new(
+            inputs.iter().map(input).collect::<Result<Vec<_>>>()?,
+        )?),
+        PhysOp::DerivedScan {
+            alias,
+            subplan,
+            schema,
+        } => {
+            let (child, shared) = derived_child(
+                subplan,
+                engine,
+                catalog,
+                subqueries,
+                correlated,
+                build_batch::<E>,
+            )?;
+            Box::new(BatchDerivedScan::new(
+                alias.clone(),
+                schema.clone(),
+                child,
+                shared,
+            ))
+        }
+        _ => {
+            let row = build_operator(plan, engine, catalog, subqueries, correlated, Form::Batch)?;
+            Box::new(RowToBatch::new(row))
+        }
+    })
 }
 
 #[cfg(test)]

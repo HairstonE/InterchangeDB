@@ -95,6 +95,7 @@ impl<E: StorageEngine + 'static, L: DataLayout> Executor for Update<E, L> {
             !cast_fault_pending(),
             "a cast fault is pending at UPDATE's write"
         );
+        crate::execution::model::enter_write_phase();
         // Every staged row passes the table's checks before the first write.
         for (_, changes) in &staged {
             self.table.check_columns(changes)?;

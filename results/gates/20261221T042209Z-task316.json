@@ -1,0 +1,210 @@
+{
+  "task": 316,
+  "message": "DB-84: batch operators for filter, projection, compute, union, derived scan",
+  "parent": "745f20a0e135b5f501a92dd2b90228d6bf634b6c",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/proptest-regressions/execution/batch_operators/tests.txt",
+    "crates/idb-sql/src/execution/batch.rs",
+    "crates/idb-sql/src/execution/batch_operators.rs",
+    "crates/idb-sql/src/execution/batch_operators/tests.rs",
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/kernel.rs",
+    "crates/idb-sql/src/execution/kernel/tests.rs",
+    "crates/idb-sql/src/execution/mod.rs",
+    "crates/idb-sql/src/execution/model.rs",
+    "crates/idb-sql/src/execution/operators/delete.rs",
+    "crates/idb-sql/src/execution/operators/derived_scan.rs",
+    "crates/idb-sql/src/execution/operators/insert.rs",
+    "crates/idb-sql/src/execution/operators/projection.rs",
+    "crates/idb-sql/src/execution/operators/update.rs",
+    "docs/plan-batch-executor.md",
+    "tests/it/batch_rerun_test.rs",
+    "tests/it/main.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 98.8,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 3.0,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 77.6,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1076.8,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1133.4,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 377.1,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 2767.5,
+  "started_at": "2026-12-21T04:22:09Z",
+  "finished_at": "2026-12-21T05:08:17Z",
+  "diff_stat": {
+    "files": 17,
+    "insertions": 1226,
+    "deletions": 98
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-19T17:26:37+00:00",
+      "to": "2026-12-21T05:08:17+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 76,
+          "output": 36092,
+          "cache_write_5m": 0,
+          "cache_write_1h": 243894,
+          "cache_read": 6258973,
+          "responses": 32,
+          "usd": 6.5983865999999995
+        },
+        "claude-opus-5-5": {
+          "input": 264,
+          "output": 46963,
+          "cache_write_5m": 2277125,
+          "cache_write_1h": 0,
+          "cache_read": 27137096,
+          "responses": 116,
+          "usd": 17.7533602
+        }
+      },
+      "usd": 24.3517468
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 28,
+          "output": 6850,
+          "cache_write_5m": 238507,
+          "cache_write_1h": 0,
+          "cache_read": 2941387,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 1.9179244
+        }
+      },
+      "usd": 1.9179244,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 26.2696712,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/execution/batch_operators.rs",
+        "line": 307,
+        "summary": "When a derived scan's plan is shared, `fill` keeps every materialized batch and also a full row copy of them for the store, so peak memory is roughly twice the row form's.",
+        "failure_scenario": "A statement uses the same derived table twice, so its plan is shared, and the derived table has close to 2^20 (about one million) rows. The batch run holds both `batches` and `rows` (cloned through `into_rows`) at once. The row form holds only one `Arc<Vec<Tuple>>`. Nothing gives a wrong answer; memory pressure is just higher. The diff's NOTE already marks a store of batches as a later lever."
+      }
+    ],
+    "droid_file": "results/droid/20261221T042210Z-task316-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 2.6334454000000003,
+    "input_tokens": 28,
+    "output_tokens": 6850
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      316,
+      319
+    ],
+    "tested_tree": "36024ce868b44b89260074a030c60a9119e0afeb",
+    "position": 1
+  }
+}

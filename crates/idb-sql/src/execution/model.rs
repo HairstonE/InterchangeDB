@@ -17,7 +17,7 @@ use crate::catalog::{Catalog, Schema};
 use crate::common::Result;
 use crate::execution::build::{build_child, Form, SharingSource, TableCache, TableSource};
 use crate::execution::Tuple;
-use crate::sql::ir::cast::take_cast_fault;
+use crate::sql::ir::cast::{record_cast_fault, take_cast_fault};
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
 use crate::sql::ir::physical::PhysOp;
 use crate::storage::StorageEngine;
@@ -112,6 +112,72 @@ where
     raise_cast_fault(result)
 }
 
+thread_local! {
+    /// Plans of this thread the batch model ran again under `Volcano`.
+    static BATCH_RERUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Write phases this thread's write operators entered.
+    static WRITE_PHASES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many plans this thread's batch model ran again under `Volcano`
+/// (decision 123): a clean statement adds none, a failing one adds one per
+/// failed plan run.
+pub fn batch_rerun_count() -> u64 {
+    BATCH_RERUNS.with(std::cell::Cell::get)
+}
+
+/// A write operator calls this before its first write, after every check
+/// of its read phase. A failed batch run that entered a write phase is not
+/// run again (`run_batch`).
+pub(crate) fn enter_write_phase() {
+    WRITE_PHASES.with(|cell| cell.set(cell.get() + 1));
+}
+
+/// The batch model's run of one plan (decision 123): `batch` runs it in
+/// batch form; when that ends in any error, `row` runs it again under
+/// `Volcano`, the default row model, and its answer is the plan's: its
+/// error, or its rows. Engine (row model) semantics win: a batch evaluates
+/// rows in another order than the row model and reads ahead of what an
+/// early-stopping consumer takes, so its error may differ or be spurious.
+///
+/// The rerun is valid because the failed run had no visible effect: the
+/// model returns all rows at the end (`Vec<Tuple>`), so none left before
+/// the error; a run that entered a write phase is not run again, so the
+/// rerun never writes twice; and the rerun reads through the same engine
+/// handle, so it sees the snapshot the failed run saw. A rerun may call a
+/// `nextval` again (decision 124: a gap, as Postgres allows).
+///
+/// A plan run inside another (a correlated subquery's, per outer row) would
+/// take the outer run's parked fault as its own error (`raise_cast_fault`),
+/// and its rerun would then lose it. So the outer fault is set aside for
+/// the inner runs and put back first after them.
+fn run_batch<T>(batch: impl FnOnce() -> Result<T>, row: impl FnOnce() -> Result<T>) -> Result<T> {
+    let outer = take_cast_fault();
+    let answer = run_batch_alone(batch, row);
+    if let Some(fault) = outer {
+        assert!(take_cast_fault().is_none(), "a run raises its own faults");
+        record_cast_fault(fault);
+    }
+    answer
+}
+
+/// `run_batch`, with no outer fault parked.
+fn run_batch_alone<T>(
+    batch: impl FnOnce() -> Result<T>,
+    row: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let writes = WRITE_PHASES.with(std::cell::Cell::get);
+    let failed = match batch() {
+        Ok(answer) => return Ok(answer),
+        Err(error) => error,
+    };
+    if WRITE_PHASES.with(std::cell::Cell::get) != writes {
+        return Err(failed);
+    }
+    BATCH_RERUNS.with(|cell| cell.set(cell.get() + 1));
+    row()
+}
+
 /// Runtime-selectable execution model held by a `Session`.
 ///
 /// Enum dispatch (like the `Planner` enum) rather than `Box<dyn ExecutionModel>`
@@ -149,9 +215,10 @@ impl ExecModel {
     {
         match self {
             ExecModel::Volcano => Volcano.execute(plan, engine, catalog, subqueries, correlated),
-            ExecModel::Batch => {
-                execute_volcano(plan, engine, catalog, subqueries, correlated, Form::Batch)
-            }
+            ExecModel::Batch => run_batch(
+                || execute_volcano(plan, engine, catalog, subqueries, correlated, Form::Batch),
+                || Volcano.execute(plan, engine, catalog, subqueries, correlated),
+            ),
             ExecModel::Push => {
                 crate::execution::push::Push.execute(plan, engine, catalog, subqueries, correlated)
             }
@@ -183,15 +250,17 @@ impl ExecModel {
             ),
             "a write plan shares no derived table"
         );
-        let source = SharingSource::new(catalog, plan, keep_base_scans);
+        // Each run has its own store: the rerun shares nothing with the
+        // failed run.
+        let read = |form| {
+            let source = SharingSource::new(catalog, plan, keep_base_scans);
+            execute_volcano(plan, engine, &source, subqueries, correlated, form)
+        };
         match self {
-            ExecModel::Volcano => {
-                execute_volcano(plan, engine, &source, subqueries, correlated, Form::Row)
-            }
-            ExecModel::Batch => {
-                execute_volcano(plan, engine, &source, subqueries, correlated, Form::Batch)
-            }
+            ExecModel::Volcano => read(Form::Row),
+            ExecModel::Batch => run_batch(|| read(Form::Batch), || read(Form::Row)),
             ExecModel::Push => {
+                let source = SharingSource::new(catalog, plan, keep_base_scans);
                 crate::execution::push::execute_push(plan, engine, &source, subqueries, correlated)
             }
         }
@@ -213,7 +282,10 @@ impl ExecModel {
         // A kept plan carries no subquery of its own (binder-refused).
         match self {
             ExecModel::Volcano => execute_volcano(plan, engine, tables, &[], &[], Form::Row),
-            ExecModel::Batch => execute_volcano(plan, engine, tables, &[], &[], Form::Batch),
+            ExecModel::Batch => run_batch(
+                || execute_volcano(plan, engine, tables, &[], &[], Form::Batch),
+                || execute_volcano(plan, engine, tables, &[], &[], Form::Row),
+            ),
             ExecModel::Push => crate::execution::push::execute_push(plan, engine, tables, &[], &[]),
         }
     }

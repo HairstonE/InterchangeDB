@@ -28,6 +28,7 @@ mod acid_test;
 mod aggregates_more_equivalence_test;
 mod analyze_table_test;
 mod batch_bridge_proptest;
+mod batch_rerun_test;
 mod binder_predicate_coercion_test;
 mod binder_proptest;
 mod boolean_expressions_equivalence_test;

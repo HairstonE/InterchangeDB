@@ -16,7 +16,6 @@ use std::sync::Arc;
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
 use crate::execution::build::DerivedStore;
-use crate::execution::operators::recursive_union::StepFactory;
 use crate::execution::{Executor, Tuple};
 
 /// Explicit bound on the rows a derived table materializes (limit on
@@ -29,11 +28,15 @@ pub(crate) const MAX_DERIVED_ROWS: usize = 1 << 20;
 
 /// The subplan of a shared derived scan (DB-62): built with the scan (the
 /// first use of its plan in the statement), or built only if this use runs
-/// before the rows are stored.
-pub enum SharedChild {
-    Built(Box<dyn Executor>),
-    Later(StepFactory),
+/// before the rows are stored. `T` is the operator: a row operator here, a
+/// batch operator in `BatchDerivedScan`.
+pub enum SharedChild<T = Box<dyn Executor>> {
+    Built(T),
+    Later(Box<dyn FnMut() -> Result<T> + Send>),
 }
+
+/// A shared derived scan's statement store and plan key (DB-62).
+pub(crate) type SharedPlan = (Arc<DerivedStore>, Vec<u8>);
 
 /// A shared derived scan's place in the statement's store.
 struct Sharing {
@@ -73,16 +76,17 @@ impl DerivedScan {
     }
 
     /// A derived scan whose plan, keyed `key`, every equal use of the
-    /// statement shares through `store` (DB-62): the first use to run
-    /// materializes and offers its rows; a later one reads them.
+    /// statement shares through `store` (DB-62), when `shared` is
+    /// `Some((store, key))`: the first use to run materializes and offers
+    /// its rows; a later one reads them.
     pub(crate) fn shared(
         alias: String,
         columns: Vec<ColumnDef>,
         child: SharedChild,
-        store: Arc<DerivedStore>,
-        key: Vec<u8>,
+        shared: Option<SharedPlan>,
     ) -> Self {
-        Self::with_child(alias, columns, child, Some(Sharing { store, key }))
+        let sharing = shared.map(|(store, key)| Sharing { store, key });
+        Self::with_child(alias, columns, child, sharing)
     }
 
     fn with_child(

@@ -64,6 +64,7 @@ impl<E: StorageEngine + 'static, L: DataLayout> Executor for Delete<E, L> {
             !cast_fault_pending(),
             "a cast fault is pending at DELETE's write"
         );
+        crate::execution::model::enter_write_phase();
         // WRITE phase: the child is fully drained; apply the staged deletes.
         let count = staged.len() as i64;
         for pk_values in &staged {

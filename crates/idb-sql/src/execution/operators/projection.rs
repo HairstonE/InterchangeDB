@@ -22,38 +22,43 @@ impl Projection {
     /// Construct a Projection. `cols` are indices into the child's schema;
     /// the output tuple has values in the same order as `cols`.
     pub fn new(child: Box<dyn Executor>, cols: Vec<usize>) -> Result<Self> {
-        let child_schema = child.schema();
-        for &c in &cols {
-            if c >= child_schema.columns.len() {
-                // A bad projection index is a planner bug (E6), not disk
-                // corruption — Internal, so storage-integrity alarms stay
-                // meaningful.
-                return Err(Error::Internal(format!(
-                    "projection column index {} out of range (child has {} columns)",
-                    c,
-                    child_schema.columns.len()
-                )));
-            }
-        }
-        let columns = cols
-            .iter()
-            .map(|&c| child_schema.columns[c].clone())
-            .collect();
-        let schema = Arc::new(Schema {
-            name: child_schema.name.clone(),
-            table_id: child_schema.table_id,
-            columns,
-            // Projection may drop or reorder PK columns; output has no
-            // table-level PK constraint. The planner is responsible for
-            // checking PK-dependent invariants before this point.
-            primary_key: vec![],
-        });
+        let schema = Arc::new(projection_schema(child.schema(), &cols)?);
         Ok(Self {
             child,
             cols,
             schema,
         })
     }
+}
+
+/// The output schema of a projection of `cols` of `child_schema`; shared
+/// with the batch form (`BatchProjection`).
+pub(crate) fn projection_schema(child_schema: &Schema, cols: &[usize]) -> Result<Schema> {
+    for &c in cols {
+        if c >= child_schema.columns.len() {
+            // A bad projection index is a planner bug (E6), not disk
+            // corruption — Internal, so storage-integrity alarms stay
+            // meaningful.
+            return Err(Error::Internal(format!(
+                "projection column index {} out of range (child has {} columns)",
+                c,
+                child_schema.columns.len()
+            )));
+        }
+    }
+    let columns = cols
+        .iter()
+        .map(|&c| child_schema.columns[c].clone())
+        .collect();
+    Ok(Schema {
+        name: child_schema.name.clone(),
+        table_id: child_schema.table_id,
+        columns,
+        // Projection may drop or reorder PK columns; output has no
+        // table-level PK constraint. The planner is responsible for
+        // checking PK-dependent invariants before this point.
+        primary_key: vec![],
+    })
 }
 
 impl Executor for Projection {

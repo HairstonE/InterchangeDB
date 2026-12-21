@@ -23,6 +23,7 @@
 //! interchangeability promise. TPC-C is OLTP, where Volcano is competitive.
 
 pub mod batch;
+pub mod batch_operators;
 pub mod build;
 pub mod kernel;
 pub mod model;

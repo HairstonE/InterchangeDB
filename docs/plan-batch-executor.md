@@ -205,9 +205,23 @@ later step replaces a bridged operator with its batch form.
 ### Rules that keep the answers equal
 
 - NULL: results follow the rules `Value` uses today.
-- Errors: a row that a filter removed must not raise an error. A batch
-  operator reports the error of the first failing row in row order, with
-  the same text and SQLSTATE as the row model.
+- Errors: a row that a filter removed must not raise an error. When the
+  batch run of a plan ends in any error, the plan runs again under
+  `Volcano`, and the caller gets the row model's answer: its error, or its
+  rows if the row model succeeds (owner decision 10). A batch evaluates
+  rows in another order than the row model, and it reads ahead of a
+  consumer that stops early, so its own error may differ from the row
+  model's (Q-124) or may come from a row the row model never reads. A
+  batch operator must give the row model's rows when no error comes, and
+  an error whenever its row operator gives one.
+- The rerun is valid only if the failed run had no visible effect. The
+  model returns all rows of a plan at its end, so no row leaves before the
+  error. A run that entered a write phase (the write operators mark it
+  before their first write) is not run again: its error is returned as
+  is. The rerun reads through the same engine handle, so it sees the
+  snapshot the failed run saw.
+- A rerun may call `nextval` a second time. The counter then has a gap,
+  never a duplicate, as Postgres allows (owner decision 11).
 - A failing CAST uses the same error cell as today (`take_cast_fault`).
 - Row order: an operator keeps the order of its input, as the row form
   does, so that results without ORDER BY stay equal across models.
@@ -356,7 +370,10 @@ model from the first line of batch code.
    is measured. Spike 2 spent 5% of its time in this operator and 6% of
    its gain came from kept scans.
 7. Sort (rule 6), limit, row number, table function scan, and the batch
-   decoder for scans.
+   decoder for scans. Until this step the input of a LIMIT is built in row
+   form, because a batch reads ahead of the rows a LIMIT takes. The rerun
+   (owner decision 10) makes a batch LIMIT possible: a fault in a row the
+   LIMIT never takes then fails only the batch run, and the rerun answers.
    Done when: the sort property test (stability, float order, NULL order)
    passes, the decoder test compares output with the row decoder on random
    rows, the decoder has a fuzz or proptest target, and the repeated frame
@@ -426,6 +443,14 @@ operator module. Step 1 and step 2 do not overlap.
    type inside a batch. They get no Arrow form now.
 9. The Arrow version is pinned at 60.2.0. A version change is the owner's
    decision.
+
+2026-12-19:
+
+10. (Decision 123.) When a statement run under the batch model ends with
+    any error, it runs again under the row model, and the caller gets what
+    the row model returns: its error, or its rows. Engine semantics win.
+11. (Decision 124.) A rerun may advance a sequence twice (`nextval`). Gaps
+    are acceptable, as in Postgres.
 
 ## Done when
 

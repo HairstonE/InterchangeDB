@@ -7,8 +7,9 @@ description: Coordinated parallel-agent build workflow for this repo. Use whenev
 
 The point of this workflow: the user's wall-clock time is the scarce
 resource, so independent work units run in parallel on cheaper models —
-but the user still reviews and owns every line (CLAUDE.md), so the
-coordinator must stay the single accountable narrator: it specs precisely,
+but the user owns every design decision and the gates are the evidence
+(CLAUDE.md), so the coordinator stays the single accountable narrator: it
+specs precisely,
 verifies independently, and explains everything that landed.
 
 ## Roles
@@ -42,7 +43,7 @@ verifies independently, and explains everything that landed.
    build-running agent explicitly: run cargo FOREGROUND with a generous
    timeout (600000ms) and never end the turn to "wait" for a backgrounded
    build — a turn that ends waiting delivers no report and must be
-   manually resumed (this stalled 3/3 units on 2026-11-09).
+   manually resumed.
    The root mechanism: any command exceeding the 600s foreground ceiling
    is AUTO-BACKGROUNDED by the harness, and the agent then tends to end
    its turn waiting. So spec CHUNKING, not patience: split long work into

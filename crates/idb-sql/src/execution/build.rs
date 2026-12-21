@@ -609,12 +609,18 @@ fn compile_join_predicate(
     predicate: &Predicate,
     subqueries: &[InSubquerySet],
 ) -> Result<TuplePredicate> {
+    check_join_on(predicate)?;
+    Ok(predicate.clone().compile_with_subqueries(subqueries))
+}
+
+/// A join ON the executor can run: no correlated subquery.
+pub(crate) fn check_join_on(predicate: &Predicate) -> Result<()> {
     if contains_correlated(predicate) {
         return Err(Error::SqlParse(
             "a correlated subquery in a join ON is not supported".to_string(),
         ));
     }
-    Ok(predicate.clone().compile_with_subqueries(subqueries))
+    Ok(())
 }
 
 /// Compile a physical plan into a runnable pull-operator tree. Recurses into
@@ -837,12 +843,8 @@ where
                 keys.iter().map(|k| k.clone().compile()).collect()
             };
             if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
-                // The inner reads one base table, never the work table, so a
-                // table kept across the rounds of a recursive step is the
-                // table each round would build. Same inner plan and keys,
-                // same table: the pair names the slot.
-                assert!(residual.is_none() && reads_one_table(inner));
-                let kept = catalog.kept_hash_table(&format!("{inner:?} {inner_keys:?}"));
+                assert!(residual.is_none());
+                let kept = kept_join_table(catalog, inner, inner_keys);
                 let inner_ex = match kept.as_ref().and_then(|k| k.get()) {
                     Some(_) => None,
                     None => Some(build_executor(inner, engine, catalog)?),
@@ -1063,6 +1065,20 @@ where
         }))
     };
     Ok((child, Some((store, key))))
+}
+
+/// Where the semi or anti join over `inner` on `inner_keys` keeps its table
+/// (DB-60), for the row join and the batch join alike. The inner reads one
+/// base table, never the work table, so a table kept across the rounds of a
+/// recursive step is the table each round would build. Same inner plan and
+/// keys, same table: the pair names the slot.
+pub(crate) fn kept_join_table(
+    catalog: &dyn TableSource,
+    inner: &PhysOp,
+    inner_keys: &[Expression],
+) -> Option<KeptHashTable> {
+    assert!(reads_one_table(inner));
+    catalog.kept_hash_table(&format!("{inner:?} {inner_keys:?}"))
 }
 
 /// Whether `plan` reads one base table: a scan or a key lookup, under

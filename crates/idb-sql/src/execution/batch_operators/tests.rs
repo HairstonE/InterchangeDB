@@ -98,10 +98,10 @@ impl Input {
     }
 }
 
-struct RowSource {
-    rows: std::vec::IntoIter<Tuple>,
-    fails: bool,
-    schema: Schema,
+pub(crate) struct RowSource {
+    pub(crate) rows: std::vec::IntoIter<Tuple>,
+    pub(crate) fails: bool,
+    pub(crate) schema: Schema,
 }
 
 impl Executor for RowSource {
@@ -118,10 +118,10 @@ impl Executor for RowSource {
     }
 }
 
-struct BatchSource {
-    batches: std::vec::IntoIter<Vec<Tuple>>,
-    fails: bool,
-    schema: Schema,
+pub(crate) struct BatchSource {
+    pub(crate) batches: std::vec::IntoIter<Vec<Tuple>>,
+    pub(crate) fails: bool,
+    pub(crate) schema: Schema,
 }
 
 impl BatchOperator for BatchSource {
@@ -269,9 +269,9 @@ where
 
 /// What one form gave: its rows (exact bytes) and whether it failed (an
 /// `Err` that ended it, or a fault it left in the cell).
-type Outcome = (Vec<u8>, bool);
+pub(crate) type Outcome = (Vec<u8>, bool);
 
-fn drain_rows(mut op: Box<dyn Executor>) -> Outcome {
+pub(crate) fn drain_rows(mut op: Box<dyn Executor>) -> Outcome {
     clear_cast_fault();
     let mut rows = Vec::new();
     let end = loop {
@@ -285,7 +285,7 @@ fn drain_rows(mut op: Box<dyn Executor>) -> Outcome {
     (bincode::serialize(&rows).unwrap(), failed)
 }
 
-fn drain_batches(mut op: Box<dyn BatchOperator>) -> Outcome {
+pub(crate) fn drain_batches(op: &mut dyn BatchOperator) -> Outcome {
     clear_cast_fault();
     let mut rows = Vec::new();
     let end = loop {
@@ -306,11 +306,11 @@ fn drain_batches(mut op: Box<dyn BatchOperator>) -> Outcome {
 /// The contract: both forms build or both fail to; they fail together, and
 /// give the same rows when they do not.
 fn check(op: &Op, input: &Input) -> std::result::Result<(), TestCaseError> {
-    let Ok((row, batch)) = build(op, input) else {
+    let Ok((row, mut batch)) = build(op, input) else {
         return Ok(());
     };
     prop_assert_eq!(row.schema().columns.len(), batch.schema().columns.len());
-    let (expected, got) = (drain_rows(row), drain_batches(batch));
+    let (expected, got) = (drain_rows(row), drain_batches(&mut *batch));
     prop_assert_eq!(got.1, expected.1, "failure of {:?}", op);
     prop_assert!(expected.1 || got.0 == expected.0, "rows of {:?}", op);
     Ok(())

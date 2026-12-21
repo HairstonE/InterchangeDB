@@ -20,12 +20,16 @@ use arrow_array::{
 
 use crate::catalog::Schema;
 use crate::common::Result;
+use crate::execution::batch_join::BatchHashJoin;
 use crate::execution::batch_operators::{
     BatchCompute, BatchDerivedScan, BatchFilter, BatchProjection, BatchUnionAll,
 };
-use crate::execution::build::{build_operator, derived_child, Form, TableSource};
+use crate::execution::build::{
+    build_operator, check_join_on, derived_child, kept_join_table, Form, TableSource,
+};
 use crate::execution::{Executor, Tuple};
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
+use crate::sql::ir::logical::JoinKind;
 use crate::sql::ir::physical::PhysOp;
 use crate::storage::StorageEngine;
 use crate::types::{Float8, Value};
@@ -364,6 +368,38 @@ where
                 schema.clone(),
                 child,
                 shared,
+            ))
+        }
+        PhysOp::HashJoin {
+            outer,
+            inner,
+            outer_keys,
+            inner_keys,
+            kind,
+            residual,
+        } => {
+            let outer = input(outer)?;
+            if let Some(on) = residual {
+                check_join_on(on)?;
+            }
+            // A semi or anti join's table may be kept from an earlier round
+            // of a recursive step (DB-60); then its inner is never built.
+            let kept = matches!(kind, JoinKind::Semi | JoinKind::Anti)
+                .then(|| kept_join_table(catalog, inner, inner_keys))
+                .flatten();
+            let inner_built = match kept.as_ref().and_then(|k| k.get()) {
+                Some(_) => None,
+                None => Some(input(inner)?),
+            };
+            Box::new(BatchHashJoin::new(
+                outer,
+                inner_built,
+                outer_keys.clone(),
+                inner_keys.clone(),
+                *kind,
+                residual.clone(),
+                subqueries,
+                kept,
             ))
         }
         _ => {

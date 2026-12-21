@@ -70,7 +70,7 @@ impl BatchOperator for BatchFilter {
 }
 
 /// The rows a predicate's values pass: TRUE only, as `Predicate::compile`.
-fn passing(truth: &Column) -> BooleanArray {
+pub(crate) fn passing(truth: &Column) -> BooleanArray {
     let Column::Arrow(array) = truth else {
         unreachable!("a predicate's values are booleans or NULL, which have an Arrow form")
     };
@@ -89,7 +89,7 @@ fn passing(truth: &Column) -> BooleanArray {
 }
 
 /// The rows of `batch` that `keep` (no NULLs) marks, `count` of them, in order.
-fn select(batch: &Batch, keep: &BooleanArray, count: usize) -> Batch {
+pub(crate) fn select(batch: &Batch, keep: &BooleanArray, count: usize) -> Batch {
     assert!(keep.null_count() == 0 && keep.true_count() == count);
     let filter = FilterBuilder::new(keep).build();
     let columns = batch
@@ -336,4 +336,4 @@ impl BatchOperator for BatchDerivedScan {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

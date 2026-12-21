@@ -353,6 +353,13 @@ model from the first line of batch code.
    pass under `Batch`, a property test compares the join output with the
    row join on random inputs with NULL keys, and the repeated frame is
    measured. Spike 2 spent 16% of its time here.
+   As built (DB-85): `BatchHashJoin` in `execution/batch_join.rs`. It
+   uses the row join's key encoding (`normalized_key`) and its table type,
+   so the kept table of a recursive step serves both forms. The build side
+   holds rows, as in the row join. The join evaluates every key part of a
+   batch, where the row join stops at a row's first NULL part. A failing
+   key part after a NULL part then fails only the batch run, and the rerun
+   (decision 10) gives the row join's answer.
 5. Hash aggregate with typed state for COUNT, SUM, AVG, MIN, MAX, and
    `string_agg`. The state update runs on columns and not per row. Rule 2
    applies to SUM.

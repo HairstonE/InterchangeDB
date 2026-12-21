@@ -632,15 +632,22 @@ impl HashJoin {
 /// `None` at the first NULL part: the row matches nothing, and the later
 /// parts are not evaluated (as in Postgres).
 fn join_key(keys: &[KeyFn], row: &Tuple) -> Option<Vec<Value>> {
-    let mut key = Vec::with_capacity(keys.len());
-    for part in keys {
-        let value = part(row);
+    let key = normalized_key(keys.iter().map(|part| part(row)))?;
+    assert_eq!(key.len(), keys.len());
+    Some(key)
+}
+
+/// The hash key of the key part values `parts`, read in order: `None` at
+/// the first NULL, so a lazy iterator evaluates no later part. The one key
+/// encoding of the row join and the batch join (`batch_join`).
+pub(crate) fn normalized_key(parts: impl Iterator<Item = Value>) -> Option<Vec<Value>> {
+    let mut key = Vec::with_capacity(parts.size_hint().0);
+    for value in parts {
         if matches!(value, Value::Null) {
             return None;
         }
         key.push(value.join_key_normalized());
     }
-    assert_eq!(key.len(), keys.len());
     Some(key)
 }
 
@@ -1067,7 +1074,7 @@ impl JoinStrategy for MergeJoin {
 /// have a column of the same name. `right_nullable` forces every right
 /// column nullable — a LEFT OUTER join can NULL-pad them (H3b, R1) even
 /// when the base column is `NOT NULL`.
-fn concat_schemas(outer: &Schema, inner: &Schema, right_nullable: bool) -> Schema {
+pub(crate) fn concat_schemas(outer: &Schema, inner: &Schema, right_nullable: bool) -> Schema {
     let mut columns: Vec<ColumnDef> = Vec::with_capacity(outer.columns.len() + inner.columns.len());
     columns.extend_from_slice(&outer.columns);
     for col in &inner.columns {

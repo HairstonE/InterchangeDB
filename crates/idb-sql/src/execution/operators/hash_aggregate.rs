@@ -142,7 +142,7 @@ impl AggregateFn {
 
     /// The expressions evaluated per row besides `arg`: for `string_agg`
     /// the delimiter, then the ORDER BY keys; none for the others.
-    fn extra_args(&self) -> Vec<&Expression> {
+    pub(crate) fn extra_args(&self) -> Vec<&Expression> {
         match self {
             AggregateFn::StringAgg {
                 delimiter,
@@ -415,20 +415,7 @@ impl HashAggregate {
         group_by: Vec<usize>,
         aggregates: Vec<AggregateFn>,
     ) -> Result<Self> {
-        if aggregates.is_empty() {
-            return Err(Error::SqlParse(
-                "HashAggregate requires at least one aggregate".into(),
-            ));
-        }
-        // Planner/binder guarantee in-range group columns; a violation
-        // here is a coordinate-remap bug, not user error.
-        let input_width = child.schema().columns.len();
-        assert!(group_by.iter().all(|&c| c < input_width));
-        let schema = Arc::new(build_aggregate_schema(
-            child.schema(),
-            &group_by,
-            &aggregates,
-        )?);
+        let schema = Arc::new(aggregate_schema(child.schema(), &group_by, &aggregates)?);
         let args = AggArgs::new(&aggregates);
         Ok(Self {
             schema,
@@ -548,6 +535,25 @@ impl Executor for HashAggregate {
         out.push_str(&self.child.explain(indent + 1));
         out
     }
+}
+
+/// The output schema of an aggregate operator over `input`, after the checks
+/// every form of the operator makes (the row and the batch form).
+pub(crate) fn aggregate_schema(
+    input: &Schema,
+    group_by: &[usize],
+    aggregates: &[AggregateFn],
+) -> Result<Schema> {
+    if aggregates.is_empty() {
+        return Err(Error::SqlParse(
+            "HashAggregate requires at least one aggregate".into(),
+        ));
+    }
+    // Planner/binder guarantee in-range group columns; a violation
+    // here is a coordinate-remap bug, not user error.
+    let input_width = input.columns.len();
+    assert!(group_by.iter().all(|&c| c < input_width));
+    build_aggregate_schema(input, group_by, aggregates)
 }
 
 /// Output schema: group-key columns (cloned from the input schema, in
@@ -862,7 +868,7 @@ pub(crate) fn finalize_state(agg: &AggregateFn, state: AggState) -> Result<Value
 
 /// `acc + v` or a `NumericOverflow` error naming the aggregate — silent
 /// wrapping would return a confidently wrong number (E13).
-fn checked_sum(acc: i64, v: i64, agg_name: &str) -> Result<i64> {
+pub(crate) fn checked_sum(acc: i64, v: i64, agg_name: &str) -> Result<i64> {
     acc.checked_add(v).ok_or_else(|| {
         crate::common::Error::NumericOverflow(format!("{}: {} + {} exceeds i64", agg_name, acc, v))
     })
@@ -873,7 +879,7 @@ fn checked_sum(acc: i64, v: i64, agg_name: &str) -> Result<i64> {
 /// before reaching here, so an incomparable pair means mixed-type data
 /// in one aggregated column — an upstream constraint bug. Crash in dev;
 /// keep the current accumulator in release rather than mis-pick silently.
-fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+pub(crate) fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     match a.compare_sql(b) {
         Some(ord) => ord,
         None => {

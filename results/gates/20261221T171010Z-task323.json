@@ -1,0 +1,208 @@
+{
+  "task": 323,
+  "message": "DB-86: batch hash aggregate",
+  "parent": "5dd6316cb570450c02819b575bf0782efe330aed",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/proptest-regressions/execution/batch_aggregate/tests.txt",
+    "crates/idb-sql/src/execution/batch.rs",
+    "crates/idb-sql/src/execution/batch_aggregate.rs",
+    "crates/idb-sql/src/execution/batch_aggregate/tests.rs",
+    "crates/idb-sql/src/execution/mod.rs",
+    "crates/idb-sql/src/execution/operators/hash_aggregate.rs",
+    "docs/plan-batch-executor.md"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 39.9,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 4.4,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 51.0,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 900.6,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1215.0,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 70.7,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 2282.5,
+  "started_at": "2026-12-21T17:10:10Z",
+  "finished_at": "2026-12-21T17:48:13Z",
+  "diff_stat": {
+    "files": 7,
+    "insertions": 756,
+    "deletions": 18
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-21T15:09:41+00:00",
+      "to": "2026-12-21T17:48:13+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 150,
+          "output": 42935,
+          "cache_write_5m": 0,
+          "cache_write_1h": 213651,
+          "cache_read": 10593590,
+          "responses": 54,
+          "usd": 7.255734
+        },
+        "claude-sonnet-5-5": {
+          "input": 280,
+          "output": 71896,
+          "cache_write_5m": 410263,
+          "cache_write_1h": 0,
+          "cache_read": 15840822,
+          "responses": 136,
+          "usd": 3.3292597
+        },
+        "claude-opus-5-5": {
+          "input": 124,
+          "output": 19387,
+          "cache_write_5m": 1093248,
+          "cache_write_1h": 0,
+          "cache_read": 4359900,
+          "responses": 52,
+          "usd": 6.726456
+        }
+      },
+      "usd": 17.3114497
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 14,
+          "output": 2015,
+          "cache_write_5m": 246740,
+          "cache_write_1h": 0,
+          "cache_read": 1439462,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 1.5619484
+        }
+      },
+      "usd": 1.5619484,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 18.8733981,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/execution/batch_aggregate.rs",
+        "line": 154,
+        "summary": "The batch form updates one aggregate at a time over the whole batch, and it builds every group id of a batch before updating any state. So when a query has more than one possible error (an overflow in one aggregate, a type error in another, the group limit), the batch form can report a different error first than the row form, which folds row by row.",
+        "failure_scenario": "SELECT SUM(a), SUM(b): row 1 overflows b and row 2 overflows a. The row form reports the error for b first. The batch form reports the error for a first, because it adds up column a before column b. Per decision 123, a batch run that ends in an error runs again under Volcano, so the client gets the row form's error and no wrong answer reaches it. This is recorded only so it is visible if that rerun rule ever changes."
+      }
+    ],
+    "droid_file": "results/droid/20261221T171011Z-task323-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 2.3021684000000002,
+    "input_tokens": 14,
+    "output_tokens": 2015
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      323
+    ],
+    "tested_tree": "3d9cac07bcff491a559f6634a0072d1b3b8f3d7b",
+    "position": 1
+  }
+}

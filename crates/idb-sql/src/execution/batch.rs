@@ -20,12 +20,14 @@ use arrow_array::{
 
 use crate::catalog::Schema;
 use crate::common::Result;
+use crate::execution::batch_aggregate::BatchHashAggregate;
 use crate::execution::batch_join::BatchHashJoin;
 use crate::execution::batch_operators::{
     BatchCompute, BatchDerivedScan, BatchFilter, BatchProjection, BatchUnionAll,
 };
 use crate::execution::build::{
-    build_operator, check_join_on, derived_child, kept_join_table, Form, TableSource,
+    build_operator, check_join_on, derived_child, kept_join_table, translate_aggregate_spec, Form,
+    TableSource,
 };
 use crate::execution::{Executor, Tuple};
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
@@ -370,6 +372,19 @@ where
                 shared,
             ))
         }
+        PhysOp::HashAggregate {
+            input: child,
+            group_by,
+            aggregates,
+        } => Box::new(BatchHashAggregate::new(
+            input(child)?,
+            group_by.clone(),
+            aggregates
+                .iter()
+                .cloned()
+                .map(translate_aggregate_spec)
+                .collect(),
+        )?),
         PhysOp::HashJoin {
             outer,
             inner,

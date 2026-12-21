@@ -367,6 +367,17 @@ model from the first line of batch code.
    property test compares group results with the row aggregate, the
    `MAX_GROUP_COUNT` bound has a test, and the repeated frame is measured.
    Spike 2 spent 26% of its time here.
+   As built (DB-86): `BatchHashAggregate` in `execution/batch_aggregate.rs`.
+   It keeps the row aggregate's groups (a map on the key values) and its
+   state type `AggState`, whose variants are typed, so results, NULL rules
+   and the group bound are the row form's. Arguments are evaluated once per
+   batch. COUNT(*), COUNT, and SUM, AVG, MIN and MAX of integers update the
+   state from the Arrow arrays. The other forms (float and text MIN and MAX,
+   Decimal SUM and AVG, COUNT DISTINCT, `bool_and`, `bool_or`, and
+   `string_agg`) use the row update value by value. Integer sums add in row
+   order with the checked add (rule 2). Groups with keys that compare equal
+   but differ (Int32 5 and Int64 5) keep the order they first appeared in.
+   The row form gives them in random hash order.
 6. Recursive union with the step built once and reset, and base scans kept
    between rounds. The kept-scan part is also a task for the row models,
    because it is not a batch feature. It lands first for the row models if

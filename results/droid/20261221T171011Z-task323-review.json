@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-21T17:10:11Z",
+  "finished_at": "2026-12-21T17:10:50Z",
+  "model": "claude-opus-5-5",
+  "task": 323,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 35011,
+    "stop_reason": "end_turn",
+    "session_id": "bffef4ea-5fcf-4203-9480-77af295f375a",
+    "total_cost_usd": 2.3021684000000002,
+    "usage": {
+      "input_tokens": 14,
+      "cache_creation_input_tokens": 246740,
+      "cache_read_input_tokens": 1439462,
+      "output_tokens": 2015,
+      "output_tokens_details": {
+        "thinking_tokens": 904
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 246740,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 343,
+          "cache_read_input_tokens": 247368,
+          "cache_creation_input_tokens": 2682,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 2682
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 14,
+        "outputTokens": 2015,
+        "cacheReadInputTokens": 1439462,
+        "cacheCreationInputTokens": 246740,
+        "webSearchRequests": 0,
+        "costUSD": 2.3021684000000002,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 904,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 246740,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 7,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"note\", \"file\": \"crates/idb-sql/src/execution/batch_aggregate.rs\", \"line\": 154, \"summary\": \"The batch form updates one aggregate at a time over the whole batch, and it builds every group id of a batch before updating any state. So when a query has more than one possible error (an overflow in one aggregate, a type error in another, the group limit), the batch form can report a different error first than the row form, which folds row by row.\", \"failure_scenario\": \"SELECT SUM(a), SUM(b): row 1 overflows b and row 2 overflows a. The row form reports the error for b first. The batch form reports the error for a first, because it adds up column a before column b. Per decision 123, a batch run that ends in an error runs again under Volcano, so the client gets the row form's error and no wrong answer reaches it. This is recorded only so it is visible if that rerun rule ever changes.\"}]}",
+    "ttft_ms": 6679,
+    "type": "result",
+    "duration_ms": 36177,
+    "uuid": "f47d04f4-b8de-4929-9a6a-defc878c2289",
+    "ttft_stream_ms": 5820,
+    "time_to_request_ms": 991,
+    "first_content_frame_ms": 5821,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

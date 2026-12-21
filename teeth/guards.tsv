@@ -11,32 +11,32 @@ Q-48	cargo test --features shuttle --test it shuttle_q48_flush_without_pin_pct -
 Q-51	cargo test --features shuttle --test it shuttle_q51_evict_vs_latch_holder_pct -j 2	400
 Q-49	cargo test --test it failed_flush_in_eviction_leaves_no_pin_and_loses_no_write -j 2	400
 Q-50	cargo test --features shuttle --test it bpm_delete_shuttle -j 2	400
-Q-54	cargo test --release --test it q54_ -j 2	600
-Q-55	cargo test --release --test it torn_tail -j 2	600
-Q-53	cargo test --release --test it q53_ -j 2	600
+Q-54	cargo test --test it q54_ -j 2	600
+Q-55	cargo test --test it torn_tail -j 2	600
+Q-53	cargo test --test it q53_ -j 2	600
 Q-66	cargo test --release --test it q66_ -j 2	600
 Q-76	cargo test --test it q76_ -j 2	600
-Q-69	cargo test --release --test it q69_directory_sync_runs_after_rename -j 2	600
-Q-69b	cargo test --release --test it q69_reopen_refuses -j 2	600
+Q-69	cargo test --test it q69_directory_sync_runs_after_rename -j 2	600
+Q-69b	cargo test --test it q69_reopen_refuses -j 2	600
 Q-69c	cargo test --release -p idb-storage --lib nested_swap_is_corruption -j 2	600
-Q-69d	cargo test --release --test it q69_failed_manifest_open_sync -j 2	600
-Q-69e	cargo test --release --test it q69_failed_manifest_open_sync -j 2	600
-Q-69f	cargo test --release --test it q69_failed_manifest_open_sync -j 2	600
+Q-69d	cargo test --test it q69_failed_manifest_open_sync -j 2	600
+Q-69e	cargo test --test it q69_failed_manifest_open_sync -j 2	600
+Q-69f	cargo test --test it q69_failed_manifest_open_sync -j 2	600
 Q-69g	cargo test --release -p idb-storage --lib lines_outside_the_grammar -j 2	600
-Q-69h	cargo test --release --test it q69_compaction_keeps_its_inputs -j 2	600
-Q-69i	cargo test --release --test it q69_failed_compaction_after_a_flush -j 2	600
-Q-69j	cargo test --release --test it q69_failed_output_reader_open -j 2	600
-Q-69k	cargo test --release --test it q69_failed_flush_reader_open -j 2	600
-Q-63	cargo test --release --test it q63_ -j 2	600
-Q-70	cargo test --release --test it q70_every_key_reads -j 2	600
-Q-70b	cargo test --release --test it q70_open_refuses_a -j 2	600
-Q-70c	cargo test --release --test it q70_open_refuses -j 2	600
-Q-70d	cargo test --release --test it q70_overlapping_compaction -j 2	600
-Q-70e	cargo test --release --test it q70_compaction_output -j 2	600
-T-4	cargo test --release --features shuttle --test it txn_checkpoint_shuttle -j 2	900
-T-4b	cargo test --release --features shuttle --test it txn_checkpoint_shuttle -j 2	900
-Q-74	cargo test --release --test it q74_ -j 2	600
-Q-74b	cargo test --release --test it q74_swapped_records -j 2	600
-Q-74c	cargo test --release --test it q74_damaged_record_before_sync -j 2	600
-Q-74d	cargo test --release --test it q74_foreign_file -j 2	600
-Q-56	cargo test --release --test it q56_table_survives_a_process_abort -j 2	600
+Q-69h	cargo test --test it q69_compaction_keeps_its_inputs -j 2	600
+Q-69i	cargo test --test it q69_failed_compaction_after_a_flush -j 2	600
+Q-69j	cargo test --test it q69_failed_output_reader_open -j 2	600
+Q-69k	cargo test --test it q69_failed_flush_reader_open -j 2	600
+Q-63	cargo test --test it q63_ -j 2	600
+Q-70	cargo test --test it q70_every_key_reads -j 2	600
+Q-70b	cargo test --test it q70_open_refuses_a -j 2	600
+Q-70c	cargo test --test it q70_open_refuses -j 2	600
+Q-70d	cargo test --test it q70_overlapping_compaction -j 2	600
+Q-70e	cargo test --test it q70_compaction_output -j 2	600
+T-4	cargo test --features shuttle --test it txn_checkpoint_shuttle -j 2	900
+T-4b	cargo test --features shuttle --test it txn_checkpoint_shuttle -j 2	900
+Q-74	cargo test --test it q74_ -j 2	600
+Q-74b	cargo test --test it q74_swapped_records -j 2	600
+Q-74c	cargo test --test it q74_damaged_record_before_sync -j 2	600
+Q-74d	cargo test --test it q74_foreign_file -j 2	600
+Q-56	cargo test --test it q56_table_survives_a_process_abort -j 2	600

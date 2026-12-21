@@ -1,0 +1,172 @@
+{
+  "task": 322,
+  "message": "F-29: 25 planted bug guards run in the debug profile",
+  "parent": "576fc546d24871f495a97a5f86431b9dfaf16061",
+  "tier": "code",
+  "changed_paths": [
+    "teeth/guards.tsv"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 19.6,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.2,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 32.6,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 1143.4,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1213.2,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 1167.8,
+      "command": "teeth/run.sh Q-54; teeth/run.sh Q-55; teeth/run.sh Q-53; teeth/run.sh Q-69; teeth/run.sh Q-69b; teeth/run.sh Q-69d; teeth/run.sh Q-69e; teeth/run.sh Q-69f; teeth/run.sh Q-69h; teeth/run.sh Q-69i; teeth/run.sh Q-69j; teeth/run.sh Q-69k; teeth/run.sh Q-63; teeth/run.sh Q-70; teeth/run.sh Q-70b; teeth/run.sh Q-70c; teeth/run.sh Q-70d; teeth/run.sh Q-70e; teeth/run.sh T-4; teeth/run.sh T-4b; teeth/run.sh Q-74; teeth/run.sh Q-74b; teeth/run.sh Q-74c; teeth/run.sh Q-74d; teeth/run.sh Q-56"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    }
+  ],
+  "seconds_total": 3578.8,
+  "started_at": "2026-12-21T13:07:14Z",
+  "finished_at": "2026-12-21T14:06:53Z",
+  "diff_stat": {
+    "files": 1,
+    "insertions": 25,
+    "deletions": 25
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-21T06:30:48+00:00",
+      "to": "2026-12-21T14:06:53+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 156,
+          "output": 37509,
+          "cache_write_5m": 0,
+          "cache_write_1h": 226562,
+          "cache_read": 9476815,
+          "responses": 63,
+          "usd": 7.021963
+        },
+        "claude-opus-5-5": {
+          "input": 288,
+          "output": 108420,
+          "cache_write_5m": 5963101,
+          "cache_write_1h": 0,
+          "cache_read": 25936551,
+          "responses": 143,
+          "usd": 37.172367200000004
+        },
+        "claude-sonnet-5-5": {
+          "input": 108,
+          "output": 11351,
+          "cache_write_5m": 74139,
+          "cache_write_1h": 0,
+          "cache_read": 3120513,
+          "responses": 53,
+          "usd": 0.6111248
+        }
+      },
+      "usd": 44.805455
+    },
+    "droid": {
+      "runs": 4,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 46,
+          "output": 8257,
+          "cache_write_5m": 65019,
+          "cache_write_1h": 0,
+          "cache_read": 297870,
+          "runs": 4,
+          "factory_credits": 0,
+          "usd": 0.549993
+        }
+      },
+      "usd": 0.549993,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 45.355448,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [],
+    "droid_file": "results/droid/20261221T130715Z-task322-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.16627260000000002,
+    "input_tokens": 8,
+    "output_tokens": 962
+  },
+  "perf": null,
+  "batch": {
+    "tasks": [
+      322
+    ],
+    "tested_tree": "94aae6085349fd29baf5ab7b8caabd2350c6346f",
+    "position": 1
+  }
+}

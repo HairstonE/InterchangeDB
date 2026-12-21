@@ -62,7 +62,7 @@ impl BTreeEngine {
     }
 
     /// Reopen an existing B-tree by reading its header page from disk.
-    /// Falls back to creating fresh if page 0 doesn't look like a valid header.
+    /// Writes a fresh header to page 0 if page 0 was never written.
     fn open_existing(
         bpm: BufferPoolManager,
         leaf_max_size: u16,
@@ -82,19 +82,26 @@ impl BTreeEngine {
             }
         };
 
-        if has_content {
-            Ok(Self {
-                bpm,
-                header_page_id,
-                leaf_max_size,
-                internal_max_size,
-                max_tombstones: 0,
-                key_count: AtomicU64::new(0),
-                data_size: AtomicU64::new(0),
-            })
-        } else {
-            Self::build(bpm, leaf_max_size, internal_max_size, 0)
+        if !has_content {
+            // Q-125: page 0 was allocated (the file disk manager writes zeros
+            // at allocation) but never flushed, so no checkpoint ran and the
+            // log still holds every write. Start an empty tree with its
+            // header on page 0, where the next open looks for it. A header
+            // on a new page (the old `build` fallback) was flushed by the
+            // next checkpoint, which then truncated the log, and the open
+            // after that found page 0 empty again: the data was lost.
+            let mut header_guard = bpm.fetch_page_write(header_page_id)?;
+            BTreeHeaderPage::new().encode(header_guard.as_mut_slice());
         }
+        Ok(Self {
+            bpm,
+            header_page_id,
+            leaf_max_size,
+            internal_max_size,
+            max_tombstones: 0,
+            key_count: AtomicU64::new(0),
+            data_size: AtomicU64::new(0),
+        })
     }
 
     /// Create a new B-tree engine with explicit node sizes.

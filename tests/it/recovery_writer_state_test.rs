@@ -220,14 +220,7 @@ fn run_cell<E: OnDisk>(config: &str, policy: &Arc<dyn IsolationPolicy>, cell: Ce
     let reopened = open::<E>(image.path(), policy);
     assert_reads(&reopened, cell.want(), &format!("{at}, after reopen"));
 
-    // NOTE: a B+Tree file whose header page was never written (no checkpoint
-    // before the kill) reopens as a new tree with its header at another page;
-    // the next reopen reads page 0 again and finds an empty tree, so even a
-    // committed value is lost after the second kill. That is a separate bug
-    // from Q-123 (it needs no writer at all), reported and not fixed here;
-    // until it is fixed, those B+Tree cells stop after the first reopen.
-    let btree_header_bug = reopened.engine_name() == "btree" && cell.checkpoint == Checkpoint::None;
-    if cell.end == End::Running && !btree_header_bug {
+    if cell.end == End::Running {
         reopened.checkpoint().unwrap();
         assert_reads(&reopened, cell.want(), &format!("{at}, second checkpoint"));
         let second_image = kill(image.path());

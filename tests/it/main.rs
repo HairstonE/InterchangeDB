@@ -40,6 +40,7 @@ mod btree_insert_test;
 mod btree_iter_bounds_test;
 mod btree_large_scan_test;
 mod btree_overwrite_growth_test;
+mod btree_reopen_test;
 mod btree_scan_test;
 mod btree_tombstone_test;
 mod buffer_pool_integration;

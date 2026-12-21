@@ -10,7 +10,7 @@
 //! Bug 2 (the watermark sampled in the wrong order) needs a thread schedule;
 //! its regression test is the shuttle model in `gc_registry_shuttle.rs`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use proptest::prelude::*;
@@ -152,20 +152,37 @@ fn auto_commit_scan_scenario<E: StorageEngine>(
 // Path 4: property test against a full-history model.
 // ---------------------------------------------------------------------------
 
+/// One write of a transaction: the key, the value or `None` for a delete,
+/// and the number of checkpoints before the write (DB-82: a tombstone may go
+/// once a checkpoint follows its write).
+type Version = (Vec<u8>, Write, u64);
+
+/// One stored write in the model: (commit number, value or `None` for a
+/// delete, checkpoints before the write, removed by a prune).
+type ModelVersion = (u64, Write, u64, bool);
+
 /// The oracle: every committed write of every key, in commit order, plus the
 /// open transactions. A snapshot is a commit count; it reads, per key, the
 /// last write committed at or before that count.
 #[derive(Default)]
 struct Model {
-    /// key -> (commit number, value or `None` for a delete), ascending.
-    history: BTreeMap<Vec<u8>, Vec<(u64, Write)>>,
+    /// key -> (commit number, value or `None` for a delete, checkpoints
+    /// before the write, removed by a prune), ascending. A transaction that
+    /// wrote a key twice left two versions with one commit number; the later
+    /// one is read.
+    history: BTreeMap<Vec<u8>, Vec<ModelVersion>>,
     commits: u64,
+    /// DB-82: checkpoints so far.
+    checkpoints: u64,
+    /// DB-82: per key, the tombstones of aborted deletes still stored, as
+    /// the checkpoint count before each delete.
+    aborted_tombstones: BTreeMap<Vec<u8>, Vec<u64>>,
 }
 
 impl Model {
     fn read_at(&self, key: &[u8], snapshot: u64) -> Option<Vec<u8>> {
         let versions = self.history.get(key)?;
-        let (_, value) = versions.iter().rev().find(|(n, _)| *n <= snapshot)?;
+        let (_, value, _, _) = versions.iter().rev().find(|(n, _, _, _)| *n <= snapshot)?;
         value.clone()
     }
 
@@ -184,43 +201,105 @@ impl Model {
             .collect()
     }
 
-    /// DB-74 step 3: how many committed values of `key` the interval prune
-    /// keeps when the snapshots `held` (commit counts) are live and nothing
-    /// commits during the prune: the version each held snapshot reads, and
-    /// the newest. Deletes count as tombstones, which stay, so they are not
-    /// values.
-    fn kept_values(&self, key: &[u8], held: &[u64]) -> usize {
-        let Some(versions) = self.history.get(key) else {
-            return 0;
+    /// DB-74 step 3: a prune of `key` while the snapshots `held` (commit
+    /// counts) are live and nothing commits. It removes every version no held
+    /// snapshot reads, except the newest. DB-82: tombstones too, and the
+    /// model keeps what each prune removed, because a tombstone removal
+    /// depends on the snapshots of its time: a tombstone no snapshot needs
+    /// goes once a checkpoint follows its write and every older version is
+    /// gone; a newest tombstone goes once no held snapshot began before its
+    /// commit (a snapshot that reads it reads "deleted" with it and nothing
+    /// without it). The tombstones of aborted deletes written before the
+    /// last checkpoint go.
+    fn prune(&mut self, key: &[u8], held: &[u64]) {
+        let checkpoints = self.checkpoints;
+        if let Some(tombstones) = self.aborted_tombstones.get_mut(key) {
+            tombstones.retain(|written| *written >= checkpoints);
+        }
+        let Some(versions) = self.history.get_mut(key) else {
+            return;
         };
-        let mut kept: BTreeSet<usize> = BTreeSet::from([versions.len() - 1]);
+        let newest = versions.len() - 1;
+        let mut needed = vec![false; versions.len()];
         for snapshot in held {
-            if let Some(index) = versions.iter().rposition(|(n, _)| n <= snapshot) {
-                kept.insert(index);
+            if let Some(index) = versions.iter().rposition(|(n, _, _, _)| n <= snapshot) {
+                needed[index] = true;
             }
         }
-        kept.into_iter()
-            .filter(|index| versions[*index].1.is_some())
-            .count()
+        let (newest_commit, newest_write, _, _) = &versions[newest];
+        needed[newest] =
+            newest_write.is_some() || held.iter().any(|snapshot| snapshot < newest_commit);
+        let mut older_all_removed = true;
+        for ((_, write, written, removed), needed) in versions.iter_mut().zip(needed) {
+            let below_checkpoint = *written < checkpoints;
+            *removed |= !needed && (write.is_some() || (below_checkpoint && older_all_removed));
+            older_all_removed &= *removed;
+        }
     }
 
-    fn commit(&mut self, writes: BTreeMap<Vec<u8>, Write>) {
+    /// A `gc`: a prune of every key.
+    fn prune_all(&mut self, held: &[u64]) {
+        let keys: Vec<Vec<u8>> = self
+            .history
+            .keys()
+            .chain(self.aborted_tombstones.keys())
+            .cloned()
+            .collect();
+        for key in keys {
+            self.prune(&key, held);
+        }
+    }
+
+    /// The versions of `key` stored now, aborted tombstones included.
+    fn kept_versions(&self, key: &[u8]) -> usize {
+        let aborted = self.aborted_tombstones.get(key).map_or(0, Vec::len);
+        let committed = self.history.get(key).map_or(0, |versions| {
+            versions
+                .iter()
+                .filter(|(_, _, _, removed)| !removed)
+                .count()
+        });
+        aborted + committed
+    }
+
+    fn commit(&mut self, versions: Vec<Version>) {
         self.commits += 1;
-        for (key, value) in writes {
+        for (key, value, checkpoints) in versions {
             self.history
                 .entry(key)
                 .or_default()
-                .push((self.commits, value));
+                .push((self.commits, value, checkpoints, false));
+        }
+    }
+
+    /// DB-82: an aborted transaction's deletes leave tombstones.
+    fn abort(&mut self, versions: Vec<Version>) {
+        for (key, value, checkpoints) in versions {
+            if value.is_none() {
+                self.aborted_tombstones
+                    .entry(key)
+                    .or_default()
+                    .push(checkpoints);
+            }
         }
     }
 }
 
+/// The writer of a stored version, value or tombstone.
+fn version_writer(encoded_value: &[u8]) -> TxnId {
+    match decode_mvcc_value(encoded_value).unwrap() {
+        MvccValue::Value { txn_id, .. } | MvccValue::Tombstone { txn_id } => txn_id,
+    }
+}
+
 /// One open transaction: its id, its snapshot (commit count at begin), its
-/// writes (which also are the keys it holds X-locks on).
+/// writes (which also are the keys it holds X-locks on), and DB-82 every
+/// version it wrote, in order.
 struct Open {
     txn: TxnId,
     begin: u64,
     writes: BTreeMap<Vec<u8>, Write>,
+    versions: Vec<Version>,
 }
 
 struct Run<'a, E: StorageEngine> {
@@ -232,6 +311,8 @@ struct Run<'a, E: StorageEngine> {
     mid_scan_writes: u64,
     /// DB-78: the commit-time prune is on.
     commit_prune: bool,
+    /// DB-82: the snapshot of a scan in progress (a commit count).
+    scan_snapshot: Option<u64>,
 }
 
 impl<E: StorageEngine> Run<'_, E> {
@@ -241,6 +322,23 @@ impl<E: StorageEngine> Run<'_, E> {
         match &self.slots[slot] {
             Some(open) if self.snapshot_isolation => open.begin,
             _ => self.model.commits,
+        }
+    }
+
+    /// DB-82: the live snapshots, as commit counts: the open slots and a
+    /// running scan.
+    fn held(&self) -> Vec<u64> {
+        let slots = self.slots.iter().flatten().map(|open| open.begin);
+        slots.chain(self.scan_snapshot).collect()
+    }
+
+    /// DB-82: the model side of a commit-time prune of `keys`.
+    fn commit_pruned(&mut self, keys: &[Vec<u8>]) {
+        if self.commit_prune {
+            let held = self.held();
+            for key in keys {
+                self.model.prune(key, &held);
+            }
         }
     }
 
@@ -262,11 +360,9 @@ impl<E: StorageEngine> Run<'_, E> {
         }
         // SI first-committer-wins: a commit of this key after our begin.
         let conflict = self.snapshot_isolation
-            && self
-                .model
-                .history
-                .get(key)
-                .is_some_and(|versions| versions.last().is_some_and(|(n, _)| *n > open.begin));
+            && self.model.history.get(key).is_some_and(|versions| {
+                versions.last().is_some_and(|(n, _, _, _)| *n > open.begin)
+            });
         let result = match value {
             Some(value) => self.db.txn_put(txn, key, value),
             None => self.db.txn_delete(txn, key),
@@ -278,13 +374,17 @@ impl<E: StorageEngine> Run<'_, E> {
                     "{}: a write-write conflict was missed",
                     self.config
                 );
+                let checkpoints = self.model.checkpoints;
                 let open = self.slots[slot].as_mut().unwrap();
                 open.writes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+                open.versions
+                    .push((key.to_vec(), value.map(<[u8]>::to_vec), checkpoints));
             }
             Err(Error::WriteConflict { .. }) => {
                 assert!(conflict, "{}: a write conflict without cause", self.config);
                 self.db.txn_abort(txn).unwrap();
-                self.slots[slot] = None;
+                let open = self.slots[slot].take().unwrap();
+                self.aborted(open);
             }
             Err(error) => panic!("{}: write failed: {error}", self.config),
         }
@@ -296,8 +396,17 @@ impl<E: StorageEngine> Run<'_, E> {
             return;
         }
         self.db.put(key, value).unwrap();
+        let checkpoints = self.model.checkpoints;
         self.model
-            .commit(BTreeMap::from([(key.to_vec(), Some(value.to_vec()))]));
+            .commit(vec![(key.to_vec(), Some(value.to_vec()), checkpoints)]);
+        self.commit_pruned(&[key.to_vec()]);
+    }
+
+    /// DB-82: the model side of an abort that `db.txn_abort` just did.
+    fn aborted(&mut self, open: Open) {
+        self.model.abort(open.versions);
+        let keys: Vec<Vec<u8>> = open.writes.into_keys().collect();
+        self.commit_pruned(&keys);
     }
 
     fn txn_of(&self, slot: usize) -> TxnId {
@@ -342,6 +451,7 @@ impl<E: StorageEngine> Run<'_, E> {
         let handle = self.db.txn_engine_handle(self.txn_of(slot)).unwrap();
         let mut scan = handle.scan(..);
         let mut actual: Rows = Vec::new();
+        self.scan_snapshot = Some(self.snapshot(slot));
         for _ in 0..rows_before {
             match scan.next() {
                 Some(row) => actual.push(row.unwrap()),
@@ -356,7 +466,9 @@ impl<E: StorageEngine> Run<'_, E> {
             }
         }
         self.db.gc().unwrap();
+        self.model.prune_all(&self.held());
         actual.extend(scan.map(|row| row.unwrap()));
+        self.scan_snapshot = None;
         assert_eq!(
             actual, expected,
             "{}: scan in slot {slot} after cleanup at row {rows_before}",
@@ -365,27 +477,25 @@ impl<E: StorageEngine> Run<'_, E> {
     }
 
     /// DB-74 step 3, after a `gc` with no scan open: every key holds exactly
-    /// the committed values the model says the interval prune keeps (see
-    /// `Model::kept_values`). Values of open slots are not counted; values
-    /// of aborted writers must be gone, so any left would be counted.
+    /// the versions the model says the interval prune keeps (see
+    /// `Model::kept_versions`). Versions of open slots are not counted; values
+    /// of aborted writers must be gone, so any left would be counted. DB-82:
+    /// tombstones are counted too, committed and aborted.
     fn assert_pruned(&self) {
         let open_txns: Vec<TxnId> = self.slots.iter().flatten().map(|open| open.txn).collect();
-        let held: Vec<u64> = self.slots.iter().flatten().map(|open| open.begin).collect();
         let mut stored: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
         for row in self.db.engine().scan(..) {
             let (encoded_key, encoded_value) = row.unwrap();
             let (key, _) = decode_mvcc_key(&encoded_key).unwrap();
-            if let MvccValue::Value { txn_id, .. } = decode_mvcc_value(&encoded_value).unwrap() {
-                if !open_txns.contains(&txn_id) {
-                    *stored.entry(key).or_default() += 1;
-                }
+            if !open_txns.contains(&version_writer(&encoded_value)) {
+                *stored.entry(key).or_default() += 1;
             }
         }
         for key in self.model.history.keys().chain(stored.keys()) {
             assert_eq!(
                 stored.get(key).copied().unwrap_or(0),
-                self.model.kept_values(key, &held),
-                "{}: committed values of {:?} after the prune",
+                self.model.kept_versions(key),
+                "{}: versions of {:?} after the prune",
                 self.config,
                 String::from_utf8_lossy(key)
             );
@@ -393,17 +503,17 @@ impl<E: StorageEngine> Run<'_, E> {
     }
 
     /// DB-78, with the commit-time prune on: right after a commit or an
-    /// abort, outside any scan, each key it wrote holds exactly the committed
-    /// values the interval prune keeps (see `Model::kept_values`), with no
-    /// `gc`. The held snapshots are the open slots, which are all the live
-    /// snapshots then. Values of open slots are not counted; values of
-    /// aborted writers on these keys must be gone.
+    /// abort, outside any scan, each key it wrote holds exactly the versions
+    /// the interval prune keeps (see `Model::kept_versions`), with no `gc`.
+    /// The held snapshots are the open slots, which are all the live
+    /// snapshots then. Versions of open slots are not counted; values of
+    /// aborted writers on these keys must be gone. DB-82: tombstones are
+    /// counted too.
     fn assert_keys_pruned(&self, keys: &[Vec<u8>]) {
         if !self.commit_prune {
             return;
         }
         let open_txns: Vec<TxnId> = self.slots.iter().flatten().map(|open| open.txn).collect();
-        let held: Vec<u64> = self.slots.iter().flatten().map(|open| open.begin).collect();
         for key in keys {
             let range = encode_mvcc_key_start(key)..=encode_mvcc_key_end(key);
             let stored = self
@@ -412,16 +522,13 @@ impl<E: StorageEngine> Run<'_, E> {
                 .scan(range)
                 .filter(|row| {
                     let (_, encoded_value) = row.as_ref().unwrap();
-                    match decode_mvcc_value(encoded_value).unwrap() {
-                        MvccValue::Value { txn_id, .. } => !open_txns.contains(&txn_id),
-                        MvccValue::Tombstone { .. } => false,
-                    }
+                    !open_txns.contains(&version_writer(encoded_value))
                 })
                 .count();
             assert_eq!(
                 stored,
-                self.model.kept_values(key, &held),
-                "{}: committed values of {:?} after the commit-time prune",
+                self.model.kept_versions(key),
+                "{}: versions of {:?} after the commit-time prune",
                 self.config,
                 String::from_utf8_lossy(key)
             );
@@ -437,6 +544,7 @@ impl<E: StorageEngine> Run<'_, E> {
                         txn,
                         begin: self.model.commits,
                         writes: BTreeMap::new(),
+                        versions: Vec::new(),
                     });
                 }
             }
@@ -446,7 +554,8 @@ impl<E: StorageEngine> Run<'_, E> {
                 if let Some(open) = self.slots[*slot].take() {
                     self.db.commit_txn(open.txn).unwrap();
                     let keys: Vec<Vec<u8>> = open.writes.keys().cloned().collect();
-                    self.model.commit(open.writes);
+                    self.model.commit(open.versions);
+                    self.commit_pruned(&keys);
                     self.assert_keys_pruned(&keys);
                 }
             }
@@ -454,6 +563,7 @@ impl<E: StorageEngine> Run<'_, E> {
                 if let Some(open) = self.slots[*slot].take() {
                     self.db.txn_abort(open.txn).unwrap();
                     let keys: Vec<Vec<u8>> = open.writes.keys().cloned().collect();
+                    self.aborted(open);
                     self.assert_keys_pruned(&keys);
                 }
             }
@@ -471,11 +581,16 @@ impl<E: StorageEngine> Run<'_, E> {
             }
             TxnOp::Cleanup => {
                 self.db.gc().unwrap();
+                self.model.prune_all(&self.held());
                 self.assert_pruned();
             }
             // DB-74: a checkpoint while slots hold uncommitted writes; a
-            // later abort must leave the committed versions in place.
-            TxnOp::Checkpoint => self.db.checkpoint().unwrap(),
+            // later abort must leave the committed versions in place. DB-82:
+            // tombstones written before it may go.
+            TxnOp::Checkpoint => {
+                self.db.checkpoint().unwrap();
+                self.model.checkpoints += 1;
+            }
         }
     }
 }
@@ -493,6 +608,8 @@ const SLOTS: usize = 3;
 /// hold uncommitted writes, and those slots may then abort. DB-78: the
 /// stream runs with the commit-time prune off and on; with it on, every
 /// commit and abort outside a scan is checked by `Run::assert_keys_pruned`.
+/// DB-82: deletes leave tombstones, which both checks count, so the model
+/// predicts every tombstone removal (`Model::kept_versions`).
 fn model_check<E: StorageEngine>(
     config: &str,
     built: Built<E>,
@@ -511,6 +628,7 @@ fn model_check<E: StorageEngine>(
         slots: (0..SLOTS).map(|_| None).collect(),
         mid_scan_writes: 0,
         commit_prune,
+        scan_snapshot: None,
     };
     for op in ops {
         run.apply(op, KEY_SPACE);

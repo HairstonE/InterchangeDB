@@ -12,3 +12,5 @@ cc 2557e4ece476f952786946477bb75dec857b78438175f5d07613a6756684564d # shrinks to
 cc 2e620eaea96b2db8c4b7eea6f5be4381ecd46894d5af7a2652d1d0f3ff87d870 # shrinks to ops = [Begin(1), Begin(0), ScanWithCleanup(0, 0), Checkpoint, Put(0, [107], [118, 48]), ScanWithCleanup(1, 0)]
 cc 339ee7cf5bf236cd708189be748dde07b9e28071fbaf9c6e28a8164dfa6c5d7f # shrinks to ops = [Begin(1), ScanWithCleanup(0, 0), ScanWithCleanup(0, 0), Put(1, [107, 107], [118, 48]), AutoPut([107, 107], [118, 48])]
 cc 7fbedae4861e08853379bede77538a464a9c687df3664b5849cb9117a0999958 # shrinks to ops = [ScanWithCleanup(0, 0), Begin(2), AutoPut([107, 107, 107], [118, 48]), Begin(0), Put(2, [107, 107, 107], [118, 48]), Put(0, [107, 107, 107], [118, 48]), AutoPut([107, 107, 107], [118, 48])]
+cc dfe1c2e4754fa75cc00b00f5d82bba11199d1753cddca6c031df23236b2e884e # shrinks to ops = [Begin(1), Delete(1, [107]), Commit(1), Begin(0), Begin(0), Checkpoint, Cleanup]
+cc dcefa2e46546b29679fbd35d21fd411ab2da388d22e1b3b005546ae1b035d6d3 # shrinks to ops = [Begin(1), Delete(1, [107, 107, 107, 107]), Checkpoint, Commit(1), Begin(0), AutoPut([107, 107, 107, 107], [118, 48])]

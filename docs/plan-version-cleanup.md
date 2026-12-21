@@ -833,6 +833,53 @@ As built (DB-78):
 - The abort path prunes the aborted versions, but does not forget the
   writer; only `gc` forgets.
 
+## Measured in step 5
+
+As built (DB-82):
+
+- A tombstone is removed only if its write timestamp is below the last
+  checkpoint (`write_ts < checkpoint_ts`), no live snapshot needs it, and
+  every older version of its key is removed in the same prune. Deletes run
+  oldest first, tombstone last. Aborted tombstones follow the same
+  checkpoint condition (owner decision 120).
+- The bound is `<`, not the "at or below" of section 2. `checkpoint_ts` is
+  the oracle peek, the next timestamp to be drawn, so a write at exactly
+  that value is after the checkpoint. There is a NOTE at the site
+  (`gc::prune_key`).
+- `Database::flush` now takes `checkpoint_gate` exclusive, and every prune
+  takes it with `try_read`. A prune that cannot get it removes no
+  tombstones in that run. So no engine flush falls between the deletes of
+  one prune, and the engine image after a crash holds a prefix of the
+  delete order (Q-88 class).
+- Tests:
+  - Path 1: `gc_tombstone_contract` (5 histories × every set of held
+    snapshots × with and without a checkpoint).
+  - Path 1: `gc_removes_aborted_tombstone_below_checkpoint`.
+  - Path 4: the full-history model in `gc_snapshot_test.rs` now counts
+    tombstones, runs checkpoints, and is stateful (a removal is decided at
+    the time of each prune).
+  - Path 5: `gc_tombstone_crash_at_every_log_position`, on both engines
+    and both isolation levels. It has 5 cases: `removed_below_checkpoint`,
+    `kept_above_checkpoint`, `removed_at_commit`, `aborted_tombstone`, and
+    `held_by_reader`. Every log prefix is combined with every engine image
+    that the prefix allows. The state is checked before and after `gc`.
+- Before Q-123 and Q-73 were fixed (745f20a), `removed_at_commit` and
+  `aborted_tombstone` failed for those bugs, not for the tombstone rule.
+  After the merge, all 5 cases pass.
+- Ablations:
+  - Without the checkpoint condition, no crash case fails. Redo replays one
+    key's records in key-lock order, so redo of an older version also
+    redoes the tombstone above it. The engine image is a prefix of the
+    delete order. Only the path 1 contract and the path 4 model, which pin
+    the designed rule, fail. The condition stays as designed (decision
+    120).
+  - With the deletes in reverse order (measured before the merge, on
+    9fe7799), `removed_below_checkpoint` fails on both engines: after 11 records, an image of 5 writes reads `v2` where
+    the oracle reads nothing.
+  - Without the snapshot condition, the contract fails: history `[v0,
+    delete]` with a snapshot held after the first commit keeps 0 versions
+    instead of 1.
+
 ## Plan in steps
 
 No step starts before the first valid DOOMbench score. Within the list, no

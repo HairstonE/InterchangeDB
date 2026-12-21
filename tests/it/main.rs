@@ -84,6 +84,7 @@ mod gc_commit_prune_test;
 mod gc_prune_test;
 mod gc_snapshot_test;
 mod gc_test;
+mod gc_tombstone_crash_test;
 mod generated_keys_test;
 mod goldenscript_bpm;
 mod goldenscript_btree;

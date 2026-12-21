@@ -20,6 +20,7 @@ use interchangedb::txn::isolation::IsolationPolicy;
 use interchangedb::txn::mvcc::{encode_mvcc_key_end, encode_mvcc_key_start};
 use interchangedb::txn::{TxnId, TxnMode};
 use interchangedb::wal::SyncMode;
+use interchangedb::Error;
 use testkit::handles::Built;
 
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;
@@ -382,10 +383,200 @@ fn aborted_writers_scenario<E: StorageEngine>(
     );
 }
 
+/// DB-82: histories of one key for the tombstone contract, oldest first, one
+/// commit each: a value, or `None` for a delete. They cover a delete of a
+/// value, a delete after several values, a key re-inserted after its delete,
+/// two deletes with a re-insert between them, and a delete of a key that was
+/// never written.
+const TOMBSTONE_HISTORIES: [&[Option<&str>]; 5] = [
+    &[Some("v0"), None],
+    &[Some("v0"), Some("v1"), None],
+    &[Some("v0"), None, Some("v1")],
+    &[Some("v0"), None, Some("v1"), None],
+    &[None],
+];
+
+/// The versions of a history that `gc` keeps (design section 2), when
+/// transactions that began after `held` commits each (0 to the history
+/// length) are live. Each one keeps the version it reads, and the newest
+/// version stays, except a newest tombstone whose commit is below every
+/// snapshot. A value no snapshot needs goes. A tombstone no snapshot needs
+/// goes only after a checkpoint, and only if every older version goes.
+fn tombstone_model_kept(history: &[Option<&str>], held: &[usize], checkpointed: bool) -> usize {
+    let newest = history.len() - 1;
+    let mut needed = vec![false; history.len()];
+    for commits in held {
+        if *commits > 0 {
+            needed[commits - 1] = true;
+        }
+    }
+    // A snapshot that reads the newest tombstone reads "deleted" with it and
+    // nothing without it, so only one that began before it needs it.
+    needed[newest] = !(history[newest].is_none() && held.iter().all(|commits| *commits > newest));
+    let mut older_all_removed = true;
+    let mut kept = 0;
+    for (index, write) in history.iter().enumerate() {
+        let removed = !needed[index] && (write.is_some() || (checkpointed && older_all_removed));
+        older_all_removed &= removed;
+        kept += usize::from(!removed);
+    }
+    kept
+}
+
+/// Path 1, the tombstone contract (DB-82, design section 2, "Tombstones").
+/// For every history in [`TOMBSTONE_HISTORIES`], every set of transactions
+/// held between its commits (one begun after each chosen commit count,
+/// including before the first commit; all subsets), and with and without a
+/// checkpoint after the history, `gc` must:
+///
+/// - leave every held snapshot reading what it read before, "deleted"
+///   included;
+/// - keep exactly the versions of [`tombstone_model_kept`]: a tombstone goes
+///   only below the checkpoint, only after every older version, and only if
+///   no snapshot reads it or began before it (the snapshot condition);
+/// - leave first-committer-wins as it was: under snapshot isolation, a held
+///   transaction that began before the last commit still conflicts on a
+///   write of the key, also when no version it reads is left;
+/// - after the snapshots end, keep the newest value or nothing (a deleted
+///   key, after the checkpoint), and a re-insert after that reads back.
+///
+/// Without the snapshot condition, a transaction begun before the first
+/// commit keeps nothing (it reads no version), the tombstone goes, and its
+/// write no longer conflicts.
+fn tombstone_contract<E: StorageEngine>(
+    config: &str,
+    make: fn() -> Built<E>,
+    policy: &Arc<dyn IsolationPolicy>,
+) {
+    let snapshot_isolation = policy.name() == "si";
+    for history in TOMBSTONE_HISTORIES {
+        for held_after in 0..(1u32 << (history.len() + 1)) {
+            for checkpointed in [false, true] {
+                let opened = open(make(), policy.clone());
+                let db = &opened.db;
+                let mut held: Vec<(usize, TxnId)> = Vec::new();
+                for commits in 0..=history.len() {
+                    if held_after & (1 << commits) != 0 {
+                        held.push((commits, db.begin_txn(TxnMode::ReadWrite).unwrap()));
+                    }
+                    match history.get(commits) {
+                        Some(Some(value)) => db.put(KEY, value.as_bytes()).unwrap(),
+                        Some(None) => db.delete(KEY).unwrap(),
+                        None => {}
+                    }
+                }
+                if checkpointed {
+                    db.checkpoint().unwrap();
+                }
+                let case = format!(
+                    "{config}: history {history:?}, held after {held_after:#b}, checkpoint {checkpointed}"
+                );
+                let before: Vec<Option<Vec<u8>>> = held
+                    .iter()
+                    .map(|(_, txn)| db.txn_get(*txn, KEY).unwrap())
+                    .collect();
+
+                db.gc().unwrap();
+                for ((_, txn), before) in held.iter().zip(&before) {
+                    assert_eq!(
+                        &db.txn_get(*txn, KEY).unwrap(),
+                        before,
+                        "{case}: a snapshot read changed"
+                    );
+                }
+                let commits_held: Vec<usize> = held.iter().map(|(commits, _)| *commits).collect();
+                assert_eq!(
+                    version_count(db.engine(), KEY),
+                    tombstone_model_kept(history, &commits_held, checkpointed),
+                    "{case}: versions kept"
+                );
+                for (commits, txn) in held {
+                    let conflict = snapshot_isolation && commits < history.len();
+                    match db.txn_put(txn, KEY, b"held") {
+                        Ok(()) => assert!(!conflict, "{case}: a write conflict was missed"),
+                        Err(Error::WriteConflict { .. }) => {
+                            assert!(conflict, "{case}: a write conflict without cause")
+                        }
+                        Err(error) => panic!("{case}: write failed: {error}"),
+                    }
+                    db.txn_abort(txn).unwrap();
+                }
+
+                db.gc().unwrap();
+                let newest = history[history.len() - 1];
+                assert_eq!(
+                    version_count(db.engine(), KEY),
+                    tombstone_model_kept(history, &[], checkpointed),
+                    "{case}: versions after the snapshots end"
+                );
+                assert_eq!(
+                    db.get(KEY).unwrap().as_deref(),
+                    newest.map(str::as_bytes),
+                    "{case}: the newest value"
+                );
+                db.put(KEY, b"again").unwrap();
+                assert_eq!(
+                    db.get(KEY).unwrap().as_deref(),
+                    Some(&b"again"[..]),
+                    "{case}: a re-insert"
+                );
+            }
+        }
+    }
+}
+
+/// Path 4: an aborted delete's tombstone below the last checkpoint goes, and
+/// its writer is then forgotten (only `gc` forgets, under the exclusive
+/// gate). Above the checkpoint it stays: `gc_forgets_aborted_writers_with_no_versions`.
+fn aborted_tombstone_below_checkpoint_scenario<E: StorageEngine>(
+    config: &str,
+    built: Built<E>,
+    policy: Arc<dyn IsolationPolicy>,
+) {
+    let opened = open(built, policy);
+    let db = &opened.db;
+    db.put(KEY, b"v0").unwrap();
+    let delete = db.begin_txn(TxnMode::ReadWrite).unwrap();
+    db.txn_delete(delete, KEY).unwrap();
+    db.txn_abort(delete).unwrap();
+    db.checkpoint().unwrap();
+
+    let stats = db.gc().unwrap();
+    assert_eq!(stats.versions_removed, 1, "{config}");
+    assert_eq!(stats.tombstones_removed, 1, "{config}");
+    assert_eq!(
+        db.gc_status().unwrap().aborted_txns_tracked,
+        0,
+        "{config}: forgotten"
+    );
+    assert_eq!(version_count(db.engine(), KEY), 1, "{config}");
+    assert_eq!(
+        db.get(KEY).unwrap().as_deref(),
+        Some(&b"v0"[..]),
+        "{config}"
+    );
+}
+
 macro_rules! engine_tests {
     ($engine:ident, $ty:ty, $ctor:path) => {
         mod $engine {
             use super::*;
+
+            #[test]
+            fn gc_tombstone_contract() {
+                for (level, policy) in isolation_levels() {
+                    let config = format!("{}/{level}", stringify!($engine));
+                    tombstone_contract(&config, $ctor, &policy);
+                }
+            }
+
+            #[test]
+            fn gc_removes_aborted_tombstone_below_checkpoint() {
+                for (level, policy) in isolation_levels() {
+                    let config = format!("{}/{level}", stringify!($engine));
+                    aborted_tombstone_below_checkpoint_scenario(&config, $ctor(), policy);
+                }
+            }
 
             #[test]
             fn gc_prune_contract() {

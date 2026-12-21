@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-21T05:12:09Z",
+  "finished_at": "2026-12-21T05:15:00Z",
+  "model": "claude-opus-5-5",
+  "task": 312,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 168409,
+    "stop_reason": "end_turn",
+    "session_id": "d57b06ac-cd84-4e31-a1c0-e85de027e573",
+    "total_cost_usd": 0.9181566000000001,
+    "usage": {
+      "input_tokens": 28,
+      "cache_creation_input_tokens": 67710,
+      "cache_read_input_tokens": 630423,
+      "output_tokens": 12514,
+      "output_tokens_details": {
+        "thinking_tokens": 9707
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 67710,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 675,
+          "cache_read_input_tokens": 63376,
+          "cache_creation_input_tokens": 7644,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 7644
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 28,
+        "outputTokens": 12514,
+        "cacheReadInputTokens": 630423,
+        "cacheCreationInputTokens": 67710,
+        "webSearchRequests": 0,
+        "costUSD": 0.9181566000000001,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 9707,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 67710,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 17,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"note\", \"file\": \"crates/idb-txn/src/txn/engine.rs\", \"line\": 316, \"summary\": \"`TxnEngine::flush` and the direct `catalog.engine().flush()` calls in `stats.rs:297`, `session.rs:1339` and `catalog/manager.rs:605` flush the engine without taking `checkpoint_gate`, so the guarantee that no flush runs during a prune depends on those paths running only when the catalog is unlogged.\", \"failure_scenario\": \"If any of these raw engine flushes ran on a WAL-enabled `Database` while `gc` was removing tombstones, a B+Tree flush could capture the page with the tombstone already deleted and the page with an older version not yet deleted (Q-88), so the crash image would show the older value. Today every such call is guarded by `!is_logged()` / `log.is_none()`, so no documented entry point reaches it. Recorded so a future caller does not get around the gate.\"}, {\"severity\": \"note\", \"file\": \"src/database.rs\", \"line\": 372, \"summary\": \"`flush` and `checkpoint` now wait for a full `gc` pass, because `gc` holds `checkpoint_gate` shared for the whole of `gc_collect`. On a large database this delays a checkpoint or flush, and any `commit_rows` queued behind it, until the pass ends.\", \"failure_scenario\": \"A database with millions of keys runs `gc` while a periodic `checkpoint()` and a catalog DDL statement arrive. The checkpoint blocks for the length of the scan, and with a fair RwLock the DDL's `checkpoint_gate.read()` queues behind the waiting checkpoint. Nothing is lost or wrong, but latency goes up. This is a liveness and performance point, not a correctness one.\"}]}",
+    "ttft_ms": 10315,
+    "type": "result",
+    "duration_ms": 168997,
+    "uuid": "e293e80a-c425-4493-8338-26765e913bca",
+    "ttft_stream_ms": 5639,
+    "time_to_request_ms": 250,
+    "first_content_frame_ms": 5640,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

@@ -306,6 +306,7 @@ fn run_prune<E: StorageEngine>(
         let view = PruneView {
             txn_mgr: &mgr,
             checkpoint_ts: mgr.checkpoint_ts(),
+            remove_tombstones: false,
         };
         let keys: Vec<Vec<u8>> = (0..PRUNE_KEYS).map(prune_key_name).collect();
         let per_key = |started: Instant| started.elapsed().as_nanos() as f64 / PRUNE_KEYS as f64;

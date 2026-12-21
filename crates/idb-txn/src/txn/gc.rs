@@ -7,8 +7,8 @@
 //! engine once and prunes each user key in turn, so the memory it holds is the
 //! version chain of one key, not the database.
 //!
-//! Tombstones are never removed (design step 3: tombstone removal waits for
-//! the crash sweep of step 5).
+//! Tombstones are removed only at or below the last checkpoint (DB-82, design
+//! step 5); see [`prune_key`].
 
 use std::collections::HashSet;
 
@@ -36,8 +36,8 @@ pub struct GcStats {
     /// Distinct user keys processed.
     pub keys_processed: u64,
     /// Writers known not to have committed (aborted or recovered unresolved)
-    /// that still have versions after the run: their tombstones, which stay
-    /// until step 5. Any other such writer has no version left.
+    /// that still have versions after the run: their tombstones above the
+    /// last checkpoint, which stay. Any other such writer has no version left.
     pub not_committed_left: HashSet<TxnId>,
 }
 
@@ -46,8 +46,10 @@ pub struct GcStats {
 pub struct PruneStats {
     /// Versions of the key found by the scan.
     pub versions_scanned: u64,
-    /// Versions deleted.
+    /// Versions deleted, tombstones included.
     pub versions_removed: u64,
+    /// Tombstones among the versions deleted.
+    pub tombstones_removed: u64,
     /// Writers known not to have committed whose versions stay (tombstones).
     pub not_committed_left: Vec<TxnId>,
 }
@@ -57,8 +59,14 @@ pub struct PruneStats {
 /// lookups of one key.
 pub struct PruneView<'a> {
     pub txn_mgr: &'a TransactionManager,
-    /// The pre-checkpoint heuristic mark, as in `mvcc::is_visible`.
+    /// The pre-checkpoint heuristic mark, as in `mvcc::is_visible`. Also the
+    /// bound of tombstone removal.
     pub checkpoint_ts: Timestamp,
+    /// The caller holds what keeps every engine flush out of this prune
+    /// (`Database`'s checkpoint gate, shared), so a crash image holds all of
+    /// the prune's deletes up to some point, in order. Tombstones are removed
+    /// only then.
+    pub remove_tombstones: bool,
 }
 
 /// Observability snapshot of current GC state, without running a collection.
@@ -122,6 +130,7 @@ pub fn gc_collect<E: StorageEngine>(
         stats.keys_processed += 1;
         stats.versions_scanned += pruned.versions_scanned;
         stats.versions_removed += pruned.versions_removed;
+        stats.tombstones_removed += pruned.tombstones_removed;
         stats.not_committed_left.extend(pruned.not_committed_left);
         current_user_key = Some(user_key);
     }
@@ -193,6 +202,42 @@ enum Writer {
 /// entries below every live snapshot (`Database::checkpoint`), so every
 /// snapshot judges them the same way (design section 2, "Pruned
 /// committed-map entries").
+///
+/// # Tombstones (DB-82, design section 2, "Tombstones", step 5)
+///
+/// A tombstone goes only if the view allows it (no engine flush runs during
+/// this prune) and it was written before the last checkpoint. Then:
+///
+/// - a tombstone of a writer known not to have committed goes; no snapshot
+///   ever reads it;
+/// - a committed tombstone goes only if every older version of the key goes
+///   in this prune, and either the rule above finds it dead (a newer
+///   committed version exists) or it is the newest committed version and its
+///   commit is below every snapshot, live or future (`c < low-water mark`).
+///   Every snapshot then read "deleted" before, and reads nothing after. A
+///   transaction's first-committer-wins check gives the same answer, as its
+///   `begin_ts` is above `c`.
+///
+/// Why a crash cannot bring an older version back. After a crash, the engine
+/// holds its own image and redo puts back the committed versions logged after
+/// the last checkpoint. (1) Redo: a version's records precede in the log the
+/// records of every newer version of its key, because the writer holds the
+/// key lock from its write until its commit or abort is durable. So a redo
+/// that puts back an older committed version also puts back the tombstone
+/// above it. (2) The engine image: the deletes run oldest first, the
+/// tombstone last, and no flush runs between them (`remove_tombstones`). An
+/// image is the engine at one point of its sequence of writes (the B+Tree
+/// page journal holds the tree at the last flush; the LSM persists whole
+/// memtables, in order), so an image without the tombstone lacks every older
+/// version removed before it. Versions removed by an earlier prune were gone
+/// before this prune scanned.
+///
+/// NOTE (DB-82): the design gives the checkpoint bound as what keeps redo
+/// from putting an older version back behind a removed tombstone. By (1)
+/// redo cannot do that with or without the bound, and its ablation fails no
+/// crash case (`tests/it/gc_tombstone_crash_test.rs`); what the crash sweep
+/// does need is (2), the delete order. The bound is kept, as the design and
+/// owner decision 3 state it.
 pub fn prune_key<E: StorageEngine>(
     engine: &E,
     user_key: &[u8],
@@ -207,19 +252,14 @@ pub fn prune_key<E: StorageEngine>(
         versions_scanned: chain.len() as u64,
         ..PruneStats::default()
     };
-    let mut dead: Vec<&[u8]> = Vec::new();
+    let mut remove: Vec<bool> = Vec::with_capacity(chain.len());
     // Commit timestamp of the next newer committed version; none above the
     // newest.
     let mut newer_commit_ts: Option<Timestamp> = None;
     for (version, writer) in chain.iter().zip(&writers) {
-        let remove = match *writer {
+        let dead = match *writer {
             Writer::Running => false,
-            Writer::NotCommitted => {
-                if version.tombstone {
-                    stats.not_committed_left.push(version.txn_id);
-                }
-                true
-            }
+            Writer::NotCommitted => true,
             Writer::Committed(commit_ts) => {
                 // Within one key, key order is commit order (the writer
                 // holds the key lock from write to commit; two versions of
@@ -228,22 +268,46 @@ pub fn prune_key<E: StorageEngine>(
                     newer_commit_ts.is_none_or(|newer| commit_ts <= newer),
                     "versions of one key out of commit order"
                 );
-                let needed = needed(horizon, commit_ts, newer_commit_ts);
+                let dead = if version.tombstone && newer_commit_ts.is_none() {
+                    commit_ts < horizon.low_water_mark()
+                } else {
+                    !needed(horizon, commit_ts, newer_commit_ts)
+                };
                 newer_commit_ts = Some(commit_ts);
-                !needed
+                dead
             }
         };
-        if remove && !version.tombstone {
-            dead.push(&version.encoded_key);
-        }
+        // NOTE (DB-82): the design says "at or below `checkpoint_ts`". That
+        // mark is the oracle peek at the checkpoint, which the next write can
+        // draw, so `<=` also takes a tombstone written just after the
+        // checkpoint. `<` is "written before the last checkpoint".
+        let tombstone_may_go = view.remove_tombstones && version.write_ts < view.checkpoint_ts;
+        remove.push(dead && (!version.tombstone || tombstone_may_go));
     }
 
-    // Oldest first (design section 2).
-    for encoded_key in dead.iter().rev() {
-        engine.delete(encoded_key)?;
+    // A committed tombstone stays while an older version stays.
+    let mut older_all_removed = true;
+    for ((version, writer), remove) in chain.iter().zip(&writers).zip(&mut remove).rev() {
+        if version.tombstone && matches!(writer, Writer::Committed(_)) {
+            *remove &= older_all_removed;
+        }
+        older_all_removed &= *remove;
     }
-    stats.versions_removed = dead.len() as u64;
+
+    // Oldest first, so a tombstone is deleted after the versions below it.
+    for ((version, writer), remove) in chain.iter().zip(&writers).zip(&remove).rev() {
+        if !*remove {
+            if version.tombstone && *writer == Writer::NotCommitted {
+                stats.not_committed_left.push(version.txn_id);
+            }
+            continue;
+        }
+        engine.delete(&version.encoded_key)?;
+        stats.versions_removed += 1;
+        stats.tombstones_removed += u64::from(version.tombstone);
+    }
     assert!(stats.versions_removed <= stats.versions_scanned);
+    assert!(stats.tombstones_removed <= stats.versions_removed);
     Ok(stats)
 }
 

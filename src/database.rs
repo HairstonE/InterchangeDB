@@ -53,6 +53,16 @@ pub struct Database<E: StorageEngine> {
     /// Q-56: a catalog statement (`commit_rows`) holds it shared from its
     /// first log record to its last engine write; `checkpoint` holds it
     /// exclusive. So no checkpoint falls inside a catalog statement.
+    ///
+    /// DB-82: `flush` holds it exclusive too, and a prune that may remove
+    /// tombstones holds it shared (taken with `try_read`, never waited on), so
+    /// no engine flush falls between the deletes of a prune (see
+    /// `gc::prune_key`, "Why a crash cannot bring an older version back").
+    ///
+    /// NOTE (DB-82): the design does not name this gate. Without it a B+Tree
+    /// flush that runs beside the deletes can write the page of a removed
+    /// tombstone after the delete and the page of an older version before
+    /// its delete (Q-88), and the crash image then shows the older version.
     checkpoint_gate: idb_core::sync::RwLock<()>,
     /// Q-123: a commit holds it shared from drawing its commit timestamp to
     /// appending its Commit record; `checkpoint` holds it exclusive from
@@ -359,6 +369,7 @@ impl<E: StorageEngine> Database<E> {
     ///
     /// If WAL is enabled, syncs the WAL after flushing the engine.
     pub fn flush(&self) -> Result<()> {
+        let _gate = self.checkpoint_gate.write();
         self.engine.flush()?;
         if let Some(ref wal) = self.wal {
             wal.sync()?;
@@ -500,11 +511,15 @@ impl<E: StorageEngine> Database<E> {
         // Read before the pass: an abort after this read may have versions
         // the pass does not see, so it stays tracked.
         let aborted_snapshot = txn_mgr.aborted_txns();
+        // DB-82: tombstones go only if no flush can run during the pass.
+        let no_flush = self.checkpoint_gate.try_read();
         let view = gc::PruneView {
             txn_mgr,
             checkpoint_ts: txn_mgr.checkpoint_ts(),
+            remove_tombstones: no_flush.is_some(),
         };
         let stats = gc::gc_collect(&*self.engine, &horizon, &view)?;
+        drop(no_flush);
         drop(pass);
 
         // Step 2.D, folded into the pass (DB-74): the pass met every version
@@ -698,9 +713,12 @@ impl<E: StorageEngine> Database<E> {
         // judged, so a checkpoint in between leaves a lower mark, which judges
         // more versions running and keeps them (design section 2).
         let horizon = txn_mgr.horizon();
+        // DB-82: tombstones go only if no flush can run during the prune.
+        let no_flush = self.checkpoint_gate.try_read();
         let view = gc::PruneView {
             txn_mgr,
             checkpoint_ts: txn_mgr.checkpoint_ts(),
+            remove_tombstones: no_flush.is_some(),
         };
         for user_key in write_set.keys() {
             gc::prune_key(&*self.engine, user_key, &horizon, &view)?;

@@ -1,0 +1,208 @@
+{
+  "task": 312,
+  "message": "DB-82: tombstone removal and the crash sweep",
+  "parent": "eb8947efb217cb4c453a9e6b1e8ac6def8cf8de3",
+  "tier": "code",
+  "changed_paths": [
+    "benches/gc_version_cleanup.rs",
+    "crates/idb-txn/src/txn/gc.rs",
+    "docs/plan-version-cleanup.md",
+    "src/database.rs",
+    "tests/it/gc_prune_test.rs",
+    "tests/it/gc_snapshot_test.rs",
+    "tests/it/gc_tombstone_crash_test.rs",
+    "tests/it/main.rs",
+    "tests/proptest-regressions/gc_snapshot_test.txt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 171.3,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 2.7,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 61.5,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 803.7,
+      "command": "cargo test -p idb-pgserver -p idb-txn -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-sql, idb-storage, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-txn",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-sql",
+          "idb-storage",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1219.7,
+      "command": "cargo test -p idb-pgserver -p idb-txn -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-sql, idb-storage, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-txn",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-sql",
+          "idb-storage",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "pass",
+      "seconds": 446.2,
+      "command": "cargo test --release --features shuttle --test it shuttle -j 2"
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 2003.2,
+      "command": "teeth/run.sh Q-63; teeth/run.sh T-4; teeth/run.sh T-4b; teeth/run.sh Q-56"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 4709.5,
+  "started_at": "2026-12-21T05:12:08Z",
+  "finished_at": "2026-12-21T06:30:38Z",
+  "diff_stat": {
+    "files": 9,
+    "insertions": 1048,
+    "deletions": 77
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-21T05:08:33+00:00",
+      "to": "2026-12-21T06:30:38+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 36,
+          "output": 8883,
+          "cache_write_5m": 0,
+          "cache_write_1h": 23124,
+          "cache_read": 3964980,
+          "responses": 14,
+          "usd": 1.518588
+        },
+        "claude-opus-5-5": {
+          "input": 86,
+          "output": 42387,
+          "cache_write_5m": 954614,
+          "cache_write_1h": 0,
+          "cache_read": 5970451,
+          "responses": 40,
+          "usd": 6.8152442
+        }
+      },
+      "usd": 8.3338322
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 28,
+          "output": 12514,
+          "cache_write_5m": 67710,
+          "cache_write_1h": 0,
+          "cache_read": 630423,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 0.7150266
+        }
+      },
+      "usd": 0.7150266,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 9.0488588,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "note",
+        "file": "crates/idb-txn/src/txn/engine.rs",
+        "line": 316,
+        "summary": "`TxnEngine::flush` and the direct `catalog.engine().flush()` calls in `stats.rs:297`, `session.rs:1339` and `catalog/manager.rs:605` flush the engine without taking `checkpoint_gate`, so the guarantee that no flush runs during a prune depends on those paths running only when the catalog is unlogged.",
+        "failure_scenario": "If any of these raw engine flushes ran on a WAL-enabled `Database` while `gc` was removing tombstones, a B+Tree flush could capture the page with the tombstone already deleted and the page with an older version not yet deleted (Q-88), so the crash image would show the older value. Today every such call is guarded by `!is_logged()` / `log.is_none()`, so no documented entry point reaches it. Recorded so a future caller does not get around the gate."
+      },
+      {
+        "severity": "note",
+        "file": "src/database.rs",
+        "line": 372,
+        "summary": "`flush` and `checkpoint` now wait for a full `gc` pass, because `gc` holds `checkpoint_gate` shared for the whole of `gc_collect`. On a large database this delays a checkpoint or flush, and any `commit_rows` queued behind it, until the pass ends.",
+        "failure_scenario": "A database with millions of keys runs `gc` while a periodic `checkpoint()` and a catalog DDL statement arrive. The checkpoint blocks for the length of the scan, and with a fair RwLock the DDL's `checkpoint_gate.read()` queues behind the waiting checkpoint. Nothing is lost or wrong, but latency goes up. This is a liveness and performance point, not a correctness one."
+      }
+    ],
+    "droid_file": "results/droid/20261221T051209Z-task312-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.9181566000000001,
+    "input_tokens": 28,
+    "output_tokens": 12514
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      312
+    ],
+    "tested_tree": "1093007cf9319ee60e4f81fe094cd31e108f89d0",
+    "position": 1
+  }
+}

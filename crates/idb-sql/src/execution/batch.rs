@@ -29,8 +29,10 @@ use crate::execution::batch_operators::{
     BatchCompute, BatchDerivedScan, BatchFilter, BatchProjection, BatchUnionAll,
 };
 use crate::execution::batch_recursive_union::{BatchRecursiveUnion, BatchWorkTableScan};
+use crate::execution::batch_sort::{BatchLimit, BatchRowNumber, BatchSort};
+use crate::execution::batch_table_function::BatchTableFunctionScan;
 use crate::execution::build::{
-    build_operator, check_join_on, derived_child, kept_join_table, recursive_step,
+    build_operator, check_join_on, derived_child, kept_join_table, recursive_step, sort_keys,
     translate_aggregate_spec, Form, TableSource,
 };
 use crate::execution::{Executor, Tuple};
@@ -484,9 +486,9 @@ impl Executor for BatchToRow {
 /// batch operators without a bridge. Every other operator runs as its row
 /// form behind `RowToBatch`, its children built behind `BatchToRow`.
 ///
-/// NOTE: a bridge pulls up to 1024 rows of its child before its parent sees
-/// the first, so the input of a LIMIT is built without bridges (see the
-/// `Limit` arm of `build_operator`).
+/// NOTE (DB-95): the input of a LIMIT is built in batch form, though a batch
+/// reads ahead of the rows the LIMIT takes: a fault in such a row fails the
+/// batch run, and the rerun under `Volcano` answers (decision 123).
 pub(crate) fn build_batch<E>(
     plan: &PhysOp,
     engine: &Arc<E>,
@@ -606,6 +608,28 @@ where
                 subqueries,
             ))
         }
+        PhysOp::Sort { input: child, keys } => {
+            Box::new(BatchSort::new(input(child)?, sort_keys(keys))?)
+        }
+        PhysOp::Limit {
+            input: child,
+            max_rows,
+        } => Box::new(BatchLimit::new(input(child)?, *max_rows)),
+        PhysOp::RowNumber {
+            input: child,
+            partition,
+        } => Box::new(BatchRowNumber::new(input(child)?, partition.clone())),
+        PhysOp::TableFunctionScan {
+            alias,
+            input: child,
+            call,
+            schema,
+        } => Box::new(BatchTableFunctionScan::new(
+            alias.clone(),
+            input(child)?,
+            call.clone(),
+            schema.clone(),
+        )),
         PhysOp::WorkTableScan { alias, schema } => Box::new(BatchWorkTableScan::new(
             alias,
             schema.clone(),

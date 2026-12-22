@@ -28,7 +28,7 @@ pub struct TableFunctionScan {
 }
 
 /// What is left of one call.
-enum Rows {
+pub(crate) enum Rows {
     Series(Series),
     /// `unnest(ARRAY[...]) WITH ORDINALITY`: the evaluated elements and the
     /// index of the next one to emit.
@@ -47,7 +47,7 @@ enum Rows {
 
 /// What is left of one `generate_series` call: the next value, the last one
 /// allowed, the step, and the bounds of the output type.
-struct Series {
+pub(crate) struct Series {
     next: i128,
     stop: i128,
     step: i128,
@@ -89,74 +89,93 @@ impl TableFunctionScan {
 
     /// Start the call for `row`; `None` when it has no rows.
     fn start(&self, row: &Tuple) -> Result<Option<Rows>> {
-        match &self.call {
-            TableFunctionCall::Series { ty, .. } => {
-                Ok(self.start_series(row, *ty)?.map(Rows::Series))
-            }
-            TableFunctionCall::Unnest { elements, .. } => {
-                // The binder caps the ARRAY literal's length, so this is bounded.
-                assert_eq!(elements.len(), self.arguments.len());
-                let elements: Vec<Value> = self.arguments.iter().map(|e| e(row)).collect();
-                Ok((!elements.is_empty()).then_some(Rows::Unnest { elements, next: 0 }))
-            }
-            TableFunctionCall::Values { rows, types } => {
-                // The binder caps the list's length, so this is bounded.
-                assert!(!rows.is_empty() && !types.is_empty());
-                assert_eq!(rows.len() * types.len(), self.arguments.len());
-                Ok(Some(Rows::Values {
-                    values: self.arguments.iter().map(|e| e(row)).collect(),
-                    width: types.len(),
-                    next: 0,
-                }))
-            }
+        start_call(&self.call, self.arguments.len(), &|i| {
+            self.arguments[i](row)
+        })
+    }
+}
+
+/// Start `call`, whose `argument_count` arguments `argument(i)` evaluates
+/// for one input row; `None` when it has no rows. Shared with the batch
+/// form (`batch_table_function`). The arguments are evaluated on demand, so a
+/// series with a NULL start never evaluates its stop.
+pub(crate) fn start_call(
+    call: &TableFunctionCall,
+    argument_count: usize,
+    argument: &dyn Fn(usize) -> Value,
+) -> Result<Option<Rows>> {
+    let all = || (0..argument_count).map(argument).collect::<Vec<Value>>();
+    match call {
+        TableFunctionCall::Series { ty, .. } => {
+            Ok(start_series(argument_count, argument, *ty)?.map(Rows::Series))
+        }
+        TableFunctionCall::Unnest { elements, .. } => {
+            // The binder caps the ARRAY literal's length, so this is bounded.
+            assert_eq!(elements.len(), argument_count);
+            let elements = all();
+            Ok((!elements.is_empty()).then_some(Rows::Unnest { elements, next: 0 }))
+        }
+        TableFunctionCall::Values { rows, types } => {
+            // The binder caps the list's length, so this is bounded.
+            assert!(!rows.is_empty() && !types.is_empty());
+            assert_eq!(rows.len() * types.len(), argument_count);
+            Ok(Some(Rows::Values {
+                values: all(),
+                width: types.len(),
+                next: 0,
+            }))
         }
     }
+}
 
-    fn start_series(&self, row: &Tuple, ty: ColumnType) -> Result<Option<Series>> {
-        let mut values = Vec::with_capacity(3);
-        for argument in &self.arguments {
-            match argument(row) {
-                // Postgres: a NULL argument gives no rows.
-                Value::Null => return Ok(None),
-                Value::Int32(v) => values.push(i128::from(v)),
-                Value::Int64(v) => values.push(i128::from(v)),
-                other => {
-                    return Err(Error::Internal(format!(
+fn start_series(
+    argument_count: usize,
+    argument: &dyn Fn(usize) -> Value,
+    ty: ColumnType,
+) -> Result<Option<Series>> {
+    let mut values = Vec::with_capacity(3);
+    for index in 0..argument_count {
+        match argument(index) {
+            // Postgres: a NULL argument gives no rows.
+            Value::Null => return Ok(None),
+            Value::Int32(v) => values.push(i128::from(v)),
+            Value::Int64(v) => values.push(i128::from(v)),
+            other => {
+                return Err(Error::Internal(format!(
                     "generate_series: argument {other:?} is not an integer (the binder types it)"
                 )))
-                }
             }
         }
-        let [start, stop, step] = values[..] else {
-            unreachable!("generate_series has three arguments after binding");
-        };
-        if step == 0 {
-            return Err(Error::SqlParse("step size cannot equal zero".into()));
-        }
-        let count = if (step > 0 && start > stop) || (step < 0 && start < stop) {
-            0
-        } else {
-            (stop - start) / step + 1
-        };
-        assert!(count >= 0, "the row count of a series is never negative");
-        if count as u128 > u128::from(TABLE_FUNCTION_ROWS_MAX) {
-            return Err(Error::SqlParse(format!(
-                "generate_series: a call of more than {TABLE_FUNCTION_ROWS_MAX} rows is not supported"
-            )));
-        }
-        Ok((count > 0).then_some(Series {
-            next: start,
-            stop,
-            step,
-            ty,
-        }))
     }
+    let [start, stop, step] = values[..] else {
+        unreachable!("generate_series has three arguments after binding");
+    };
+    if step == 0 {
+        return Err(Error::SqlParse("step size cannot equal zero".into()));
+    }
+    let count = if (step > 0 && start > stop) || (step < 0 && start < stop) {
+        0
+    } else {
+        (stop - start) / step + 1
+    };
+    assert!(count >= 0, "the row count of a series is never negative");
+    if count as u128 > u128::from(TABLE_FUNCTION_ROWS_MAX) {
+        return Err(Error::SqlParse(format!(
+            "generate_series: a call of more than {TABLE_FUNCTION_ROWS_MAX} rows is not supported"
+        )));
+    }
+    Ok((count > 0).then_some(Series {
+        next: start,
+        stop,
+        step,
+        ty,
+    }))
 }
 
 impl Rows {
     /// The values the next row appends to the input row, or `None` when the
     /// call is done.
-    fn advance(&mut self) -> Option<Vec<Value>> {
+    pub(crate) fn advance(&mut self) -> Option<Vec<Value>> {
         match self {
             Rows::Series(series) => series.advance().map(|v| vec![v]),
             Rows::Unnest { elements, next } => {

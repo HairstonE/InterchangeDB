@@ -123,7 +123,7 @@ fn compare_rows(a: &Tuple, b: &Tuple, keys: &[(usize, SortDir)]) -> Ordering {
 /// (NULL = −∞). Non-NULL pairs use the canonical `Value::compare_sql` —
 /// the same ordering predicates and MIN/MAX use, so a query's ORDER BY
 /// can never disagree with its WHERE.
-fn compare_key(a: &Value, b: &Value, dir: SortDir) -> Ordering {
+pub(crate) fn compare_key(a: &Value, b: &Value, dir: SortDir) -> Ordering {
     let raw = match (a, b) {
         // NULL = +∞: resolved BEFORE direction so DESC flips it too.
         (Value::Null, Value::Null) => Ordering::Equal,

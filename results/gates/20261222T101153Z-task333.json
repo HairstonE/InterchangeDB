@@ -1,0 +1,212 @@
+{
+  "task": 333,
+  "message": "DB-95: batch sort, limit, row number, and table function scan",
+  "parent": "6a1683a14ee3830baa7827974b14eb5e5ae9c190",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/proptest-regressions/execution/batch_sort/tests.txt",
+    "crates/idb-sql/src/execution/batch.rs",
+    "crates/idb-sql/src/execution/batch_operators/tests.rs",
+    "crates/idb-sql/src/execution/batch_sort.rs",
+    "crates/idb-sql/src/execution/batch_sort/tests.rs",
+    "crates/idb-sql/src/execution/batch_table_function.rs",
+    "crates/idb-sql/src/execution/batch_table_function/tests.rs",
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/mod.rs",
+    "crates/idb-sql/src/execution/operators/row_number.rs",
+    "crates/idb-sql/src/execution/operators/sort.rs",
+    "crates/idb-sql/src/execution/operators/table_function.rs",
+    "docs/plan-batch-executor.md"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 55.8,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 22.1,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 837.1,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1257.4,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 65.5,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 2240.2,
+  "started_at": "2026-12-22T10:11:53Z",
+  "finished_at": "2026-12-22T10:49:13Z",
+  "diff_stat": {
+    "files": 13,
+    "insertions": 1233,
+    "deletions": 87
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-22T09:34:54+00:00",
+      "to": "2026-12-22T10:49:13+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 114,
+          "output": 40092,
+          "cache_write_5m": 0,
+          "cache_write_1h": 88280,
+          "cache_read": 8068655,
+          "responses": 48,
+          "usd": 4.630803
+        },
+        "claude-sonnet-5-5": {
+          "input": 194,
+          "output": 53760,
+          "cache_write_5m": 275994,
+          "cache_write_1h": 0,
+          "cache_read": 10669353,
+          "responses": 94,
+          "usd": 2.2949083
+        }
+      },
+      "usd": 6.9257113
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 12,
+          "output": 4498,
+          "cache_write_5m": 174426,
+          "cache_write_1h": 0,
+          "cache_read": 837946,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 1.1297272
+        }
+      },
+      "usd": 1.1297272,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 8.0554385,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/execution/batch.rs",
+        "line": 614,
+        "summary": "With a batch-form LIMIT input, a side-effecting expression below the LIMIT now runs for up to a whole batch (1024 rows) instead of only the rows the LIMIT takes, so sequences advance further.",
+        "failure_scenario": "Under ExecModel::Batch, `SELECT nextval('s') FROM t LIMIT 1` on a table of 2000 rows: before the diff, the LIMIT's input was built in row form and nextval ran once. Now the batch Compute below BatchLimit evaluates a whole input batch, so the sequence moves by up to 1024. The next `nextval('s')` returns about 1026 instead of 2. Decision 124 allows sequence gaps, so this is a larger gap rather than a wrong answer, but it is a new visible effect of the read-ahead."
+      },
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/execution/batch_table_function.rs",
+        "line": 136,
+        "summary": "Arguments are evaluated for the whole input batch up front, before the first output row, so a fault in a later row's argument fails the batch run where the row form would already have emitted earlier rows.",
+        "failure_scenario": "`SELECT * FROM t, generate_series(1, t.a / t.b)` where a later row has b = 0: the batch run fails on the first batch and the statement reruns under Volcano. The answer is still correct because of the decision 123 rerun; the only cost is a wasted batch run, which the module comment already states."
+      }
+    ],
+    "droid_file": "results/droid/20261222T101153Z-task333-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 1.6530052000000004,
+    "input_tokens": 12,
+    "output_tokens": 4498
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      333
+    ],
+    "tested_tree": "901fa0d40baa364edf4bd004e75c98f47bfe3b67",
+    "position": 1
+  }
+}

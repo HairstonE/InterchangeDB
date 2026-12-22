@@ -441,6 +441,25 @@ model from the first line of batch code.
    rows, the decoder has a fuzz or proptest target, and the repeated frame
    is measured. Spike 2 spent 4% of its time in sort and 10% in scan
    building.
+   As built (DB-95, without the scan decoder): `BatchSort`, `BatchLimit` and
+   `BatchRowNumber` in `execution/batch_sort.rs`, `BatchTableFunctionScan` in
+   `execution/batch_table_function.rs`. The sort drains its input, joins each
+   column with `Column::concat`, orders row numbers with a stable sort and
+   the row sort's own comparator (`compare_key`, not copied), and gives the
+   rows as picks of the joined columns, 1024 per batch. It holds the key
+   columns as `Value` lists for the comparison, as the row sort holds rows.
+   The limit cuts the batch that crosses it as a pick and does not pull its
+   input once the budget is spent (`LIMIT 0` pulls nothing); the row limit has
+   no OFFSET. `build_batch` now builds the input of a LIMIT in batch form
+   (the NOTE in `build_operator` serves the row models only). The row number
+   keeps the row form's previous key and counter across batches. The table
+   function shares the row form's call logic (`start_call`,
+   `Rows::advance`, the row cap); it evaluates the arguments of a batch with
+   the kernels, and an output batch holds the rows of one input batch only,
+   so it may hold fewer than 1024 rows where an input batch ends. NOTE: a
+   call still makes one small `Vec<Value>` per output row (`Rows::advance`),
+   a later lever if the profile asks. The scan decoder of this step is not
+   built: it is a decode surface and lands as its own task.
 8. Selection vectors, only if a measurement supports them. Measure first
    how many rows filters drop and how much time the copy after a filter
    costs.

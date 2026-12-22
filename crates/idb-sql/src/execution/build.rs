@@ -673,6 +673,17 @@ where
     build_operator(plan, engine, catalog, subqueries, correlated, Form::Row)
 }
 
+/// The sort keys of a plan, in the row sort's form; shared with the batch
+/// form.
+pub(crate) fn sort_keys(keys: &[(usize, OrderDir)]) -> Vec<(usize, SortDir)> {
+    keys.iter()
+        .map(|&(col, dir)| match dir {
+            OrderDir::Asc => (col, SortDir::Asc),
+            OrderDir::Desc => (col, SortDir::Desc),
+        })
+        .collect()
+}
+
 /// The form the builder gives the operators of a plan.
 #[derive(Clone, Copy)]
 pub(crate) enum Form {
@@ -944,17 +955,7 @@ where
         }
         PhysOp::Sort { input, keys } => {
             let child = build_executor(input, engine, catalog)?;
-            let sort_keys: Vec<(usize, SortDir)> = keys
-                .iter()
-                .map(|(col, dir)| {
-                    let dir = match dir {
-                        OrderDir::Asc => SortDir::Asc,
-                        OrderDir::Desc => SortDir::Desc,
-                    };
-                    (*col, dir)
-                })
-                .collect();
-            Ok(Box::new(Sort::new(child, sort_keys)?))
+            Ok(Box::new(Sort::new(child, sort_keys(keys))?))
         }
         PhysOp::Limit { input, max_rows } => {
             // NOTE (DB-79, design deviation): a LIMIT's input stays in row
@@ -962,7 +963,9 @@ where
             // below a LIMIT it would evaluate rows the LIMIT never takes: an
             // error in such a row would fail a statement the row models
             // answer (`faults_for_rows_or_values_not_needed_do_not_fail_the_statement`).
-            // Owner question: how a batch LIMIT (design step 7) stops its input.
+            // DB-95: `build_batch` builds a batch LIMIT with a batch input
+            // (a failed batch run reruns, decision 123); this arm serves the
+            // row models.
             let child = build_child(input, engine, catalog, subqueries, correlated, Form::Row)?;
             Ok(Box::new(Limit::new(child, *max_rows)))
         }

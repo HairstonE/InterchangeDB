@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-22T10:11:53Z",
+  "finished_at": "2026-12-22T10:12:49Z",
+  "model": "claude-opus-5-5",
+  "task": 333,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 54465,
+    "stop_reason": "end_turn",
+    "session_id": "807ea0e2-6d24-4cbf-b18a-78b74512279b",
+    "total_cost_usd": 1.6530052000000004,
+    "usage": {
+      "input_tokens": 12,
+      "cache_creation_input_tokens": 174426,
+      "cache_read_input_tokens": 837946,
+      "output_tokens": 4498,
+      "output_tokens_details": {
+        "thinking_tokens": 3077
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 174426,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 760,
+          "cache_read_input_tokens": 173938,
+          "cache_creation_input_tokens": 3798,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 3798
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 12,
+        "outputTokens": 4498,
+        "cacheReadInputTokens": 837946,
+        "cacheCreationInputTokens": 174426,
+        "webSearchRequests": 0,
+        "costUSD": 1.6530052000000004,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 3077,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 174426,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 7,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "I've finished checking the merged tree and I'm writing up the result: no blockers, two minor findings.\n\n{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"minor\", \"file\": \"crates/idb-sql/src/execution/batch.rs\", \"line\": 614, \"summary\": \"With a batch-form LIMIT input, a side-effecting expression below the LIMIT now runs for up to a whole batch (1024 rows) instead of only the rows the LIMIT takes, so sequences advance further.\", \"failure_scenario\": \"Under ExecModel::Batch, `SELECT nextval('s') FROM t LIMIT 1` on a table of 2000 rows: before the diff, the LIMIT's input was built in row form and nextval ran once. Now the batch Compute below BatchLimit evaluates a whole input batch, so the sequence moves by up to 1024. The next `nextval('s')` returns about 1026 instead of 2. Decision 124 allows sequence gaps, so this is a larger gap rather than a wrong answer, but it is a new visible effect of the read-ahead.\"}, {\"severity\": \"minor\", \"file\": \"crates/idb-sql/src/execution/batch_table_function.rs\", \"line\": 136, \"summary\": \"Arguments are evaluated for the whole input batch up front, before the first output row, so a fault in a later row's argument fails the batch run where the row form would already have emitted earlier rows.\", \"failure_scenario\": \"`SELECT * FROM t, generate_series(1, t.a / t.b)` where a later row has b = 0: the batch run fails on the first batch and the statement reruns under Volcano. The answer is still correct because of the decision 123 rerun; the only cost is a wasted batch run, which the module comment already states.\"}]}",
+    "ttft_ms": 11641,
+    "type": "result",
+    "duration_ms": 54715,
+    "uuid": "9b462d01-7c95-4c35-a271-48820b08e6eb",
+    "ttft_stream_ms": 4844,
+    "time_to_request_ms": 122,
+    "first_content_frame_ms": 4844,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

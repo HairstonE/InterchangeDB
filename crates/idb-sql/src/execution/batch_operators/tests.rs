@@ -24,10 +24,13 @@
 use proptest::prelude::*;
 
 use super::*;
+use crate::execution::batch_sort::{BatchLimit, BatchRowNumber, BatchSort};
 use crate::execution::kernel::tests::{cell, expression, predicate, Ty, SCHEMA, TYPES};
 use crate::execution::operators::derived_scan::DerivedScan;
 use crate::execution::test_util::picked_forms;
-use crate::execution::{Compute, Executor, Filter, Projection, UnionAll};
+use crate::execution::{
+    Compute, Executor, Filter, Limit, Projection, RowNumber, Sort, SortDir, UnionAll,
+};
 use crate::sql::ir::cast::{clear_cast_fault, take_cast_fault};
 use crate::sql::ir::expr::BinaryOp;
 use crate::sql::ir::function::FunctionId;
@@ -205,6 +208,12 @@ enum Op {
     /// A filter, then a compute, then a projection of the compute's
     /// columns in reverse order.
     Chain(Predicate, Vec<Expression>),
+    /// DB-95: a sort on these keys (none is an error in both forms).
+    Sort(Vec<(usize, SortDir)>),
+    /// DB-95: a limit of this many rows.
+    Limit(usize),
+    /// DB-95: row numbers over these partition columns.
+    RowNumber(Vec<usize>),
     /// A recursive union (DB-94) over the input as its start.
     Recursive(Recursion),
     /// Three derived scans of one shared plan over the input (DB-94), one
@@ -251,6 +260,16 @@ fn op() -> impl Strategy<Value = Op> {
         (0..4usize).prop_map(Op::Union),
         (predicate(1), proptest::collection::vec(typed(), 1..4))
             .prop_map(|(predicate, exprs)| Op::Chain(predicate, exprs)),
+        proptest::collection::vec(
+            (
+                0..WIDTH,
+                prop_oneof![Just(SortDir::Asc), Just(SortDir::Desc)]
+            ),
+            0..4
+        )
+        .prop_map(Op::Sort),
+        prop_oneof![0..3usize, 1020..1030usize, 2045..2052usize].prop_map(Op::Limit),
+        proptest::collection::vec(0..WIDTH, 0..3).prop_map(Op::RowNumber),
         recursion().prop_map(Op::Recursive),
         (any::<bool>(), prop_oneof![Just(usize::MAX), 0..3000usize])
             .prop_map(|(row_first, limit)| Op::Shared(Sharing { row_first, limit })),
@@ -467,6 +486,18 @@ fn build(op: &Op, input: &Input) -> Result<Built> {
                 )?),
             )
         }
+        Op::Sort(keys) => both(
+            Sort::new(input.rows(), keys.clone()),
+            BatchSort::new(input.batches(), keys.clone()),
+        )?,
+        Op::Limit(count) => (
+            Box::new(Limit::new(input.rows(), *count)),
+            Box::new(BatchLimit::new(input.batches(), *count)),
+        ),
+        Op::RowNumber(partition) => (
+            Box::new(RowNumber::new(input.rows(), partition.clone())),
+            Box::new(BatchRowNumber::new(input.batches(), partition.clone())),
+        ),
         Op::Chain(predicate, exprs) => {
             let reverse: Vec<usize> = (0..exprs.len()).rev().collect();
             let filter = predicate.clone().compile_with_subqueries(&[]);

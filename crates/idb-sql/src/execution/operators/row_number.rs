@@ -27,18 +27,7 @@ pub struct RowNumber {
 
 impl RowNumber {
     pub fn new(child: Box<dyn Executor>, partition: Vec<usize>) -> Self {
-        let mut schema = child.schema().clone();
-        assert!(
-            partition.iter().all(|&c| c < schema.columns.len()),
-            "partition columns index the input row"
-        );
-        schema.columns.push(ColumnDef {
-            name: "$row_number".into(),
-            ty: ColumnType::Int64,
-            nullable: false,
-            default: None,
-        });
-        schema.primary_key = vec![];
+        let schema = row_number_schema(child.schema(), &partition);
         Self {
             schema,
             child,
@@ -47,6 +36,24 @@ impl RowNumber {
             number: 0,
         }
     }
+}
+
+/// The input's schema and the `$row_number` column; shared with the batch
+/// form (`batch_sort`).
+pub(crate) fn row_number_schema(input: &Schema, partition: &[usize]) -> Schema {
+    let mut schema = input.clone();
+    assert!(
+        partition.iter().all(|&c| c < schema.columns.len()),
+        "partition columns index the input row"
+    );
+    schema.columns.push(ColumnDef {
+        name: "$row_number".into(),
+        ty: ColumnType::Int64,
+        nullable: false,
+        default: None,
+    });
+    schema.primary_key = vec![];
+    schema
 }
 
 impl Executor for RowNumber {

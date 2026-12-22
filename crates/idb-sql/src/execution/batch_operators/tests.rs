@@ -17,13 +17,16 @@
 //! upstream batches of 1024 rows or of a random size, and a source that may
 //! fail after its last row. Expressions and predicates are the kernel tests'
 //! random trees, which divide by zero, overflow and fail casts in the middle
-//! of a batch. The row form reads the same rows through a row source.
+//! of a batch. The row form reads the same rows through a row source. In
+//! half the cases the batch source gives its columns random picked-row
+//! forms (`picked_forms`, DB-91), which every operator test shares.
 
 use proptest::prelude::*;
 
 use super::*;
 use crate::execution::kernel::tests::{cell, expression, predicate, Ty, SCHEMA, TYPES};
 use crate::execution::operators::derived_scan::DerivedScan;
+use crate::execution::test_util::picked_forms;
 use crate::execution::{Compute, Executor, Filter, Projection, UnionAll};
 use crate::sql::ir::cast::{clear_cast_fault, take_cast_fault};
 use crate::sql::ir::expr::BinaryOp;
@@ -71,6 +74,9 @@ const WIDTH: usize = SCHEMA.len() + 1;
 struct Input {
     batches: Vec<Vec<Tuple>>,
     fails: bool,
+    /// The seed of the batches' column forms (`picked_forms`), or `None`
+    /// for the forms `Batch::from_rows` gives.
+    forms: Option<u64>,
 }
 
 impl Input {
@@ -80,6 +86,7 @@ impl Input {
         Input {
             batches: self.batches[range].to_vec(),
             fails,
+            forms: self.forms,
         }
     }
 
@@ -95,6 +102,7 @@ impl Input {
         Box::new(BatchSource {
             batches: self.batches.clone().into_iter(),
             fails: self.fails,
+            forms: self.forms,
             schema: schema(),
         })
     }
@@ -123,13 +131,25 @@ impl Executor for RowSource {
 pub(crate) struct BatchSource {
     pub(crate) batches: std::vec::IntoIter<Vec<Tuple>>,
     pub(crate) fails: bool,
+    /// The seed of the batches' column forms (`picked_forms`, DB-91), or
+    /// `None` for the forms `Batch::from_rows` gives.
+    pub(crate) forms: Option<u64>,
     pub(crate) schema: Schema,
 }
 
 impl BatchOperator for BatchSource {
     fn next_batch(&mut self) -> Result<Option<Batch>> {
         match self.batches.next() {
-            Some(rows) => Ok(Some(Batch::from_rows(&rows))),
+            Some(rows) => {
+                let batch = Batch::from_rows(&rows);
+                // Each batch draws its own forms: the seed moves with the
+                // batches left.
+                let left = self.batches.len() as u64;
+                Ok(Some(match self.forms {
+                    Some(seed) => picked_forms(batch, seed.wrapping_add(left)),
+                    None => batch,
+                }))
+            }
             None if self.fails => Err(Error::Internal(SOURCE_FAILS.into())),
             None => Ok(None),
         }
@@ -157,12 +177,19 @@ fn input() -> impl Strategy<Value = Input> {
     });
     let mut row: Vec<BoxedStrategy<Value>> = SCHEMA.iter().map(|&ty| cell(ty)).collect();
     row.push(prop_oneof![1 => Just(Value::Null), 3 => decimal].boxed());
-    (count, size, any::<bool>()).prop_flat_map(move |(count, size, fails)| {
+    (count, size, any::<bool>(), forms()).prop_flat_map(move |(count, size, fails, forms)| {
         proptest::collection::vec(row.clone(), count).prop_map(move |rows| Input {
             batches: rows.chunks(size).map(<[Tuple]>::to_vec).collect(),
             fails,
+            forms,
         })
     })
+}
+
+/// The seed of the column forms of a source: half the cases keep the forms
+/// `Batch::from_rows` gives, half draw picked rows (`picked_forms`, DB-91).
+pub(crate) fn forms() -> impl Strategy<Value = Option<u64>> + Clone {
+    prop_oneof![Just(None), any::<u64>().prop_map(Some)]
 }
 
 /// One operator of the contract.

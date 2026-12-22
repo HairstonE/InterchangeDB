@@ -14,9 +14,11 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int32Array, Int64Array, NullArray,
-    StringArray,
+    new_null_array, Array, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int32Array,
+    Int64Array, NullArray, StringArray, UInt32Array,
 };
+use arrow_select::concat::concat;
+use arrow_select::take::take;
 
 use crate::catalog::Schema;
 use crate::common::Result;
@@ -51,6 +53,34 @@ pub const BATCH_ROW_COUNT_MAX: usize = 1024;
 pub enum Column {
     Arrow(ArrayRef),
     Values(Vec<Value>),
+    /// Picked rows (DB-91, the design's selection vector, step 8): the
+    /// operators that only choose rows (filter, the joins) give this form,
+    /// so no value is copied until a consumer needs a flat column.
+    Picked(PickedRows),
+}
+
+/// The row number of a picked row that is NULL: an outer join's pad.
+pub(crate) const PICKED_NULL: u32 = u32::MAX;
+
+/// Row `i` of the column is row `rows[i]` of `base`, or NULL when `rows[i]`
+/// is `PICKED_NULL`.
+#[derive(Clone)]
+pub struct PickedRows {
+    /// A flat column (`Arrow` or `Values`), never a pick: `Column::pick`
+    /// composes the row numbers of a pick of a pick, so every pick is one
+    /// level deep and a read costs one index lookup.
+    base: Arc<Column>,
+    rows: Arc<[u32]>,
+}
+
+impl PickedRows {
+    pub(crate) fn base(&self) -> &Column {
+        &self.base
+    }
+
+    pub(crate) fn rows(&self) -> &Arc<[u32]> {
+        &self.rows
+    }
 }
 
 impl Column {
@@ -58,7 +88,101 @@ impl Column {
         match self {
             Column::Arrow(array) => array.len(),
             Column::Values(values) => values.len(),
+            Column::Picked(picked) => picked.rows.len(),
         }
+    }
+
+    /// Rows `rows` of `source`, in that order, `PICKED_NULL` a NULL; no
+    /// value is copied. A pick of a pick composes the row numbers.
+    pub(crate) fn pick(source: &Arc<Column>, rows: &[u32]) -> Column {
+        let (base, rows): (Arc<Column>, Arc<[u32]>) = match source.as_ref() {
+            Column::Picked(picked) => {
+                let composed = rows.iter().map(|&row| match row {
+                    PICKED_NULL => PICKED_NULL,
+                    row => picked.rows[row as usize],
+                });
+                (picked.base.clone(), composed.collect())
+            }
+            _ => {
+                assert!(rows
+                    .iter()
+                    .all(|&row| row == PICKED_NULL || (row as usize) < source.len()));
+                (source.clone(), rows.into())
+            }
+        };
+        // The bound on chains: a base is flat, so a pick is one level deep.
+        assert!(
+            !matches!(base.as_ref(), Column::Picked(_)),
+            "a base is flat"
+        );
+        assert!(base.len() < PICKED_NULL as usize, "a row number fits u32");
+        Column::Picked(PickedRows { base, rows })
+    }
+
+    /// The column in a flat form (`Arrow` or `Values`): a pick of an Arrow
+    /// base is one `take`, of a list one gather; a flat column is itself.
+    pub(crate) fn flatten(self) -> Column {
+        let Column::Picked(picked) = self else {
+            return self;
+        };
+        let column = match picked.base.as_ref() {
+            Column::Arrow(array) => Column::Arrow(take_rows(array, &picked.rows)),
+            Column::Values(values) => Column::Values(
+                picked
+                    .rows
+                    .iter()
+                    .map(|&row| match row {
+                        PICKED_NULL => Value::Null,
+                        row => values[row as usize].clone(),
+                    })
+                    .collect(),
+            ),
+            Column::Picked(_) => unreachable!("a base is flat"),
+        };
+        assert_eq!(column.len(), picked.rows.len());
+        column
+    }
+
+    /// The columns `parts` as one, in order. Arrow arrays of one type join
+    /// as one array, an all-NULL part taking the type of the others; any
+    /// other mix joins as values, which keep each value's variant.
+    ///
+    /// NOTE: an all-NULL part joined a mix of values before DB-91; a NULL is
+    /// NULL in either form, and the Arrow form keeps the kernels on.
+    pub(crate) fn concat(parts: Vec<Column>) -> Column {
+        let parts: Vec<Column> = parts.into_iter().map(Column::flatten).collect();
+        let arrays: Option<Vec<&ArrayRef>> = parts
+            .iter()
+            .map(|part| match part {
+                Column::Arrow(array) => Some(array),
+                _ => None,
+            })
+            .collect();
+        let Some(arrays) = arrays else {
+            return Column::Values(parts.into_iter().flat_map(column_values).collect());
+        };
+        let typed = arrays
+            .iter()
+            .find(|array| !array.as_any().is::<NullArray>());
+        let Some(typed) = typed.map(|array| array.data_type()) else {
+            let len = arrays.iter().map(|array| array.len()).sum();
+            return Column::Arrow(Arc::new(NullArray::new(len)));
+        };
+        let one_type = arrays
+            .iter()
+            .all(|array| array.data_type() == typed || array.as_any().is::<NullArray>());
+        if !one_type {
+            return Column::Values(parts.into_iter().flat_map(column_values).collect());
+        }
+        let arrays: Vec<ArrayRef> = arrays
+            .iter()
+            .map(|array| match array.as_any().is::<NullArray>() {
+                true => new_null_array(typed, array.len()),
+                false => (*array).clone(),
+            })
+            .collect();
+        let refs: Vec<&dyn Array> = arrays.iter().map(|array| array.as_ref()).collect();
+        Column::Arrow(concat(&refs).expect("arrays of one type"))
     }
 
     /// The column of `values`, in the form `Batch::from_rows` gives it.
@@ -135,6 +259,10 @@ impl Batch {
 
     pub fn columns(&self) -> &[Column] {
         &self.columns
+    }
+
+    pub(crate) fn into_columns(self) -> Vec<Column> {
+        self.columns
     }
 
     /// The rows of the batch, in order.
@@ -217,9 +345,10 @@ fn arrow_column<'a>(
 
 /// The values of `column`, in row order: the inverse of `arrow_column`.
 pub(crate) fn column_values(column: Column) -> Vec<Value> {
-    let array = match column {
+    let array = match column.flatten() {
         Column::Values(values) => return values,
         Column::Arrow(array) => array,
+        Column::Picked(_) => unreachable!("a flat column"),
     };
     let any = array.as_any();
     fn values<T>(items: impl Iterator<Item = Option<T>>, wrap: impl Fn(T) -> Value) -> Vec<Value> {
@@ -242,6 +371,26 @@ pub(crate) fn column_values(column: Column) -> Vec<Value> {
     } else {
         unreachable!("a batch holds only the arrays `arrow_column` builds")
     }
+}
+
+/// Rows `rows` of `array`, `PICKED_NULL` a NULL, as one array of its type.
+pub(crate) fn take_rows(array: &ArrayRef, rows: &[u32]) -> ArrayRef {
+    let taken = if !rows.contains(&PICKED_NULL) {
+        let indices = UInt32Array::from_iter_values(rows.iter().copied());
+        take(array.as_ref(), &indices, None).expect("rows of the base")
+    } else if array.is_empty() {
+        // Only pads: an empty base has no row for `take` to read.
+        assert!(rows.iter().all(|&row| row == PICKED_NULL));
+        new_null_array(array.data_type(), rows.len())
+    } else {
+        let indices: UInt32Array = rows
+            .iter()
+            .map(|&row| (row != PICKED_NULL).then_some(row))
+            .collect();
+        take(array.as_ref(), &indices, None).expect("rows of the base")
+    };
+    assert_eq!(taken.len(), rows.len());
+    taken
 }
 
 /// A pull operator that yields batches. `Ok(None)` ends the stream, and
@@ -459,7 +608,7 @@ mod tests {
     use super::*;
     use crate::catalog::{ColumnDef, TableId};
     use crate::common::Error;
-    use crate::execution::test_util::VecExecutor;
+    use crate::execution::test_util::{picked_forms, VecExecutor};
     use crate::types::{ColumnType, Decimal};
     use proptest::prelude::*;
 
@@ -684,6 +833,7 @@ mod tests {
         let form = match &column {
             Column::Arrow(array) => format!("{:?}", array.data_type()),
             Column::Values(_) => "Values".to_string(),
+            Column::Picked(_) => "Picked".to_string(),
         };
         (form, exact(&[column_values(column)]))
     }
@@ -768,6 +918,109 @@ mod tests {
                 || Column::Arrow(Arc::new(NullArray::new(0))))), expected.clone());
             prop_assert_eq!(&expected.0, expected_form(&values));
             prop_assert_eq!(expected.1, exact(&[values]));
+        }
+    }
+
+    // WHAT: a picked-row column gives the values of the flat column built
+    // from the same rows, through every reader (`column_values`, `flatten`,
+    // `into_rows`), for every `Value` variant. WHY (DB-91, path 4): every
+    // consumer reads picks through these; a wrong row number or a lost NULL
+    // changes an answer. HOW: random lists (`value_list`, every variant and
+    // mix, empty, up to 1024) put into random picked forms by
+    // `picked_forms` (repeats, out of order, NULL marker, unread base rows,
+    // picks of picks, Arrow and list bases), compared exactly.
+    proptest! {
+        #[test]
+        fn picked_rows_equal_the_flat_column(values in value_list(), seed in any::<u64>()) {
+            let len = values.len();
+            let flat = Batch::from_columns(vec![Column::from_values(values.clone())], len);
+            let picked = picked_forms(flat, seed);
+            let column = picked.columns()[0].clone();
+            prop_assert_eq!(column.len(), len);
+            let expected = exact(std::slice::from_ref(&values));
+            prop_assert_eq!(exact(&[column_values(column.clone())]), expected.clone());
+            let flattened = column.flatten();
+            prop_assert!(!matches!(flattened, Column::Picked(_)));
+            prop_assert_eq!(exact(&[column_values(flattened)]), expected);
+            let rows: Vec<Tuple> = values.into_iter().map(|value| vec![value]).collect();
+            prop_assert_eq!(exact(&picked.into_rows()), exact(&rows));
+        }
+    }
+
+    // WHAT: picks of picks, up to four deep, give the rows the same row
+    // numbers give over a plain list, and stay one level deep. WHY: the
+    // bound on chains is that `Column::pick` composes; composing in the
+    // wrong order or losing a NULL marker on the way changes rows. HOW:
+    // random row numbers (in range or the NULL marker) at each level,
+    // against the same picks applied to a `Vec<Value>` reference.
+    proptest! {
+        #[test]
+        fn a_pick_of_a_pick_composes(
+            values in value_list(),
+            levels in proptest::collection::vec(
+                proptest::collection::vec(prop_oneof![1 => Just(None), 4 => any::<u32>().prop_map(Some)], 0..40),
+                1..5,
+            ),
+        ) {
+            let mut column = Arc::new(Column::from_values(values.clone()));
+            let mut reference = values;
+            for level in levels {
+                let rows: Vec<u32> = level
+                    .iter()
+                    .map(|row| match (row, reference.len()) {
+                        (Some(row), len) if len > 0 => row % len as u32,
+                        _ => PICKED_NULL,
+                    })
+                    .collect();
+                reference = rows
+                    .iter()
+                    .map(|&row| match row {
+                        PICKED_NULL => Value::Null,
+                        row => reference[row as usize].clone(),
+                    })
+                    .collect();
+                let picked = Column::pick(&column, &rows);
+                let Column::Picked(inner) = &picked else { panic!("a pick") };
+                prop_assert!(!matches!(inner.base(), Column::Picked(_)), "one level deep");
+                column = Arc::new(picked);
+            }
+            let column = Arc::try_unwrap(column).unwrap_or_else(|shared| (*shared).clone());
+            prop_assert_eq!(exact(&[column_values(column)]), exact(&[reference]));
+        }
+    }
+
+    // WHAT: `Column::concat` keeps every value of its parts in order, any
+    // form, and joins Arrow parts of one type, all-NULL parts included, as
+    // one Arrow array. WHY: the joins hold their inner side as one concat;
+    // a lost or reordered value changes a join's answer. HOW: random parts
+    // in random picked forms, against the concatenated values.
+    proptest! {
+        #[test]
+        fn concat_keeps_every_value_in_order(
+            parts in proptest::collection::vec((value_list(), any::<u64>()), 0..4),
+        ) {
+            let mut expected = Vec::new();
+            let columns: Vec<Column> = parts
+                .into_iter()
+                .map(|(values, seed)| {
+                    let len = values.len();
+                    expected.extend(values.iter().cloned());
+                    let batch = Batch::from_columns(vec![Column::from_values(values)], len);
+                    picked_forms(batch, seed).into_columns().remove(0)
+                })
+                .collect();
+            let arrow_parts = columns.iter().all(|column| matches!(column.clone().flatten(), Column::Arrow(_)));
+            let typed: std::collections::HashSet<String> = columns
+                .iter()
+                .filter_map(|column| match column.clone().flatten() {
+                    Column::Arrow(array) if !array.as_any().is::<NullArray>() => Some(format!("{:?}", array.data_type())),
+                    _ => None,
+                })
+                .collect();
+            let joined = Column::concat(columns);
+            prop_assert_eq!(joined.len(), expected.len());
+            prop_assert_eq!(arrow_parts && typed.len() <= 1, matches!(joined, Column::Arrow(_)));
+            prop_assert_eq!(exact(&[column_values(joined)]), exact(&[expected]));
         }
     }
 }

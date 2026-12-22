@@ -27,10 +27,11 @@ use proptest::prelude::*;
 use super::*;
 use crate::catalog::{ColumnDef, TableId};
 use crate::execution::batch_operators::tests::{
-    drain_batches, drain_rows, BatchSource, Outcome, RowSource,
+    drain_batches, drain_rows, forms, BatchSource, Outcome, RowSource,
 };
 use crate::execution::{Executor, JoinPredicate, NestedLoopJoin, Tuple};
 use crate::sql::ir::expr::CompareOp;
+use crate::types::Value;
 use crate::types::{ColumnType, Decimal, Float8};
 
 const WIDTH: usize = 3;
@@ -60,6 +61,8 @@ fn schema(name: &str) -> Schema {
 struct Side {
     batches: Vec<Vec<Tuple>>,
     fails: bool,
+    /// The seed of the batch source's column forms (`picked_forms`).
+    forms: Option<u64>,
 }
 
 impl Side {
@@ -75,6 +78,7 @@ impl Side {
         Box::new(BatchSource {
             batches: self.batches.clone().into_iter(),
             fails: self.fails,
+            forms: self.forms,
             schema: schema("s"),
         })
     }
@@ -83,8 +87,8 @@ impl Side {
 fn side(count: impl Strategy<Value = usize>) -> impl Strategy<Value = Side> {
     let max = BATCH_ROW_COUNT_MAX;
     let size = prop_oneof![Just(max), 1..=max];
-    (count, size, 1..6i64, any::<bool>(), any::<bool>()).prop_flat_map(
-        |(count, size, domain, mixed, fails)| {
+    (count, size, 1..6i64, any::<bool>(), any::<bool>(), forms()).prop_flat_map(
+        |(count, size, domain, mixed, fails, forms)| {
             let number = (0..domain, 0..4u8).prop_map(move |(x, variant)| match variant {
                 _ if !mixed => Value::Int32(x as i32),
                 0 => Value::Int32(x as i32),
@@ -103,6 +107,7 @@ fn side(count: impl Strategy<Value = usize>) -> impl Strategy<Value = Side> {
             proptest::collection::vec(row, count).prop_map(move |rows| Side {
                 batches: rows.chunks(size).map(<[Tuple]>::to_vec).collect(),
                 fails,
+                forms,
             })
         },
     )
@@ -262,6 +267,7 @@ fn a_row_with_more_matches_than_one_batch_keeps_the_row_join_order() {
     let side = |rows: Vec<Tuple>| Side {
         batches: rows.chunks(700).map(<[Tuple]>::to_vec).collect(),
         fails: false,
+        forms: None,
     };
     let on = |op, limit| {
         let key = Predicate::Compare {
@@ -322,10 +328,12 @@ fn an_empty_upstream_batch_is_skipped() {
             outer: Side {
                 batches: vec![vec![], rows(&[1, 3]), vec![], rows(&[2])],
                 fails: false,
+                forms: None,
             },
             inner: Side {
                 batches: vec![rows(&[1, 2])],
                 fails: false,
+                forms: None,
             },
         };
         let expected = row_outcome(&case);

@@ -38,7 +38,7 @@ use arrow_array::{
 use arrow_ord::cmp;
 use arrow_select::{interleave::interleave, take::take};
 
-use crate::execution::batch::{column_values, Batch, Column};
+use crate::execution::batch::{column_values, take_rows, Batch, Column};
 use crate::sql::ir::cast::cast_value;
 use crate::sql::ir::expr::{
     eval_compare, float8_op, BinaryOp, CompareOp, CorrelatedEvaluator, Expression, InSubquerySet,
@@ -118,11 +118,40 @@ impl Default for RowsOnce {
     }
 }
 
-/// The columns a kernel reads: the batch's Arrow arrays, `None` for a
-/// `Column::Values` column (a kernel that reads one declines).
+/// The columns a kernel reads: the batch's Arrow arrays and picks of Arrow
+/// arrays, `None` for a list of `Value` or a pick of one (a kernel that
+/// reads one declines).
 struct Input {
-    columns: Vec<Option<ArrayRef>>,
+    columns: Vec<Option<InputColumn>>,
     row_count: usize,
+}
+
+/// One column of an `Input`: rows `rows` of `array` (all of them, in order,
+/// for `None`), made flat on its first read, so a column no kernel reads is
+/// never copied.
+struct InputColumn {
+    array: ArrayRef,
+    rows: Option<Arc<[u32]>>,
+    flat: OnceCell<ArrayRef>,
+}
+
+impl InputColumn {
+    fn new(array: ArrayRef, rows: Option<Arc<[u32]>>) -> InputColumn {
+        InputColumn {
+            array,
+            rows,
+            flat: OnceCell::new(),
+        }
+    }
+
+    fn read(&self) -> ArrayRef {
+        let Some(rows) = &self.rows else {
+            return self.array.clone();
+        };
+        let flat = self.flat.get_or_init(|| take_rows(&self.array, rows));
+        assert_eq!(flat.len(), rows.len());
+        flat.clone()
+    }
 }
 
 impl Input {
@@ -131,7 +160,13 @@ impl Input {
             .columns()
             .iter()
             .map(|column| match column {
-                Column::Arrow(array) => Some(array.clone()),
+                Column::Arrow(array) => Some(InputColumn::new(array.clone(), None)),
+                Column::Picked(picked) => match picked.base() {
+                    Column::Arrow(array) => {
+                        Some(InputColumn::new(array.clone(), Some(picked.rows().clone())))
+                    }
+                    _ => None,
+                },
                 Column::Values(_) => None,
             })
             .collect();
@@ -141,19 +176,28 @@ impl Input {
         }
     }
 
-    /// The rows at `rows` (indexes into this input), in that order.
+    /// The array of column `index`; `None` for a column no kernel reads.
+    fn column(&self, index: usize) -> Option<ArrayRef> {
+        self.columns.get(index)?.as_ref().map(InputColumn::read)
+    }
+
+    /// The rows at `rows` (indexes into this input), in that order: picks
+    /// of the same arrays, composed, so no value is copied here.
     fn take(&self, rows: &[usize]) -> Input {
         assert!(rows.iter().all(|&row| row < self.row_count));
-        let indices = UInt32Array::from_iter_values(
-            rows.iter()
-                .map(|&row| u32::try_from(row).expect("a batch row index fits u32")),
-        );
         let columns = self
             .columns
             .iter()
             .map(|column| {
-                column.as_ref().map(|array| {
-                    take(array.as_ref(), &indices, None).expect("the indices are rows of the input")
+                column.as_ref().map(|column| {
+                    let picked: Arc<[u32]> = rows
+                        .iter()
+                        .map(|&row| match &column.rows {
+                            Some(base_rows) => base_rows[row],
+                            None => u32::try_from(row).expect("a batch row index fits u32"),
+                        })
+                        .collect();
+                    InputColumn::new(column.array.clone(), Some(picked))
                 })
             })
             .collect();
@@ -170,6 +214,7 @@ fn arrow_of(values: Vec<Value>) -> Result<ArrayRef, Fallback> {
     match Column::from_values(values) {
         Column::Arrow(array) => Ok(array),
         Column::Values(_) => Err(Fallback),
+        Column::Picked(_) => unreachable!("`from_values` gives a flat column"),
     }
 }
 
@@ -180,12 +225,7 @@ fn is_null_array(array: &ArrayRef) -> bool {
 fn evaluate(expression: &Expression, input: &Input) -> Result<ArrayRef, Fallback> {
     let array = match expression {
         // `get`: a batch of zero rows has zero columns.
-        Expression::Column(index) => input
-            .columns
-            .get(*index)
-            .cloned()
-            .flatten()
-            .ok_or(Fallback)?,
+        Expression::Column(index) => input.column(*index).ok_or(Fallback)?,
         Expression::Literal(value) => {
             // One row, repeated by `take`: `from_values` of the whole batch
             // would build a row per value (measured 4 times the row path).
@@ -366,8 +406,8 @@ fn compare(op: CompareOp, left: &ArrayRef, right: &ArrayRef) -> Result<BooleanAr
 /// side runs only on the rows the left side leaves open, as in the row
 /// evaluator, so it cannot fail on a row the left side decides.
 ///
-/// NOTE: the open rows are a copy of every column of the input (`take`), not
-/// a selection vector, which the design leaves to step 8.
+/// The open rows are picks of the input's columns (`Input::take`, DB-91):
+/// only a column the right side reads is copied.
 fn kleene(
     left: &Predicate,
     right: &Predicate,

@@ -6,10 +6,12 @@
 //!
 //! The keys are the row join's: `normalized_key` puts each key part in the
 //! form whose equality agrees with `Value::compare_sql`, and a NULL part
-//! matches nothing. The build side and the table are the row join's too
-//! (`HashTable`, `KeptHashTable`): the inner rows by key, built when the
-//! first outer batch arrives, and an outer key is evaluated only when the
-//! table is not empty (see the NOTEs on `HashJoin`).
+//! matches nothing. The table is built when the first outer batch arrives,
+//! and an outer key is evaluated only when the table is not empty (see the
+//! NOTEs on `HashJoin`). A semi or anti join's table is the row join's
+//! (`HashTable`, `KeptHashTable`); an inner or LEFT OUTER join holds its
+//! inner rows as columns (`BuildSide`), and its output picks rows of both
+//! sides (`Column::pick`, DB-91), so no value is copied.
 //!
 //! Errors follow the rule of `batch_operators` (decision 123): a batch run
 //! that ends in an error runs again under `Volcano`. NOTE: this join evaluates
@@ -17,30 +19,47 @@
 //! first NULL part, so it may fail where the row join does not; the rerun
 //! then gives the row join's answer.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::UInt32Array;
-use arrow_select::take::take;
-
 use crate::catalog::Schema;
-use crate::common::Result;
-use crate::execution::batch::{column_values, Batch, BatchOperator, Column, BATCH_ROW_COUNT_MAX};
+use crate::common::{Error, Result};
+use crate::execution::batch::{
+    column_values, Batch, BatchOperator, Column, BATCH_ROW_COUNT_MAX, PICKED_NULL,
+};
 use crate::execution::batch_operators::{passing, select};
 use crate::execution::kernel::{ColumnExpression, RowsOnce};
 use crate::execution::operators::join::{concat_schemas, normalized_key, HashTable};
-use crate::execution::{KeptHashTable, Tuple};
+use crate::execution::KeptHashTable;
 use crate::sql::ir::expr::{Expression, InSubquerySet, Predicate};
 use crate::sql::ir::logical::JoinKind;
 use crate::types::Value;
 
-/// The value a NULL pad refers to in `joined`.
-static NULL: Value = Value::Null;
+/// The hash key of each row of a batch; `None` for a NULL part or an empty
+/// table.
+type Keys = Vec<Option<Vec<Value>>>;
+
+/// The build side of an inner or LEFT OUTER join: the inner rows as one set
+/// of columns, joined once when the table is built, and each key's row
+/// numbers in build order.
+///
+/// NOTE: before DB-91 the table held the inner rows as rows (the row join's
+/// `HashTable`), and each output batch built its inner columns again from
+/// those values. A semi or anti join still uses `HashTable`, which holds
+/// keys only, so the kept table of a recursive step (DB-60) serves both
+/// forms.
+#[derive(Default)]
+struct BuildSide {
+    columns: Vec<Arc<Column>>,
+    rows_by_key: HashMap<Vec<Value>, Vec<u32>>,
+}
 
 /// One outer batch being probed, and how far.
 struct Probe {
-    batch: Batch,
-    /// Each row's hash key; `None` for a NULL part or an empty table.
-    keys: Vec<Option<Vec<Value>>>,
+    /// The batch's columns, shared by the picks of every output chunk.
+    columns: Vec<Arc<Column>>,
+    row_count: usize,
+    keys: Keys,
     /// The row being probed, and its next match.
     row: usize,
     match_index: usize,
@@ -50,9 +69,9 @@ struct Probe {
 }
 
 /// One step of a probe, in output order.
-enum Slot<'a> {
+enum Slot {
     /// A candidate pair: the outer row and an inner row with its key.
-    Pair(u32, &'a Tuple),
+    Pair(u32, u32),
     /// The outer row's matches are done.
     End(u32),
 }
@@ -64,8 +83,11 @@ pub struct BatchHashJoin {
     /// The build side until the first outer batch arrives; `None` once the
     /// table is built, or from the start when `kept` holds it.
     inner: Option<Box<dyn BatchOperator>>,
+    /// The keys of a semi or anti join; empty for the other kinds.
     table: Arc<HashTable>,
     kept: Option<KeptHashTable>,
+    /// The inner rows of an inner or LEFT OUTER join; empty for the others.
+    build: BuildSide,
     outer_keys: Vec<ColumnExpression>,
     inner_keys: Vec<ColumnExpression>,
     kind: JoinKind,
@@ -130,6 +152,7 @@ impl BatchHashJoin {
             inner,
             table: built.unwrap_or_default(),
             kept,
+            build: BuildSide::default(),
             outer_keys: compile(outer_keys),
             inner_keys: compile(inner_keys),
             kind,
@@ -139,14 +162,18 @@ impl BatchHashJoin {
         }
     }
 
+    fn keys_only(&self) -> bool {
+        matches!(self.kind, JoinKind::Semi | JoinKind::Anti)
+    }
+
     /// The hash key of each row of `batch` (`normalized_key`).
-    fn keys(parts: &[ColumnExpression], batch: &Batch) -> Vec<Option<Vec<Value>>> {
+    fn keys(parts: &[ColumnExpression], batch: &Batch) -> Keys {
         let rows = RowsOnce::new();
         let mut parts: Vec<std::vec::IntoIter<Value>> = parts
             .iter()
             .map(|part| column_values(part.evaluate_with(batch, &rows)).into_iter())
             .collect();
-        let keys: Vec<Option<Vec<Value>>> = (0..batch.row_count())
+        let keys: Keys = (0..batch.row_count())
             .map(|_| {
                 // Every part's value of the row is taken, NULL or not, so the
                 // parts stay at the same row.
@@ -161,43 +188,71 @@ impl BatchHashJoin {
         keys
     }
 
-    /// Drain the build side into the table, as `HashJoin::build_table`.
-    ///
-    /// NOTE: the table holds the inner rows as rows, the row join's
-    /// `HashTable`, so the build side costs the row join's memory and the
-    /// kept table of a recursive step (DB-60) serves both forms. The cost is
-    /// that `joined` builds the inner columns of each output batch again
-    /// from values. A column form of the build side would need a second
-    /// table type; that is a measured choice for a later step.
+    /// Drain the build side into the table, as `HashJoin::build_table`: the
+    /// keys of a semi or anti join, the rows of the other kinds.
     fn build_table(&mut self, mut inner: Box<dyn BatchOperator>) -> Result<()> {
-        assert!(self.table.is_empty());
-        let keys_only = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
+        assert!(self.table.is_empty() && self.build.rows_by_key.is_empty());
+        // A kept table exists only for a semi or anti join.
+        assert!(self.kept.is_none() || self.keys_only());
+        if !self.keys_only() {
+            return self.build_rows(inner);
+        }
         let mut table = HashTable::new();
         while let Some(batch) = inner.next_batch()? {
-            let keys = Self::keys(&self.inner_keys, &batch);
-            if keys_only {
-                for key in keys.into_iter().flatten() {
-                    table.entry(key).or_default();
-                }
-                continue;
-            }
-            for (key, row) in keys.into_iter().zip(batch.into_rows()) {
-                if let Some(key) = key {
-                    table.entry(key).or_default().push(row);
-                }
+            for key in Self::keys(&self.inner_keys, &batch).into_iter().flatten() {
+                table.entry(key).or_default();
             }
         }
         self.table = Arc::new(table);
         if let Some(kept) = &self.kept {
-            assert!(keys_only);
             // As in `HashJoin::build_table`: equal tables, the first kept.
             self.table = kept.get_or_init(|| self.table.clone()).clone();
         }
         Ok(())
     }
 
-    /// The next outer batch with rows, its keys evaluated; `None` at the end.
-    fn next_probe(&mut self) -> Result<Option<Probe>> {
+    /// The `BuildSide` of an inner or LEFT OUTER join. A side of
+    /// `PICKED_NULL` rows or more has no row number; it fails, and the
+    /// statement runs again under `Volcano` (decision 123).
+    fn build_rows(&mut self, mut inner: Box<dyn BatchOperator>) -> Result<()> {
+        let mut parts: Vec<Vec<Column>> = vec![Vec::new(); self.right_width];
+        let mut rows_by_key: HashMap<Vec<Value>, Vec<u32>> = HashMap::new();
+        let mut row_count = 0usize;
+        while let Some(batch) = inner.next_batch()? {
+            if row_count + batch.row_count() >= PICKED_NULL as usize {
+                return Err(Error::Internal(
+                    "the build side of a batch hash join has too many rows".into(),
+                ));
+            }
+            let keys = Self::keys(&self.inner_keys, &batch);
+            for (offset, key) in keys.into_iter().enumerate() {
+                if let Some(key) = key {
+                    rows_by_key
+                        .entry(key)
+                        .or_default()
+                        .push((row_count + offset) as u32);
+                }
+            }
+            row_count += batch.row_count();
+            assert_eq!(batch.columns().len(), self.right_width);
+            for (part, column) in parts.iter_mut().zip(batch.into_columns()) {
+                part.push(column);
+            }
+        }
+        let columns: Vec<Arc<Column>> = parts
+            .into_iter()
+            .map(|part| Arc::new(Column::concat(part)))
+            .collect();
+        assert!(columns.iter().all(|column| column.len() == row_count));
+        self.build = BuildSide {
+            columns,
+            rows_by_key,
+        };
+        Ok(())
+    }
+
+    /// The next outer batch with rows and its keys; `None` at the end.
+    fn next_outer(&mut self) -> Result<Option<(Batch, Keys)>> {
         // Ends: each pass takes a batch of a finite input.
         while let Some(batch) = self.outer.next_batch()? {
             if batch.row_count() == 0 {
@@ -207,28 +262,26 @@ impl BatchHashJoin {
                 self.build_table(inner)?;
             }
             // An empty table matches nothing: no outer key is evaluated.
-            let keys = if self.table.is_empty() {
+            let empty = match self.keys_only() {
+                true => self.table.is_empty(),
+                false => self.build.rows_by_key.is_empty(),
+            };
+            let keys = if empty {
                 vec![None; batch.row_count()]
             } else {
                 Self::keys(&self.outer_keys, &batch)
             };
             assert_eq!(keys.len(), batch.row_count());
-            return Ok(Some(Probe {
-                batch,
-                keys,
-                row: 0,
-                match_index: 0,
-                kept_pair: false,
-            }));
+            return Ok(Some((batch, keys)));
         }
         Ok(None)
     }
 
-    /// The outer rows of `probe` a semi or anti join keeps, or `None` for none.
-    fn semi_or_anti(&self, probe: &Probe) -> Option<Batch> {
+    /// The outer rows of `batch` a semi or anti join keeps, or `None` for
+    /// none.
+    fn semi_or_anti(&self, batch: Batch, keys: &Keys) -> Option<Batch> {
         let semi = self.kind == JoinKind::Semi;
-        let keep: arrow_array::BooleanArray = probe
-            .keys
+        let keep: arrow_array::BooleanArray = keys
             .iter()
             .map(|key| {
                 let found = key.as_ref().is_some_and(|k| self.table.contains_key(k));
@@ -237,8 +290,8 @@ impl BatchHashJoin {
             .collect();
         match keep.true_count() {
             0 => None,
-            count if count == probe.batch.row_count() => Some(probe.batch.clone()),
-            count => Some(select(&probe.batch, &keep, count)),
+            count if count == batch.row_count() => Some(batch),
+            count => Some(select(batch, &keep, count)),
         }
     }
 
@@ -246,20 +299,20 @@ impl BatchHashJoin {
     /// pair, or the end of a row that had no match, takes one; the end of a
     /// row that had matches takes none. So a chunk's output, a kept pair or
     /// a pad per slot at most, fits one batch.
-    fn slots<'a>(table: &'a HashTable, probe: &mut Probe) -> Vec<Slot<'a>> {
+    fn slots(rows_by_key: &HashMap<Vec<Value>, Vec<u32>>, probe: &mut Probe) -> Vec<Slot> {
         let mut slots = Vec::new();
         let mut cost = 0;
-        while probe.row < probe.batch.row_count() && cost < BATCH_ROW_COUNT_MAX {
+        while probe.row < probe.row_count && cost < BATCH_ROW_COUNT_MAX {
             let row = probe.row as u32;
             let matches = probe.keys[probe.row]
                 .as_ref()
-                .and_then(|key| table.get(key))
+                .and_then(|key| rows_by_key.get(key))
                 .map_or(&[][..], Vec::as_slice);
             if matches.is_empty() {
                 cost += 1;
             }
             let take = (matches.len() - probe.match_index).min(BATCH_ROW_COUNT_MAX - cost);
-            for inner in &matches[probe.match_index..probe.match_index + take] {
+            for &inner in &matches[probe.match_index..probe.match_index + take] {
                 slots.push(Slot::Pair(row, inner));
             }
             cost += take;
@@ -276,28 +329,21 @@ impl BatchHashJoin {
     }
 
     /// The batch of outer rows `rows` of `outer`, each joined to its inner
-    /// row or, for `None`, to NULLs.
-    fn joined(&self, outer: &Batch, rows: &[u32], inner: &[Option<&Tuple>]) -> Batch {
+    /// row `inner`, or to NULLs for `PICKED_NULL`: picks of both sides.
+    fn joined(&self, outer: &[Arc<Column>], rows: &[u32], inner: &[u32]) -> Batch {
         assert_eq!(rows.len(), inner.len());
-        let indices = UInt32Array::from(rows.to_vec());
-        let mut columns: Vec<Column> = outer
-            .columns()
+        assert!(!rows.contains(&PICKED_NULL), "every pair has its outer row");
+        assert_eq!(self.build.columns.len(), self.right_width);
+        let columns: Vec<Column> = outer
             .iter()
-            .map(|column| match column {
-                Column::Arrow(array) => {
-                    Column::Arrow(take(array, &indices, None).expect("indices of the batch"))
-                }
-                Column::Values(values) => {
-                    Column::Values(rows.iter().map(|&i| values[i as usize].clone()).collect())
-                }
-            })
+            .map(|column| Column::pick(column, rows))
+            .chain(
+                self.build
+                    .columns
+                    .iter()
+                    .map(|column| Column::pick(column, inner)),
+            )
             .collect();
-        for index in 0..self.right_width {
-            // A NULL pad is a reference to `NULL`, so no value is cloned
-            // unless the column stays a list.
-            let values = inner.iter().map(|row| row.map_or(&NULL, |row| &row[index]));
-            columns.push(Column::from_refs(values, inner.len()));
-        }
         assert_eq!(columns.len(), self.schema.columns.len());
         Batch::from_columns(columns, rows.len())
     }
@@ -305,8 +351,8 @@ impl BatchHashJoin {
     /// The output of one chunk of an inner or LEFT OUTER probe, in the row
     /// join's order; `None` when it has no row.
     fn chunk(&self, probe: &mut Probe) -> Option<Batch> {
-        let slots = Self::slots(&self.table, probe);
-        let pairs: Vec<(u32, &Tuple)> = slots
+        let slots = Self::slots(&self.build.rows_by_key, probe);
+        let pairs: Vec<(u32, u32)> = slots
             .iter()
             .filter_map(|slot| match slot {
                 Slot::Pair(row, inner) => Some((*row, *inner)),
@@ -315,9 +361,8 @@ impl BatchHashJoin {
             .collect();
         let pass = match &self.residual {
             Some(residual) if !pairs.is_empty() => {
-                let (rows, inner): (Vec<u32>, Vec<Option<&Tuple>>) =
-                    pairs.iter().map(|&(row, inner)| (row, Some(inner))).unzip();
-                let candidates = self.joined(&probe.batch, &rows, &inner);
+                let (rows, inner): (Vec<u32>, Vec<u32>) = pairs.iter().copied().unzip();
+                let candidates = self.joined(&probe.columns, &rows, &inner);
                 let pass = passing(&residual.evaluate(&candidates));
                 assert_eq!(pass.len(), pairs.len());
                 pass.values().iter().collect()
@@ -328,24 +373,24 @@ impl BatchHashJoin {
         let (mut rows, mut inner) = (Vec::new(), Vec::new());
         for slot in slots {
             match slot {
-                Slot::Pair(row, tuple) => {
+                Slot::Pair(row, inner_row) => {
                     if pass.next().expect("a verdict per pair") {
                         probe.kept_pair = true;
                         rows.push(row);
-                        inner.push(Some(tuple));
+                        inner.push(inner_row);
                     }
                 }
                 Slot::End(row) => {
                     if self.kind == JoinKind::LeftOuter && !probe.kept_pair {
                         rows.push(row);
-                        inner.push(None);
+                        inner.push(PICKED_NULL);
                     }
                     probe.kept_pair = false;
                 }
             }
         }
         assert!(pass.next().is_none() && rows.len() <= BATCH_ROW_COUNT_MAX);
-        (!rows.is_empty()).then(|| self.joined(&probe.batch, &rows, &inner))
+        (!rows.is_empty()).then(|| self.joined(&probe.columns, &rows, &inner))
     }
 }
 
@@ -357,22 +402,29 @@ impl BatchOperator for BatchHashJoin {
         loop {
             let mut probe = match self.probe.take() {
                 Some(probe) => probe,
-                None => match self.next_probe()? {
-                    Some(probe) => probe,
+                None => match self.next_outer()? {
                     None => return Ok(None),
+                    Some((batch, keys)) if self.keys_only() => {
+                        match self.semi_or_anti(batch, &keys) {
+                            Some(batch) => return Ok(Some(batch)),
+                            None => continue,
+                        }
+                    }
+                    Some((batch, keys)) => Probe {
+                        row_count: batch.row_count(),
+                        columns: batch.into_columns().into_iter().map(Arc::new).collect(),
+                        keys,
+                        row: 0,
+                        match_index: 0,
+                        kept_pair: false,
+                    },
                 },
             };
-            if matches!(self.kind, JoinKind::Semi | JoinKind::Anti) {
-                match self.semi_or_anti(&probe) {
-                    Some(batch) => return Ok(Some(batch)),
-                    None => continue,
-                }
-            }
             // Each chunk moves the probe on, so this loop ends.
             let before = (probe.row, probe.match_index);
             let output = self.chunk(&mut probe);
             assert!((probe.row, probe.match_index) > before, "a chunk moves on");
-            if probe.row < probe.batch.row_count() {
+            if probe.row < probe.row_count {
                 self.probe = Some(probe);
             }
             if let Some(batch) = output {

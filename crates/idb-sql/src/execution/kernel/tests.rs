@@ -15,13 +15,16 @@
 //! rows (1025 rows are two batches, so a fault of the second batch is
 //! checked behind a clean first one). One test per difference rule of the
 //! design (1 to 5 and 7), one over random typed expression trees, and one
-//! over `Column::Values` columns, which always fall back.
+//! over `Column::Values` columns, which always fall back. Every check runs
+//! over the flat forms and again over random picked-row forms
+//! (`picked_forms`, DB-91).
 
 use proptest::prelude::*;
 use proptest::strategy::Union;
 
 use super::*;
 use crate::execution::batch::BATCH_ROW_COUNT_MAX;
+use crate::execution::test_util::picked_forms;
 use crate::sql::ir::cast::{clear_cast_fault, take_cast_fault};
 use crate::types::{ColumnType, Decimal};
 
@@ -110,38 +113,87 @@ fn row_model(expression: &Expression, rows: &[Tuple]) -> Outcome {
     (bincode::serialize(&values).unwrap(), fault)
 }
 
-/// The batches of `rows`; zero rows are one empty batch.
-fn batches(rows: &[Tuple]) -> Vec<Batch> {
-    if rows.is_empty() {
-        return vec![Batch::from_rows(&[])];
+/// The batches of `rows`; zero rows are one empty batch. With `forms`, the
+/// columns take random picked-row forms (`picked_forms`, DB-91), seeded by
+/// the rows themselves so that a case replays.
+fn batches(rows: &[Tuple], forms: bool) -> Vec<Batch> {
+    let seed = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bincode::serialize(rows).unwrap().hash(&mut hasher);
+        hasher.finish()
+    };
+    let flat = match rows.is_empty() {
+        true => vec![Batch::from_rows(&[])],
+        false => rows
+            .chunks(BATCH_ROW_COUNT_MAX)
+            .map(Batch::from_rows)
+            .collect(),
+    };
+    match forms {
+        false => flat,
+        true => flat
+            .into_iter()
+            .enumerate()
+            .map(|(index, batch)| picked_forms(batch, seed.wrapping_add(index as u64)))
+            .collect(),
     }
-    rows.chunks(BATCH_ROW_COUNT_MAX)
-        .map(Batch::from_rows)
-        .collect()
 }
 
-fn batch_model(expression: &Expression, rows: &[Tuple]) -> Outcome {
+fn batch_model(expression: &Expression, rows: &[Tuple], forms: bool) -> Outcome {
     clear_cast_fault();
     let kernel = ColumnExpression::new(expression.clone(), &[], &[]);
     let mut values = Vec::new();
-    for batch in batches(rows) {
+    for batch in batches(rows, forms) {
         values.extend(column_values(kernel.evaluate(&batch)));
     }
     let fault = take_cast_fault().map(|error| format!("{error:?}"));
     (bincode::serialize(&values).unwrap(), fault)
 }
 
-/// The assertion of every test: equal values and fault; and, when
-/// `complete`, no fallback on a non-empty batch the row evaluator passes.
+/// Whether every column of `batch` is one a kernel reads: Arrow, or a pick
+/// of Arrow.
+fn arrow_only(batch: &Batch) -> bool {
+    batch.columns().iter().all(|column| match column {
+        Column::Arrow(_) => true,
+        Column::Picked(picked) => matches!(picked.base(), Column::Arrow(_)),
+        Column::Values(_) => false,
+    })
+}
+
+/// The assertion of every test: equal values and fault, over the flat forms
+/// and over picked rows; and, when `complete`, no fallback on a non-empty
+/// batch the row evaluator passes whose columns a kernel reads.
 fn check(expression: &Expression, rows: &[Tuple], complete: bool) -> Result<(), TestCaseError> {
     let expected = row_model(expression, rows);
-    let got = batch_model(expression, rows);
-    prop_assert_eq!(&got.1, &expected.1, "fault of {:?}", expression);
-    prop_assert!(got.0 == expected.0, "values of {:?}", expression);
-    if complete && expected.1.is_none() {
-        for batch in batches(rows).iter().filter(|batch| batch.row_count() > 0) {
-            let result = evaluate(expression, &Input::of(batch));
-            prop_assert!(result.is_ok(), "{:?} fell back", expression);
+    for forms in [false, true] {
+        let got = batch_model(expression, rows, forms);
+        prop_assert_eq!(
+            &got.1,
+            &expected.1,
+            "fault of {:?}, forms {}",
+            expression,
+            forms
+        );
+        prop_assert!(
+            got.0 == expected.0,
+            "values of {:?}, forms {}",
+            expression,
+            forms
+        );
+        if !complete || expected.1.is_some() {
+            continue;
+        }
+        for batch in batches(rows, forms) {
+            if batch.row_count() > 0 && arrow_only(&batch) {
+                let result = evaluate(expression, &Input::of(&batch));
+                prop_assert!(
+                    result.is_ok(),
+                    "{:?} fell back, forms {}",
+                    expression,
+                    forms
+                );
+            }
         }
     }
     Ok(())
@@ -508,8 +560,9 @@ fn the_first_failing_row_raises_its_error() {
         (spread, "division by zero"),
     ];
     for (rows, error) in cases {
-        let got = batch_model(&expression, &rows);
+        let got = batch_model(&expression, &rows, false);
         assert_eq!(got, row_model(&expression, &rows));
+        assert_eq!(batch_model(&expression, &rows, true), got);
         let fault = got.1.expect("a row fails");
         assert!(fault.contains(error), "{fault}");
     }

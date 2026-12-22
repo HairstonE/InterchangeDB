@@ -28,7 +28,7 @@ use super::*;
 use crate::catalog::{ColumnDef, TableId};
 use crate::common::Error;
 use crate::execution::batch_operators::tests::{
-    drain_batches, drain_rows, BatchSource, Outcome, RowSource,
+    drain_batches, drain_rows, forms, BatchSource, Outcome, RowSource,
 };
 use crate::execution::{Executor, HashAggregate};
 use crate::sql::ir::expr::Expression;
@@ -68,6 +68,8 @@ fn schema() -> Schema {
 struct Input {
     batches: Vec<Vec<Tuple>>,
     fails: bool,
+    /// The seed of the batch source's column forms (`picked_forms`).
+    forms: Option<u64>,
 }
 
 impl Input {
@@ -83,6 +85,7 @@ impl Input {
         Box::new(BatchSource {
             batches: self.batches.clone().into_iter(),
             fails: self.fails,
+            forms: self.forms,
             schema: schema(),
         })
     }
@@ -101,8 +104,8 @@ fn input() -> impl Strategy<Value = Input> {
     // text "x", so the other cases reach the end of long inputs.
     let faulty = proptest::bool::weighted(0.25);
     let fails = proptest::bool::weighted(0.125);
-    (count, size, domain, any::<bool>(), fails, faulty).prop_flat_map(
-        |(count, size, domain, mixed, fails, faulty)| {
+    (count, size, domain, any::<bool>(), fails, faulty, forms()).prop_flat_map(
+        |(count, size, domain, mixed, fails, faulty, forms)| {
             let k1 = null_or((0..domain, any::<bool>()).prop_map(move |(x, wide)| {
                 if wide && mixed {
                     Value::Int64(x)
@@ -146,6 +149,7 @@ fn input() -> impl Strategy<Value = Input> {
             proptest::collection::vec(row, count).prop_map(move |rows| Input {
                 batches: rows.chunks(size).map(<[Tuple]>::to_vec).collect(),
                 fails,
+                forms,
             })
         },
     )
@@ -299,6 +303,7 @@ fn the_group_limit_holds_under_batch() {
         let input = Input {
             batches,
             fails: false,
+            forms: None,
         };
         let batch = BatchHashAggregate::new(input.batches(), vec![0], vec![AggregateFn::CountStar])
             .unwrap();
@@ -330,6 +335,7 @@ fn a_sum_fails_where_a_partial_sum_overflows() {
     let input = Input {
         batches: vec![int_rows(&[(1, i64::MAX)]), int_rows(&[(1, 1), (1, -1)])],
         fails: false,
+        forms: None,
     };
     for group_by in [vec![], vec![0]] {
         for aggregate in [AggregateFn::Sum(column(2)), AggregateFn::Avg(column(2))] {

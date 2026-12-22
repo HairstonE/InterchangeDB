@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, BooleanArray, NullArray};
-use arrow_select::filter::{prep_null_mask_filter, FilterBuilder};
+use arrow_select::filter::prep_null_mask_filter;
 
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
@@ -58,7 +58,7 @@ impl BatchOperator for BatchFilter {
             match keep.true_count() {
                 0 => continue,
                 count if count == batch.row_count() => return Ok(Some(batch)),
-                count => return Ok(Some(select(&batch, &keep, count))),
+                count => return Ok(Some(select(batch, &keep, count))),
             }
         }
         Ok(None)
@@ -88,26 +88,16 @@ pub(crate) fn passing(truth: &Column) -> BooleanArray {
     }
 }
 
-/// The rows of `batch` that `keep` (no NULLs) marks, `count` of them, in order.
-pub(crate) fn select(batch: &Batch, keep: &BooleanArray, count: usize) -> Batch {
+/// The rows of `batch` that `keep` (no NULLs) marks, `count` of them, in
+/// order: picked rows (`Column::pick`), so no value is copied.
+pub(crate) fn select(batch: Batch, keep: &BooleanArray, count: usize) -> Batch {
     assert!(keep.null_count() == 0 && keep.true_count() == count);
-    let filter = FilterBuilder::new(keep).build();
+    assert_eq!(keep.len(), batch.row_count());
+    let rows: Vec<u32> = keep.values().set_indices().map(|row| row as u32).collect();
     let columns = batch
-        .columns()
-        .iter()
-        .map(|column| match column {
-            Column::Arrow(array) => {
-                Column::Arrow(filter.filter(array).expect("a mask of the batch's length"))
-            }
-            Column::Values(values) => Column::Values(
-                values
-                    .iter()
-                    .zip(keep.values())
-                    .filter(|&(_, kept)| kept)
-                    .map(|(value, _)| value.clone())
-                    .collect(),
-            ),
-        })
+        .into_columns()
+        .into_iter()
+        .map(|column| Column::pick(&Arc::new(column), &rows))
         .collect();
     Batch::from_columns(columns, count)
 }

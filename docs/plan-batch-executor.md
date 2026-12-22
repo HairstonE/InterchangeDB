@@ -428,6 +428,18 @@ model from the first line of batch code.
    Done when: the measurement is recorded and the owner has chosen. If
    chosen, the property tests of steps 2 and 3 run with random selections,
    and the repeated frame is measured.
+   As built (DB-91): a profile showed the batch frame spent about 25% of
+   its time copying values between forms (`into_rows`, `column_values`,
+   `from_refs`, `from_values`), against 7% in the prototype. `Column` has
+   a third form, `Picked`: a flat base shared by `Arc` and row numbers,
+   `PICKED_NULL` a NULL pad. A pick of a pick composes its row numbers, so
+   every pick is one level deep. The filter, both joins and the semi or
+   anti join give picks. An inner or LEFT OUTER hash join now holds its
+   inner side as one set of columns (`BuildSide`), not as rows; the semi
+   and anti joins keep the row join's table. A consumer that needs a flat
+   column flattens once (one `take`, or one gather of a list); a kernel
+   flattens only the columns it reads. The contract tests and the kernel
+   tests read their inputs in random picked forms (`picked_forms`).
 9. Evaluation. Run the repeated frame on a quiet laptop against the 0.08
    second target, 3 interleaved passes of 20 runs, row model as control.
    Run the full gate under `Batch` as the default in a trial branch.

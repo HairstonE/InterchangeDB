@@ -29,7 +29,7 @@ use crate::execution::batch_operators::tests::{
 use crate::execution::Tuple;
 use crate::execution::{Executor, HashJoin, JoinPredicate, KeyFn};
 use crate::sql::ir::expr::CompareOp;
-use crate::types::{ColumnType, Decimal, Float8};
+use crate::types::{ColumnType, Decimal, Float8, Value};
 
 const WIDTH: usize = 3;
 

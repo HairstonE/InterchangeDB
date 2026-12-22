@@ -488,6 +488,201 @@ model from the first line of batch code.
 Steps 3 to 7 can run in parallel after step 2, because each touches its own
 operator module. Step 1 and step 2 do not overlap.
 
+## Next fixes after step 7 (design note, 2026-12-22, for owner approval)
+
+Nothing in this section is built. Each item needs the owner's approval
+before a build starts.
+
+Owner decisions of 2026-12-22 (149 to 151 on tracker task 194): item 1 is
+approved in form A. Item 2 is approved. Items 3, 4, 5 and 7 are not
+approved now. Item 6 is accepted: Decimal and date columns move to the
+TPC-H work.
+
+### Measured state
+
+Repeated frame on the quiet laptop, median of 20 runs, three passes:
+
+| Build | Batch | Row executor |
+|---|---|---|
+| `e84bd72` (before DB-91) | 0.267 s | 0.243 s |
+| `6a1683a` (DB-91 to DB-94) | 0.173 s | 0.229 s |
+
+Profile of `6a1683a` under batch, shares of the samples:
+
+| Share | Where |
+|---|---|
+| 9.5% | the planner, run again for every execution |
+| 3.1% | the analysis of shared sub-plans, run again for every execution |
+| 4.6% | building operators from the plan |
+| 5.6% | `SeqScan::new`, which reads and decodes every row of a table |
+| 8.6% | hash aggregate |
+| 5.8% | hash join key step |
+| about 12% | row sort, row number, table function scan and their bridges (step 7, DB-95, removes them) |
+
+A count of one frame (spike branch `spike-values-census`, never merged)
+gives the rows that become one `Value` each although their column is an
+Arrow array:
+
+| Rows per frame | Place |
+|---|---|
+| 409,434 | casts and one-argument functions inside a kernel (`per_row`) |
+| 339,845 | hash join keys, all Int32 or Int64 |
+| 254,088 | group keys: Int32 209,653, Char 39,812, Float64 4,623 |
+| 209,998 | batches given to row operators |
+| 91,234 | aggregate state updates: MIN and MAX on Float64 36,880, `string_agg` 16,577 (with its second argument 33,154), MIN on Char 4,623 |
+
+The `per_row` rows by operation: cast Float64 to Int32 221,272, cast Int32
+to Float8 64,410, `cos` 69,875, `sin` 35,202, `floor` 10,582, cast text to
+`VARCHAR(65535)` 7,919. No input was NULL.
+
+The same count shows what does not occur in a frame. No Decimal column,
+no date column and no timestamp column flows through a batch. The only
+Decimal values are 8 literals, each of which makes its expression decline
+(5,925 rows). Char is the only list type in use: 137 columns with 70,875
+rows, and 52,627 of the 73,510 declined rows decline because they read a
+Char column.
+
+### Item 1: reuse the kept plan when the scalar values did not change
+
+Fact. The plan cache (DB-70) keeps the bound plan and the physical plan
+of a statement. It does not keep the physical plan when a scalar subquery
+is in the statement, because the value of the subquery is written into
+the plan as a literal. The frame views hold 5 scalar subqueries and the
+tick statements hold 8. So the render statement and most tick statements
+are planned again on every execution. All 13 read values that change
+rarely: a sprite id by name, a speed in `config`, the size of the map.
+
+Options:
+
+- A. Keep the literal values next to the kept physical plan. On every
+  execution run the scalar subqueries as today, under the new snapshot.
+  If every value is exactly equal to the kept one (same variant, same
+  bits), use the kept plan. If not, plan again and replace the kept plan.
+- B. Give a scalar subquery a slot in the plan and fill the slot at
+  execution. The planner then sees an unknown value, so plans can change
+  (index bounds, constant folding, LIMIT).
+- C. No change.
+
+Recommendation: A. The answers cannot differ from today's, because the
+subqueries run on every execution and a changed value plans again. B
+changes plans and is a larger design.
+
+The result of the shared sub-plan analysis depends only on the physical
+plan. It is kept with the plan.
+
+Rules: the schema version check stays as it is. An error of a scalar
+subquery (more than one row) is raised as today, because the subquery
+runs. A statement under `LIMIT 0` does not run its subqueries today and
+its plan is not kept.
+
+Tests (path 2 and path 4): a property test runs a random sequence of
+statements and of updates to the tables the scalar subqueries read, in a
+session with the plan cache and in a session without it; the answers
+must be equal. A counter test shows that the second execution with equal
+values does not call the planner, and that a changed value does.
+
+Done when: the planner share of the frame profile is under 1%, the quiet
+frame is measured for both models, and the tick rate is measured.
+
+Expected gain, from the profile shares: 10% to 13% of the frame for both
+models, and more for the tick statements, which are small.
+
+### Item 2: keys from arrays
+
+`BatchHashJoin::keys` and `group_ids` turn every key column into a
+`Vec<Value>` and then encode each value to bytes. The encoders
+(`encode_key_part`, `encode_group_part`) get a second entry that reads an
+Arrow array (Int32, Int64, Float64, Utf8, Boolean) and writes the same
+bytes with no `Value`. A list column keeps today's path.
+
+Tests (path 4): for random arrays in random picked forms, the bytes from
+the array equal the bytes from the values, row for row, for both
+encoders. The existing proof that byte equality is engine equality then
+covers the new entry.
+
+This is the small form of the hash join rewrite (owner decision 141). No
+number supports the large form (a new hash table) today: the profile
+shows the key step, not the table.
+
+Expected gain: 5% to 8% of the frame.
+
+As built (DB-97). `key_bytes.rs` has `KeySource`: an Arrow column, or a
+pick of rows of an Arrow base, is read through `encoder(KeyMode)`, which
+matches the array type once and returns a per-row closure (Int32, Int64,
+Float64, Utf8, Boolean, Binary, all-NULL). Any other column (a `Values`
+list, a pick of one) is flattened to `Vec<Value>` as before. The byte
+layout of each part is one small function (`put_int`, `put_text`,
+`group_int32`, ...) that both the value encoders and the array encoders
+call, so they cannot drift. `group_ids` gets the first-seen `Value` of a
+new group from `KeySource::value`. Proof: `array_encoders_match_value_encoders`
+(path 4) against the value encoders, for both modes.
+
+### Item 3: kernels for the hot casts and functions
+
+Typed kernels for cast Float64 to Int32, cast Int32 to Float8, `cos`,
+`sin` and `floor` on Float64, and a pass-through for a cast that cannot
+change a value. Each kernel calls the same code as the row evaluator for
+one element, in a loop over the array, so the bits are equal. If any row
+gives an error, the kernel declines and the row path gives the exact
+error, as every kernel does today.
+
+Also small: `greatest` and `least` with two arguments (10,689 rows), and
+a Decimal literal that is only cast to float (5,925 rows) is cast once.
+
+Tests (path 4): each kernel against `cast_value` or `function::call` on
+random arrays with NULLs, NaN, infinities, the values next to the Int32
+limits and the halves that round.
+
+Expected gain: 4% to 6% of the frame.
+
+### Item 4: Char as a typed column
+
+A Char column becomes an Arrow text array with a mark that its values
+are `Value::Char`. Kernels read it as text, which is how the engine
+compares Char with Varchar. A column, CASE or COALESCE result keeps the
+mark, so a batch gives back `Value::Char` where the row model does.
+Group keys keep Char and Varchar apart, as today.
+
+Two forms are measured before one is chosen: a new `Column` form, or the
+mark carried beside `Column::Arrow`.
+
+Tests: the round trip test of every `Value` variant, the kernel tests in
+random column forms, and the contract tests get Char columns.
+
+Expected gain: 3% to 5% of the frame.
+
+### Item 5: MIN and MAX on Float64 without a value per row
+
+The kernel path of the aggregate covers integers only. MIN and MAX on
+Float64 get the same path with the engine's float order. Owner decision
+135 put the bar for typed aggregate state at 5% of the frame: the
+aggregate is 8.6%.
+
+Expected gain: 1% to 2% of the frame. `string_agg` stays as it is.
+
+### Item 6: Decimal, date and timestamp columns: not for DOOMbench
+
+Owner decision 145 asked for Decimal, Char and date in one design and
+build. The count shows no Decimal, date or timestamp column in a frame,
+so a typed form for them gains nothing here. They are designed with the
+TPC-H work, where Decimal columns hold the data, and where a declared
+`NUMERIC(p,s)` column has one scale. This reverses decision 145 for
+Decimal and date and needs the owner's answer.
+
+### Item 7: scan decoder (task 325)
+
+`SeqScan::new` is 5.6% of the frame, above the 5% bar of owner decision
+136. The decoder of step 7 writes stored rows into arrays with no row in
+between. It is a decode surface and needs its own proptest against the
+row decoder.
+
+### What the items add up to
+
+These are estimates from profile shares, not measurements. After DB-95
+the batch frame is expected near 0.15 s. Items 1 to 5 and 7 together are
+25% to 35% of that, which gives 0.10 s to 0.11 s. The target of 0.08 s
+is not reached by this list alone.
+
 ## Risks
 
 - Size. Option C is a second form of about 13 operators and of the common

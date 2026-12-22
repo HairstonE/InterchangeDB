@@ -37,7 +37,7 @@ use crate::catalog::Schema;
 use crate::common::Result;
 use crate::execution::batch::{column_values, Batch, BatchOperator, Column, BATCH_ROW_COUNT_MAX};
 use crate::execution::kernel::{ColumnExpression, RowsOnce};
-use crate::execution::key_bytes::{encode_group_part, ByteMap};
+use crate::execution::key_bytes::{ByteMap, KeyMode, KeySource};
 use crate::execution::operators::hash_aggregate::{
     aggregate_schema, check_group_limit, checked_sum, compare_keys, compare_values, finalize_state,
     update_state, AggState, MAX_GROUP_COUNT,
@@ -108,18 +108,24 @@ impl BatchHashAggregate {
     /// The group of each row of `batch`, made in row order; a new group past
     /// the limit fails as in `HashAggregate::compute_grouped`.
     fn group_ids(&self, batch: &Batch, groups: &mut Groups) -> Result<Vec<usize>> {
-        let columns: Vec<Vec<Value>> = self
+        // Arrow key columns are read as arrays, with no `Value` per row.
+        let columns: Vec<KeySource> = self
             .group_by
             .iter()
-            .map(|&c| column_values(batch.columns()[c].clone()))
+            .map(|&c| KeySource::new(batch.columns()[c].clone()))
+            .collect();
+        assert!(columns.iter().all(|c| c.len() == batch.row_count()));
+        let encoders: Vec<_> = columns
+            .iter()
+            .map(|column| column.encoder(KeyMode::Group))
             .collect();
         let mut ids = Vec::with_capacity(batch.row_count());
         // One buffer for every row's key; a key is copied only for a new group.
         let mut key_bytes = Vec::new();
         for row in 0..batch.row_count() {
             key_bytes.clear();
-            for column in &columns {
-                encode_group_part(&column[row], &mut key_bytes);
+            for encode in &encoders {
+                encode(row, &mut key_bytes);
             }
             let id = match groups.index.get(key_bytes.as_slice()) {
                 Some(&id) => id,
@@ -129,7 +135,7 @@ impl BatchHashAggregate {
                     // The first-seen values are the output's key columns.
                     groups
                         .keys
-                        .push(columns.iter().map(|column| column[row].clone()).collect());
+                        .push(columns.iter().map(|column| column.value(row)).collect());
                     groups
                         .index
                         .insert(key_bytes.clone(), groups.keys.len() - 1);

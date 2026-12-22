@@ -20,8 +20,15 @@
 //! and Int64(5) are two groups, NULL is a group), not the join's.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::types::Value;
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int32Array, Int64Array, NullArray,
+    StringArray,
+};
+
+use crate::execution::batch::{column_values, Column, PICKED_NULL};
+use crate::types::{Float8, Value};
 
 /// A hash map keyed by encoded key bytes. `ahash::RandomState` keeps a random
 /// key per process.
@@ -43,8 +50,8 @@ pub(crate) fn encode_key_part(value: &Value, out: &mut Vec<u8>) -> bool {
         Value::Null => return false,
         Value::Int32(n) => encode_int(i64::from(*n), out),
         Value::Int64(n) => encode_int(*n, out),
-        Value::Varchar(s) | Value::Char(s) => encode_len_prefixed(TAG_TEXT, s.as_bytes(), out),
-        Value::Bytes(b) => encode_len_prefixed(TAG_BYTES, b, out),
+        Value::Varchar(s) | Value::Char(s) => put_text(s, out),
+        Value::Bytes(b) => put_bytes(b, out),
         Value::Decimal(d) => {
             // Same normalization as `join_key_normalized`: strip trailing
             // fractional zeros; an integral value that fits i64 is an Int64.
@@ -67,18 +74,12 @@ pub(crate) fn encode_key_part(value: &Value, out: &mut Vec<u8>) -> bool {
             out.push(TAG_TIMESTAMP);
             out.extend_from_slice(&t.to_be_bytes());
         }
-        Value::Boolean(b) => {
-            out.push(TAG_BOOLEAN);
-            out.push(u8::from(*b));
-        }
+        Value::Boolean(b) => put_bool(*b, out),
         Value::Date(d) => {
             out.push(TAG_DATE);
             out.extend_from_slice(&d.to_be_bytes());
         }
-        Value::Float8(f) => {
-            out.push(TAG_FLOAT);
-            out.extend_from_slice(&f.canonical_bits().to_be_bytes());
-        }
+        Value::Float8(f) => put_float(f.0, out),
     }
     true
 }
@@ -105,18 +106,12 @@ pub(crate) fn encode_key<'a>(
 /// float's SQL-equal bits; NULL equals NULL). Never fails.
 pub(crate) fn encode_group_part(value: &Value, out: &mut Vec<u8>) {
     match value {
-        Value::Null => out.push(0),
-        Value::Int32(n) => {
-            out.push(1);
-            out.extend_from_slice(&n.to_be_bytes());
-        }
-        Value::Int64(n) => {
-            out.push(2);
-            out.extend_from_slice(&n.to_be_bytes());
-        }
-        Value::Varchar(s) => encode_len_prefixed(3, s.as_bytes(), out),
-        Value::Char(s) => encode_len_prefixed(4, s.as_bytes(), out),
-        Value::Bytes(b) => encode_len_prefixed(5, b, out),
+        Value::Null => out.push(GROUP_NULL),
+        Value::Int32(n) => group_int32(*n, out),
+        Value::Int64(n) => group_int64(*n, out),
+        Value::Varchar(s) => group_varchar(s, out),
+        Value::Char(s) => encode_len_prefixed(GROUP_CHAR, s.as_bytes(), out),
+        Value::Bytes(b) => group_bytes(b, out),
         Value::Decimal(d) => {
             out.push(6);
             out.extend_from_slice(&d.mantissa().to_be_bytes());
@@ -126,18 +121,250 @@ pub(crate) fn encode_group_part(value: &Value, out: &mut Vec<u8>) {
             out.push(7);
             out.extend_from_slice(&t.to_be_bytes());
         }
-        Value::Boolean(b) => {
-            out.push(8);
-            out.push(u8::from(*b));
-        }
+        Value::Boolean(b) => group_bool(*b, out),
         Value::Date(d) => {
             out.push(9);
             out.extend_from_slice(&d.to_be_bytes());
         }
-        Value::Float8(f) => {
-            out.push(10);
-            out.extend_from_slice(&f.canonical_bits().to_be_bytes());
+        Value::Float8(f) => group_float(f.0, out),
+    }
+}
+
+// The byte layout of each part, written once: the value encoders above and
+// the array encoders below both call these, so they cannot drift (DB-97).
+const GROUP_NULL: u8 = 0;
+const GROUP_INT32: u8 = 1;
+const GROUP_INT64: u8 = 2;
+const GROUP_VARCHAR: u8 = 3;
+const GROUP_CHAR: u8 = 4;
+const GROUP_BYTES: u8 = 5;
+const GROUP_BOOLEAN: u8 = 8;
+const GROUP_FLOAT: u8 = 10;
+
+fn put_text(s: &str, out: &mut Vec<u8>) {
+    encode_len_prefixed(TAG_TEXT, s.as_bytes(), out);
+}
+
+fn put_bytes(b: &[u8], out: &mut Vec<u8>) {
+    encode_len_prefixed(TAG_BYTES, b, out);
+}
+
+fn put_bool(b: bool, out: &mut Vec<u8>) {
+    out.push(TAG_BOOLEAN);
+    out.push(u8::from(b));
+}
+
+fn put_float(f: f64, out: &mut Vec<u8>) {
+    out.push(TAG_FLOAT);
+    out.extend_from_slice(&Float8(f).canonical_bits().to_be_bytes());
+}
+
+fn group_int32(n: i32, out: &mut Vec<u8>) {
+    out.push(GROUP_INT32);
+    out.extend_from_slice(&n.to_be_bytes());
+}
+
+fn group_int64(n: i64, out: &mut Vec<u8>) {
+    out.push(GROUP_INT64);
+    out.extend_from_slice(&n.to_be_bytes());
+}
+
+fn group_varchar(s: &str, out: &mut Vec<u8>) {
+    encode_len_prefixed(GROUP_VARCHAR, s.as_bytes(), out);
+}
+
+fn group_bytes(b: &[u8], out: &mut Vec<u8>) {
+    encode_len_prefixed(GROUP_BYTES, b, out);
+}
+
+fn group_bool(b: bool, out: &mut Vec<u8>) {
+    out.push(GROUP_BOOLEAN);
+    out.push(u8::from(b));
+}
+
+fn group_float(f: f64, out: &mut Vec<u8>) {
+    out.push(GROUP_FLOAT);
+    out.extend_from_slice(&Float8(f).canonical_bits().to_be_bytes());
+}
+
+/// Which of the two key encodings an encoder writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyMode {
+    /// `encode_key_part`: a NULL part gives no key (the encoder returns false).
+    Join,
+    /// `encode_group_part`: NULL is a group value (the encoder returns true).
+    Group,
+}
+
+/// Appends the key part of one row; `false` (as `encode_key_part`) for a NULL
+/// part of a join key.
+pub(crate) type PartEncoder<'a> = Box<dyn Fn(usize, &mut Vec<u8>) -> bool + 'a>;
+
+/// A key column, read without a `Value` per row when it is an Arrow array
+/// (DB-97), or a pick of rows of one. Any other column is a list of `Value`.
+pub(crate) enum KeySource {
+    Array {
+        array: ArrayRef,
+        /// `Some` for a pick: row `i` is row `rows[i]` of `array`.
+        rows: Option<Arc<[u32]>>,
+    },
+    Values(Vec<Value>),
+}
+
+impl KeySource {
+    pub(crate) fn new(column: Column) -> Self {
+        match column {
+            Column::Arrow(array) => Self::Array { array, rows: None },
+            Column::Picked(picked) => match picked.base() {
+                Column::Arrow(array) => Self::Array {
+                    array: array.clone(),
+                    rows: Some(picked.rows().clone()),
+                },
+                _ => Self::Values(column_values(Column::Picked(picked))),
+            },
+            column => Self::Values(column_values(column)),
         }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Array {
+                rows: Some(rows), ..
+            } => rows.len(),
+            Self::Array { array, rows: None } => array.len(),
+            Self::Values(values) => values.len(),
+        }
+    }
+
+    /// The value of `row`, as `column_values` gives it.
+    pub(crate) fn value(&self, row: usize) -> Value {
+        match self {
+            Self::Values(values) => values[row].clone(),
+            Self::Array { array, rows } => match rows.as_ref().map_or(row as u32, |r| r[row]) {
+                PICKED_NULL => Value::Null,
+                index => arrow_value(array, index as usize),
+            },
+        }
+    }
+
+    /// An encoder for `mode`. The array type is matched once, here; the
+    /// returned closure runs per row with no type match.
+    pub(crate) fn encoder(&self, mode: KeyMode) -> PartEncoder<'_> {
+        match self {
+            Self::Values(values) => match mode {
+                KeyMode::Join => Box::new(|row, out| encode_key_part(&values[row], out)),
+                KeyMode::Group => Box::new(|row, out| {
+                    encode_group_part(&values[row], out);
+                    true
+                }),
+            },
+            Self::Array { array, rows } => array_encoder(array, rows.as_deref(), mode),
+        }
+    }
+}
+
+/// The part of a NULL row: no key for a join, the NULL byte for a group.
+fn absent(mode: KeyMode, out: &mut Vec<u8>) -> bool {
+    match mode {
+        KeyMode::Join => false,
+        KeyMode::Group => {
+            out.push(GROUP_NULL);
+            true
+        }
+    }
+}
+
+/// An encoder over a typed array: resolves the pick and NULL, then calls
+/// `present` for a value.
+fn typed_encoder<'a, A: Array + 'a>(
+    array: &'a A,
+    rows: Option<&'a [u32]>,
+    mode: KeyMode,
+    present: impl Fn(&A, usize, &mut Vec<u8>) + 'a,
+) -> PartEncoder<'a> {
+    Box::new(move |row, out| {
+        let index = match rows {
+            None => row,
+            Some(rows) => match rows[row] {
+                PICKED_NULL => return absent(mode, out),
+                index => index as usize,
+            },
+        };
+        if array.is_null(index) {
+            return absent(mode, out);
+        }
+        present(array, index, out);
+        true
+    })
+}
+
+fn array_encoder<'a>(
+    array: &'a ArrayRef,
+    rows: Option<&'a [u32]>,
+    mode: KeyMode,
+) -> PartEncoder<'a> {
+    let any = array.as_any();
+    let join = mode == KeyMode::Join;
+    if let Some(a) = any.downcast_ref::<Int32Array>() {
+        typed_encoder(a, rows, mode, move |a, i, out| match join {
+            true => encode_int(i64::from(a.value(i)), out),
+            false => group_int32(a.value(i), out),
+        })
+    } else if let Some(a) = any.downcast_ref::<Int64Array>() {
+        typed_encoder(a, rows, mode, move |a, i, out| match join {
+            true => encode_int(a.value(i), out),
+            false => group_int64(a.value(i), out),
+        })
+    } else if let Some(a) = any.downcast_ref::<Float64Array>() {
+        typed_encoder(a, rows, mode, move |a, i, out| match join {
+            true => put_float(a.value(i), out),
+            false => group_float(a.value(i), out),
+        })
+    } else if let Some(a) = any.downcast_ref::<BooleanArray>() {
+        typed_encoder(a, rows, mode, move |a, i, out| match join {
+            true => put_bool(a.value(i), out),
+            false => group_bool(a.value(i), out),
+        })
+    } else if let Some(a) = any.downcast_ref::<StringArray>() {
+        // An Arrow text array is always Varchar (a Char column is a list).
+        typed_encoder(a, rows, mode, move |a, i, out| match join {
+            true => put_text(a.value(i), out),
+            false => group_varchar(a.value(i), out),
+        })
+    } else if let Some(a) = any.downcast_ref::<BinaryArray>() {
+        typed_encoder(a, rows, mode, move |a, i, out| match join {
+            true => put_bytes(a.value(i), out),
+            false => group_bytes(a.value(i), out),
+        })
+    } else if any.downcast_ref::<NullArray>().is_some() {
+        Box::new(move |_, out| absent(mode, out))
+    } else {
+        unreachable!("a batch holds only the arrays `arrow_column` builds")
+    }
+}
+
+/// Row `row` of `array` as `column_values` gives it.
+fn arrow_value(array: &ArrayRef, row: usize) -> Value {
+    let any = array.as_any();
+    if array.is_null(row) && any.downcast_ref::<NullArray>().is_none() {
+        return Value::Null;
+    }
+    if let Some(a) = any.downcast_ref::<Int32Array>() {
+        Value::Int32(a.value(row))
+    } else if let Some(a) = any.downcast_ref::<Int64Array>() {
+        Value::Int64(a.value(row))
+    } else if let Some(a) = any.downcast_ref::<Float64Array>() {
+        Value::Float8(Float8(a.value(row)))
+    } else if let Some(a) = any.downcast_ref::<BooleanArray>() {
+        Value::Boolean(a.value(row))
+    } else if let Some(a) = any.downcast_ref::<StringArray>() {
+        Value::Varchar(a.value(row).to_owned())
+    } else if let Some(a) = any.downcast_ref::<BinaryArray>() {
+        Value::Bytes(a.value(row).to_vec())
+    } else if any.downcast_ref::<NullArray>().is_some() {
+        Value::Null
+    } else {
+        unreachable!("a batch holds only the arrays `arrow_column` builds")
     }
 }
 
@@ -156,7 +383,9 @@ fn encode_len_prefixed(tag: u8, bytes: &[u8], out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution::batch::Batch;
     use crate::execution::operators::join::normalized_key;
+    use crate::execution::test_util::picked_forms;
     use crate::types::{Decimal, Float8};
     use proptest::prelude::*;
 
@@ -295,6 +524,105 @@ mod tests {
         #[test]
         fn group_text_splits_match_value_eq(a in split_text_row(), b in split_text_row()) {
             prop_assert_eq!(a == b, group_bytes_of(&a) == group_bytes_of(&b), "a={:?} b={:?}", a, b);
+        }
+    }
+
+    /// One column of `rows` values of a random type (Arrow types, all NULL,
+    /// and Char, a list column), values drawn from small edge-case domains.
+    fn column_of(rows: usize) -> impl Strategy<Value = Vec<Value>> {
+        let nullable = |value: BoxedStrategy<Value>| {
+            prop::collection::vec(prop_oneof![1 => Just(Value::Null), 4 => value], rows)
+        };
+        let text = prop::sample::select(vec!["", " ", "a", "a ", "é", "日本", "ab", "\u{0}"]);
+        prop_oneof![
+            nullable(
+                prop::sample::select(vec![i32::MIN, -1, 0, 1, i32::MAX])
+                    .prop_map(Value::Int32)
+                    .boxed()
+            ),
+            nullable(
+                prop::sample::select(vec![i64::MIN, -1, 0, 1, i64::from(i32::MAX), i64::MAX])
+                    .prop_map(Value::Int64)
+                    .boxed()
+            ),
+            nullable(
+                prop::sample::select(vec![
+                    0.0,
+                    -0.0,
+                    1.5,
+                    f64::NAN,
+                    -f64::NAN,
+                    f64::from_bits(0x7ff8_0000_0000_0001),
+                    f64::from_bits(0xfff0_0000_0000_0002),
+                    f64::INFINITY,
+                    f64::MIN,
+                ])
+                .prop_map(|f| Value::Float8(Float8(f)))
+                .boxed()
+            ),
+            nullable(text.clone().prop_map(|s| Value::Varchar(s.into())).boxed()),
+            nullable(text.prop_map(|s| Value::Char(s.into())).boxed()),
+            nullable(any::<bool>().prop_map(Value::Boolean).boxed()),
+            nullable(
+                prop::sample::select(vec![vec![], vec![0u8], vec![0, 0], vec![255]])
+                    .prop_map(Value::Bytes)
+                    .boxed()
+            ),
+            Just(vec![Value::Null; rows]),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(5_000))]
+
+        /// Path 4 (DB-97). For columns of every Arrow type (and a Char list
+        /// column), in random picked forms, with several columns per key: the
+        /// bytes from the array encoder equal the bytes from the value
+        /// encoder on `column_values`, row for row, for the join and the group
+        /// encoding, including the NULL rule (join: no key; group: a byte),
+        /// and `KeySource::value` equals `column_values`.
+        #[test]
+        fn array_encoders_match_value_encoders(
+            columns in (0usize..40).prop_flat_map(|rows| prop::collection::vec(column_of(rows), 1..=3)),
+            seed in any::<u64>(),
+        ) {
+            let rows = columns[0].len();
+            let batch = Batch::from_columns(
+                columns.into_iter().map(Column::from_values).collect(),
+                rows,
+            );
+            let columns = picked_forms(batch, seed).into_columns();
+            let values: Vec<Vec<Value>> =
+                columns.iter().map(|c| column_values(c.clone())).collect();
+            let sources: Vec<KeySource> =
+                columns.into_iter().map(KeySource::new).collect();
+            let join: Vec<_> = sources.iter().map(|s| s.encoder(KeyMode::Join)).collect();
+            let group: Vec<_> = sources.iter().map(|s| s.encoder(KeyMode::Group)).collect();
+            for row in 0..rows {
+                let parts: Vec<Value> = values.iter().map(|c| c[row].clone()).collect();
+                // Join: every part is encoded, as `BatchHashJoin::keys` does;
+                // the span is empty when any part is NULL.
+                let (mut from_array, mut from_value) = (Vec::new(), Vec::new());
+                let array_ok = join.iter().fold(true, |ok, e| e(row, &mut from_array) && ok);
+                let value_ok = parts.iter().fold(true, |ok, p| encode_key_part(p, &mut from_value) && ok);
+                prop_assert_eq!(array_ok, value_ok, "row {} {:?}", row, parts);
+                prop_assert_eq!(&from_array, &from_value, "join row {} {:?}", row, parts);
+                let (mut from_array, mut from_value) = (Vec::new(), Vec::new());
+                for e in &group {
+                    prop_assert!(e(row, &mut from_array));
+                }
+                for p in &parts {
+                    encode_group_part(p, &mut from_value);
+                }
+                prop_assert_eq!(&from_array, &from_value, "group row {} {:?}", row, parts);
+                for (source, column) in sources.iter().zip(&values) {
+                    prop_assert_eq!(source.len(), rows);
+                    prop_assert_eq!(
+                        bincode::serialize(&source.value(row)).unwrap(),
+                        bincode::serialize(&column[row]).unwrap()
+                    );
+                }
+            }
         }
     }
 

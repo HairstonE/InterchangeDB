@@ -23,17 +23,14 @@ use std::sync::Arc;
 
 use crate::catalog::Schema;
 use crate::common::{Error, Result};
-use crate::execution::batch::{
-    column_values, Batch, BatchOperator, Column, BATCH_ROW_COUNT_MAX, PICKED_NULL,
-};
+use crate::execution::batch::{Batch, BatchOperator, Column, BATCH_ROW_COUNT_MAX, PICKED_NULL};
 use crate::execution::batch_operators::{passing, select};
 use crate::execution::kernel::{ColumnExpression, RowsOnce};
-use crate::execution::key_bytes::{encode_key_part, ByteMap};
+use crate::execution::key_bytes::{ByteMap, KeyMode, KeySource};
 use crate::execution::operators::join::{concat_schemas, HashTable};
 use crate::execution::KeptHashTable;
 use crate::sql::ir::expr::{Expression, InSubquerySet, Predicate};
 use crate::sql::ir::logical::JoinKind;
-use crate::types::Value;
 
 /// The hash key of each row of a batch, as slices of one buffer; no key for a
 /// row with a NULL part, or for any row when the table is empty.
@@ -191,11 +188,16 @@ impl BatchHashJoin {
     /// buffer.
     fn keys(parts: &[ColumnExpression], batch: &Batch) -> Keys {
         let rows = RowsOnce::new();
-        let parts: Vec<Vec<Value>> = parts
+        // Arrow key columns are read as arrays, with no `Value` per row.
+        let sources: Vec<KeySource> = parts
             .iter()
-            .map(|part| column_values(part.evaluate_with(batch, &rows)))
+            .map(|part| KeySource::new(part.evaluate_with(batch, &rows)))
             .collect();
-        assert!(parts.iter().all(|part| part.len() == batch.row_count()));
+        assert!(sources.iter().all(|part| part.len() == batch.row_count()));
+        let parts: Vec<_> = sources
+            .iter()
+            .map(|source| source.encoder(KeyMode::Join))
+            .collect();
         let mut keys = Keys {
             bytes: Vec::new(),
             spans: Vec::with_capacity(batch.row_count()),
@@ -205,7 +207,7 @@ impl BatchHashJoin {
             let start = keys.bytes.len();
             let mut null = false;
             for part in &parts {
-                null |= !encode_key_part(&part[row], &mut keys.bytes);
+                null |= !part(row, &mut keys.bytes);
             }
             if null {
                 keys.bytes.truncate(start);

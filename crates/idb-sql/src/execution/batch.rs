@@ -56,7 +56,8 @@ pub const BATCH_ROW_COUNT_MAX: usize = 1024;
 #[derive(Clone)]
 pub enum Column {
     Arrow(ArrayRef),
-    Values(Vec<Value>),
+    /// Shared, so a clone of a batch is a pointer copy for this form.
+    Values(Arc<Vec<Value>>),
     /// Picked rows (DB-91, the design's selection vector, step 8): the
     /// operators that only choose rows (filter, the joins) give this form,
     /// so no value is copied until a consumer needs a flat column.
@@ -99,28 +100,57 @@ impl Column {
     /// Rows `rows` of `source`, in that order, `PICKED_NULL` a NULL; no
     /// value is copied. A pick of a pick composes the row numbers.
     pub(crate) fn pick(source: &Arc<Column>, rows: &[u32]) -> Column {
-        let (base, rows): (Arc<Column>, Arc<[u32]>) = match source.as_ref() {
-            Column::Picked(picked) => {
-                let composed = rows.iter().map(|&row| match row {
-                    PICKED_NULL => PICKED_NULL,
-                    row => picked.rows[row as usize],
-                });
-                (picked.base.clone(), composed.collect())
-            }
-            _ => {
-                assert!(rows
-                    .iter()
-                    .all(|&row| row == PICKED_NULL || (row as usize) < source.len()));
-                (source.clone(), rows.into())
-            }
-        };
-        // The bound on chains: a base is flat, so a pick is one level deep.
-        assert!(
-            !matches!(base.as_ref(), Column::Picked(_)),
-            "a base is flat"
-        );
-        assert!(base.len() < PICKED_NULL as usize, "a row number fits u32");
-        Column::Picked(PickedRows { base, rows })
+        Self::pick_all(std::iter::once(source), rows)
+            .pop()
+            .expect("one source")
+    }
+
+    /// `pick` of each of `sources`. The row numbers are copied once and
+    /// shared by the flat sources; the picks of one pick are composed once.
+    pub(crate) fn pick_all<'a>(
+        sources: impl IntoIterator<Item = &'a Arc<Column>>,
+        rows: &[u32],
+    ) -> Vec<Column> {
+        let shared: Arc<[u32]> = rows.into();
+        // The composed row numbers of each pick met, by the address of its own.
+        let mut composed: Vec<(*const u32, Arc<[u32]>)> = Vec::new();
+        let mut picks = Vec::new();
+        for source in sources {
+            let (base, rows): (Arc<Column>, Arc<[u32]>) = match source.as_ref() {
+                Column::Picked(picked) => {
+                    let key = Arc::as_ptr(&picked.rows).cast::<u32>();
+                    let rows = match composed.iter().find(|(seen, _)| *seen == key) {
+                        Some((_, rows)) => rows.clone(),
+                        None => {
+                            let rows: Arc<[u32]> = shared
+                                .iter()
+                                .map(|&row| match row {
+                                    PICKED_NULL => PICKED_NULL,
+                                    row => picked.rows[row as usize],
+                                })
+                                .collect();
+                            composed.push((key, rows.clone()));
+                            rows
+                        }
+                    };
+                    (picked.base.clone(), rows)
+                }
+                _ => {
+                    assert!(shared
+                        .iter()
+                        .all(|&row| row == PICKED_NULL || (row as usize) < source.len()));
+                    (source.clone(), shared.clone())
+                }
+            };
+            // The bound on chains: a base is flat, so a pick is one level deep.
+            assert!(
+                !matches!(base.as_ref(), Column::Picked(_)),
+                "a base is flat"
+            );
+            assert!(base.len() < PICKED_NULL as usize, "a row number fits u32");
+            picks.push(Column::Picked(PickedRows { base, rows }));
+        }
+        picks
     }
 
     /// The column in a flat form (`Arrow` or `Values`): a pick of an Arrow
@@ -131,7 +161,7 @@ impl Column {
         };
         let column = match picked.base.as_ref() {
             Column::Arrow(array) => Column::Arrow(take_rows(array, &picked.rows)),
-            Column::Values(values) => Column::Values(
+            Column::Values(values) => Column::Values(Arc::new(
                 picked
                     .rows
                     .iter()
@@ -140,7 +170,7 @@ impl Column {
                         row => values[row as usize].clone(),
                     })
                     .collect(),
-            ),
+            )),
             Column::Picked(_) => unreachable!("a base is flat"),
         };
         assert_eq!(column.len(), picked.rows.len());
@@ -163,7 +193,9 @@ impl Column {
             })
             .collect();
         let Some(arrays) = arrays else {
-            return Column::Values(parts.into_iter().flat_map(column_values).collect());
+            return Column::Values(Arc::new(
+                parts.into_iter().flat_map(column_values).collect(),
+            ));
         };
         let typed = arrays
             .iter()
@@ -176,7 +208,9 @@ impl Column {
             .iter()
             .all(|array| array.data_type() == typed || array.as_any().is::<NullArray>());
         if !one_type {
-            return Column::Values(parts.into_iter().flat_map(column_values).collect());
+            return Column::Values(Arc::new(
+                parts.into_iter().flat_map(column_values).collect(),
+            ));
         }
         let arrays: Vec<ArrayRef> = arrays
             .iter()
@@ -195,7 +229,7 @@ impl Column {
         let len = values.len();
         let column = match arrow_column(values.iter(), len) {
             Some(array) => Column::Arrow(array),
-            None => Column::Values(values),
+            None => Column::Values(Arc::new(values)),
         };
         assert_eq!(column.len(), len);
         column
@@ -209,7 +243,7 @@ impl Column {
     ) -> Column {
         let column = match arrow_column(values.clone(), len) {
             Some(array) => Column::Arrow(array),
-            None => Column::Values(values.cloned().collect()),
+            None => Column::Values(Arc::new(values.cloned().collect())),
         };
         assert_eq!(column.len(), len);
         column
@@ -304,12 +338,15 @@ fn typed<'a, T>(
     values: impl Iterator<Item = &'a Value>,
     get: impl Fn(&'a Value) -> Option<T>,
 ) -> Option<Vec<Option<T>>> {
-    values
-        .map(|value| match value {
-            Value::Null => Some(None),
-            value => get(value).map(Some),
-        })
-        .collect()
+    // A loop, not `collect` through `Option`, which has no size hint.
+    let mut typed = Vec::with_capacity(values.size_hint().0);
+    for value in values {
+        typed.push(match value {
+            Value::Null => None,
+            value => Some(get(value)?),
+        });
+    }
+    Some(typed)
 }
 
 /// The Arrow form of `values` (`len` of them), or `None` when they stay a
@@ -357,7 +394,9 @@ fn arrow_column<'a>(
 /// The values of `column`, in row order: the inverse of `arrow_column`.
 pub(crate) fn column_values(column: Column) -> Vec<Value> {
     let array = match column.flatten() {
-        Column::Values(values) => return values,
+        Column::Values(values) => {
+            return Arc::try_unwrap(values).unwrap_or_else(|shared| (*shared).clone())
+        }
         Column::Arrow(array) => array,
         Column::Picked(_) => unreachable!("a flat column"),
     };

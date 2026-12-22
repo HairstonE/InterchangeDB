@@ -43,8 +43,11 @@ impl Current {
         call: &TableFunctionCall,
         added_count: usize,
     ) -> Result<(Vec<u32>, Vec<Vec<Value>>)> {
-        let mut source_rows: Vec<u32> = Vec::new();
-        let mut added: Vec<Vec<Value>> = vec![Vec::new(); added_count];
+        // At least one output row per input row left, unless a call is empty.
+        let hint = (self.row_count - self.next_row).min(BATCH_ROW_COUNT_MAX);
+        let mut source_rows: Vec<u32> = Vec::with_capacity(hint);
+        let mut added: Vec<Vec<Value>> =
+            (0..added_count).map(|_| Vec::with_capacity(hint)).collect();
         // Ends: each pass emits a row, closes a call, or starts the call of
         // the next input row of a finite batch.
         while source_rows.len() < BATCH_ROW_COUNT_MAX {
@@ -157,11 +160,7 @@ impl BatchOperator for BatchTableFunctionScan {
             let (source_rows, added) = current.fill(&self.call, self.added_count)?;
             let output = (!source_rows.is_empty()).then(|| {
                 let row_count = source_rows.len();
-                let mut columns: Vec<Column> = current
-                    .columns
-                    .iter()
-                    .map(|column| Column::pick(column, &source_rows))
-                    .collect();
+                let mut columns = Column::pick_all(&current.columns, &source_rows);
                 columns.extend(added.into_iter().map(Column::from_values));
                 Batch::from_columns(columns, row_count)
             });

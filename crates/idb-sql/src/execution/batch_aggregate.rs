@@ -99,10 +99,12 @@ impl BatchHashAggregate {
 
     fn new_states(&self) -> Result<Vec<AggState>> {
         let input_schema = self.input.schema();
-        self.aggregates
-            .iter()
-            .map(|a| AggState::new_for(a, input_schema))
-            .collect()
+        // A loop, not `collect` through `Result`, which has no size hint.
+        let mut states = Vec::with_capacity(self.aggregates.len());
+        for aggregate in &self.aggregates {
+            states.push(AggState::new_for(aggregate, input_schema)?);
+        }
+        Ok(states)
     }
 
     /// The group of each row of `batch`, made in row order; a new group past
@@ -112,7 +114,7 @@ impl BatchHashAggregate {
         let columns: Vec<KeySource> = self
             .group_by
             .iter()
-            .map(|&c| KeySource::new(batch.columns()[c].clone()))
+            .map(|&c| KeySource::new(&batch.columns()[c]))
             .collect();
         assert!(columns.iter().all(|c| c.len() == batch.row_count()));
         let encoders: Vec<_> = columns
@@ -133,9 +135,10 @@ impl BatchHashAggregate {
                     check_group_limit(groups.keys.len(), self.group_limit)?;
                     groups.states.push(self.new_states()?);
                     // The first-seen values are the output's key columns.
-                    groups
-                        .keys
-                        .push(columns.iter().map(|column| column.value(row)).collect());
+                    // Room for the aggregates the output row appends.
+                    let mut key = Vec::with_capacity(columns.len() + self.aggregates.len());
+                    key.extend(columns.iter().map(|column| column.value(row)));
+                    groups.keys.push(key);
                     groups
                         .index
                         .insert(key_bytes.clone(), groups.keys.len() - 1);
@@ -155,7 +158,7 @@ impl BatchHashAggregate {
         if !grouped {
             // One group even on an empty input, made first as in
             // `HashAggregate::compute_ungrouped`.
-            groups.keys.push(Vec::new());
+            groups.keys.push(Vec::with_capacity(self.aggregates.len()));
             groups.states.push(self.new_states()?);
         }
         while let Some(batch) = self.input.next_batch()? {

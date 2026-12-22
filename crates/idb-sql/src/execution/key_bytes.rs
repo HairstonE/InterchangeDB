@@ -19,6 +19,7 @@
 //! `encode_group_part`, because group equality is `Value`'s own `Eq` (Int32(5)
 //! and Int64(5) are two groups, NULL is a group), not the join's.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -202,27 +203,31 @@ pub(crate) type PartEncoder<'a> = Box<dyn Fn(usize, &mut Vec<u8>) -> bool + 'a>;
 
 /// A key column, read without a `Value` per row when it is an Arrow array
 /// (DB-97), or a pick of rows of one. Any other column is a list of `Value`.
-pub(crate) enum KeySource {
+pub(crate) enum KeySource<'a> {
     Array {
         array: ArrayRef,
         /// `Some` for a pick: row `i` is row `rows[i]` of `array`.
         rows: Option<Arc<[u32]>>,
     },
-    Values(Vec<Value>),
+    /// Borrowed when the column is a list; a pick of a list is gathered.
+    Values(Cow<'a, [Value]>),
 }
 
-impl KeySource {
-    pub(crate) fn new(column: Column) -> Self {
+impl<'a> KeySource<'a> {
+    pub(crate) fn new(column: &'a Column) -> Self {
         match column {
-            Column::Arrow(array) => Self::Array { array, rows: None },
+            Column::Arrow(array) => Self::Array {
+                array: array.clone(),
+                rows: None,
+            },
             Column::Picked(picked) => match picked.base() {
                 Column::Arrow(array) => Self::Array {
                     array: array.clone(),
                     rows: Some(picked.rows().clone()),
                 },
-                _ => Self::Values(column_values(Column::Picked(picked))),
+                _ => Self::Values(Cow::Owned(column_values(column.clone()))),
             },
-            column => Self::Values(column_values(column)),
+            Column::Values(values) => Self::Values(Cow::Borrowed(values)),
         }
     }
 
@@ -594,8 +599,7 @@ mod tests {
             let columns = picked_forms(batch, seed).into_columns();
             let values: Vec<Vec<Value>> =
                 columns.iter().map(|c| column_values(c.clone())).collect();
-            let sources: Vec<KeySource> =
-                columns.into_iter().map(KeySource::new).collect();
+            let sources: Vec<KeySource> = columns.iter().map(KeySource::new).collect();
             let join: Vec<_> = sources.iter().map(|s| s.encoder(KeyMode::Join)).collect();
             let group: Vec<_> = sources.iter().map(|s| s.encoder(KeyMode::Group)).collect();
             for row in 0..rows {

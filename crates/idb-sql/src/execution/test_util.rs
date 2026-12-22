@@ -127,7 +127,7 @@ fn reform(column: Column, draw: &mut Draw, depth: u32) -> Column {
         })
         .collect();
     let base = match draw.below(3) {
-        0 => Column::Values(shuffled),
+        0 => Column::Values(Arc::new(shuffled)),
         1 => reform(Column::from_values(shuffled), draw, depth - 1),
         _ => Column::from_values(shuffled),
     };

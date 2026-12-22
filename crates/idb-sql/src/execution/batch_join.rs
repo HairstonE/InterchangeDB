@@ -189,17 +189,19 @@ impl BatchHashJoin {
     fn keys(parts: &[ColumnExpression], batch: &Batch) -> Keys {
         let rows = RowsOnce::new();
         // Arrow key columns are read as arrays, with no `Value` per row.
-        let sources: Vec<KeySource> = parts
+        let evaluated: Vec<Column> = parts
             .iter()
-            .map(|part| KeySource::new(part.evaluate_with(batch, &rows)))
+            .map(|part| part.evaluate_with(batch, &rows))
             .collect();
+        let sources: Vec<KeySource> = evaluated.iter().map(KeySource::new).collect();
         assert!(sources.iter().all(|part| part.len() == batch.row_count()));
         let parts: Vec<_> = sources
             .iter()
             .map(|source| source.encoder(KeyMode::Join))
             .collect();
         let mut keys = Keys {
-            bytes: Vec::new(),
+            // NOTE: a guess of one 9-byte integer part per key part.
+            bytes: Vec::with_capacity(batch.row_count() * parts.len() * 9),
             spans: Vec::with_capacity(batch.row_count()),
         };
         for row in 0..batch.row_count() {
@@ -338,7 +340,9 @@ impl BatchHashJoin {
     /// row that had matches takes none. So a chunk's output, a kept pair or
     /// a pad per slot at most, fits one batch.
     fn slots(rows_by_key: &ByteMap<Vec<u32>>, probe: &mut Probe) -> Vec<Slot> {
-        let mut slots = Vec::new();
+        // Sized by the rows left, not `BATCH_ROW_COUNT_MAX`: a correlated
+        // subquery runs this on batches of about one row.
+        let mut slots = Vec::with_capacity((probe.row_count - probe.row).min(BATCH_ROW_COUNT_MAX));
         let mut cost = 0;
         while probe.row < probe.row_count && cost < BATCH_ROW_COUNT_MAX {
             let row = probe.row as u32;
@@ -373,16 +377,8 @@ impl BatchHashJoin {
         assert_eq!(rows.len(), inner.len());
         assert!(!rows.contains(&PICKED_NULL), "every pair has its outer row");
         assert_eq!(self.build.columns.len(), self.right_width);
-        let columns: Vec<Column> = outer
-            .iter()
-            .map(|column| Column::pick(column, rows))
-            .chain(
-                self.build
-                    .columns
-                    .iter()
-                    .map(|column| Column::pick(column, inner)),
-            )
-            .collect();
+        let mut columns = Column::pick_all(outer, rows);
+        columns.extend(Column::pick_all(&self.build.columns, inner));
         assert_eq!(columns.len(), self.schema.columns.len());
         Batch::from_columns(columns, rows.len())
     }
@@ -391,13 +387,11 @@ impl BatchHashJoin {
     /// join's order; `None` when it has no row.
     fn chunk(&self, probe: &mut Probe) -> Option<Batch> {
         let slots = Self::slots(&self.build.rows_by_key, probe);
-        let pairs: Vec<(u32, u32)> = slots
-            .iter()
-            .filter_map(|slot| match slot {
-                Slot::Pair(row, inner) => Some((*row, *inner)),
-                Slot::End(_) => None,
-            })
-            .collect();
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(slots.len());
+        pairs.extend(slots.iter().filter_map(|slot| match slot {
+            Slot::Pair(row, inner) => Some((*row, *inner)),
+            Slot::End(_) => None,
+        }));
         let pass = match &self.residual {
             Some(residual) if !pairs.is_empty() => {
                 let (rows, inner): (Vec<u32>, Vec<u32>) = pairs.iter().copied().unzip();
@@ -409,7 +403,8 @@ impl BatchHashJoin {
             _ => vec![true; pairs.len()],
         };
         let mut pass = pass.into_iter();
-        let (mut rows, mut inner) = (Vec::new(), Vec::new());
+        let mut rows = Vec::with_capacity(slots.len());
+        let mut inner = Vec::with_capacity(slots.len());
         for slot in slots {
             match slot {
                 Slot::Pair(row, inner_row) => {

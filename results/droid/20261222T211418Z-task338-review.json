@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-22T21:14:18Z",
+  "finished_at": "2026-12-22T21:15:14Z",
+  "model": "claude-opus-5-5",
+  "task": 338,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 54404,
+    "stop_reason": "end_turn",
+    "session_id": "7cafa7e9-fb04-4347-a6c3-42a1938094f0",
+    "total_cost_usd": 2.2899836000000007,
+    "usage": {
+      "input_tokens": 18,
+      "cache_creation_input_tokens": 234670,
+      "cache_read_input_tokens": 1812558,
+      "output_tokens": 2502,
+      "output_tokens_details": {
+        "thinking_tokens": 1062
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 234670,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 253,
+          "cache_read_input_tokens": 235789,
+          "cache_creation_input_tokens": 2191,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 2191
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 18,
+        "outputTokens": 2502,
+        "cacheReadInputTokens": 1812558,
+        "cacheCreationInputTokens": 234670,
+        "webSearchRequests": 0,
+        "costUSD": 2.2899836000000007,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 1062,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 234670,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 11,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": []}",
+    "ttft_ms": 7659,
+    "type": "result",
+    "duration_ms": 54701,
+    "uuid": "b824ff43-4034-4586-9f8e-f215d603ffba",
+    "ttft_stream_ms": 6282,
+    "time_to_request_ms": 163,
+    "first_content_frame_ms": 6282,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

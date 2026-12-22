@@ -123,7 +123,7 @@ impl ColumnBuilder {
             Values::List(list) => {
                 let list = std::mem::replace(list, Vec::with_capacity(BATCH_ROW_COUNT_MAX));
                 assert_eq!(list.len(), len);
-                return Column::Values(list);
+                return Column::Values(Arc::new(list));
             }
         };
         assert_eq!(array.len(), len);

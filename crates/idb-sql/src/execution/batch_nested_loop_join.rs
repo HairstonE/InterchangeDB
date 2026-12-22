@@ -136,7 +136,14 @@ impl BatchNestedLoopJoin {
     /// a pad of a row whose pairs were all dropped, per slot at most) then
     /// fits one batch.
     fn slots(&self, probe: &mut Probe) -> Vec<Slot> {
-        let mut slots = Vec::new();
+        // Sized by the rows left, not `BATCH_ROW_COUNT_MAX`: a correlated
+        // subquery runs this on batches of about one row.
+        let remaining = probe.row_count - probe.row;
+        let mut slots = Vec::with_capacity(
+            remaining
+                .saturating_mul(self.inner_count.max(1))
+                .min(BATCH_ROW_COUNT_MAX),
+        );
         let mut cost = 0;
         while probe.row < probe.row_count && cost < BATCH_ROW_COUNT_MAX {
             let row = probe.row as u32;
@@ -170,15 +177,8 @@ impl BatchNestedLoopJoin {
         assert_eq!(rows.len(), inner.len());
         assert!(!rows.contains(&PICKED_NULL), "every pair has its outer row");
         assert_eq!(self.inner_columns.len(), self.right_width);
-        let columns: Vec<Column> = outer
-            .iter()
-            .map(|column| Column::pick(column, rows))
-            .chain(
-                self.inner_columns
-                    .iter()
-                    .map(|column| Column::pick(column, inner)),
-            )
-            .collect();
+        let mut columns = Column::pick_all(outer, rows);
+        columns.extend(Column::pick_all(&self.inner_columns, inner));
         assert_eq!(columns.len(), self.schema.columns.len());
         Batch::from_columns(columns, rows.len())
     }
@@ -206,7 +206,8 @@ impl BatchNestedLoopJoin {
             _ => None,
         };
         let verdict = |index: usize| pass.as_ref().is_none_or(|pass| pass.value(index));
-        let (mut out_rows, mut out_inner) = (Vec::new(), Vec::new());
+        let mut out_rows = Vec::with_capacity(slots.len());
+        let mut out_inner = Vec::with_capacity(slots.len());
         let (mut index, mut padded) = (0, false);
         for slot in &slots {
             match *slot {

@@ -33,6 +33,7 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use arrow_arith::{boolean, numeric};
+use arrow_array::builder::PrimitiveBuilder;
 use arrow_array::types::{Float64Type, Int32Type};
 use arrow_array::{
     new_null_array, Array, ArrayRef, ArrowPrimitiveType, BooleanArray, Float64Array, Int32Array,
@@ -286,18 +287,32 @@ impl Input {
     /// of the same arrays, composed, so no value is copied here.
     fn take(&self, rows: &[usize]) -> Input {
         assert!(rows.iter().all(|&row| row < self.row_count));
+        // Columns of one pick (or all the flat ones) share one mapping, made
+        // once; the key is the address of the columns' own row numbers.
+        let mut mappings: Vec<(Option<*const u32>, Arc<[u32]>)> = Vec::new();
         let columns = self
             .columns
             .iter()
             .map(|column| {
                 column.as_ref().map(|column| {
-                    let picked: Arc<[u32]> = rows
-                        .iter()
-                        .map(|&row| match &column.rows {
-                            Some(base_rows) => base_rows[row],
-                            None => u32::try_from(row).expect("a batch row index fits u32"),
-                        })
-                        .collect();
+                    let key = column
+                        .rows
+                        .as_ref()
+                        .map(|rows| Arc::as_ptr(rows).cast::<u32>());
+                    let picked = match mappings.iter().find(|(seen, _)| *seen == key) {
+                        Some((_, picked)) => picked.clone(),
+                        None => {
+                            let picked: Arc<[u32]> = rows
+                                .iter()
+                                .map(|&row| match &column.rows {
+                                    Some(base_rows) => base_rows[row],
+                                    None => u32::try_from(row).expect("a batch row index fits u32"),
+                                })
+                                .collect();
+                            mappings.push((key, picked.clone()));
+                            picked
+                        }
+                    };
                     InputColumn::new(column.array.clone(), Some(picked))
                 })
             })
@@ -466,17 +481,18 @@ where
     T::Native: Element,
     R::Native: Element,
 {
-    let result = array
-        .iter()
-        .map(|element| match element {
-            None => Ok(None),
+    // A builder with the length known, not `collect` through `Result`.
+    let mut builder = PrimitiveBuilder::<R>::with_capacity(array.len());
+    for element in array.iter() {
+        match element {
+            None => builder.append_null(),
             Some(native) => match f(native.wrap()) {
-                Ok(value) => Ok(Some(R::Native::unwrap(value))),
-                Err(_) => Err(Fallback),
+                Ok(value) => builder.append_value(R::Native::unwrap(value)),
+                Err(_) => return Err(Fallback),
             },
-        })
-        .collect::<Result<PrimitiveArray<R>, Fallback>>()?;
-    Ok(Arc::new(result))
+        }
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 /// DB-98: `greatest` or `least` of two columns of one number type, `call`

@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 57ed63cd1c51adaf0940268124c58c2c990e31b845a466fd107079a4b166f0f1 # shrinks to (a, b) = ([Float8(Float8(0.0))], [Float8(Float8(-0.0))])
+cc f48ce8ec39ebf422914426d32d46b016b92c124fe4d7f5c049ed207f42f886e0 # shrinks to (a, b) = ([Decimal(Decimal { mantissa: 0, scale: 0 })], [Decimal(Decimal { mantissa: 0, scale: 1 })])
+cc 18f6634f079bbd9a6e6a9d427dcbf53be2e06c56e74a20243b1cd94a9edaecbd # shrinks to a = [Bytes([]), Varchar("")], b = [Bytes([2])]

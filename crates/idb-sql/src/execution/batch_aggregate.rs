@@ -4,7 +4,8 @@
 //! row with no GROUP BY, also on an empty input.
 //!
 //! The groups and the states are the row aggregate's: a map from the key
-//! values (`Value`'s own `Eq` and `Hash`) to one `AggState` per aggregate,
+//! bytes (`encode_group_part`: equal exactly when the `Value`s are equal under
+//! `Eq`) to one `AggState` per aggregate,
 //! made by `AggState::new_for` and finished by `finalize_state`. So grouping,
 //! NULL handling, the result types and the group bound (`MAX_GROUP_COUNT`)
 //! are the row form's. Each aggregate's argument is evaluated once per batch
@@ -30,14 +31,13 @@
 //! Errors follow the rule of `batch_operators` (decision 123): a batch run
 //! that ends in an error runs again under `Volcano`.
 
-use std::collections::HashMap;
-
 use arrow_array::{Array, Int32Array, Int64Array, NullArray};
 
 use crate::catalog::Schema;
 use crate::common::Result;
 use crate::execution::batch::{column_values, Batch, BatchOperator, Column, BATCH_ROW_COUNT_MAX};
 use crate::execution::kernel::{ColumnExpression, RowsOnce};
+use crate::execution::key_bytes::{encode_group_part, ByteMap};
 use crate::execution::operators::hash_aggregate::{
     aggregate_schema, check_group_limit, checked_sum, compare_keys, compare_values, finalize_state,
     update_state, AggState, MAX_GROUP_COUNT,
@@ -65,7 +65,7 @@ pub struct BatchHashAggregate {
 /// index, in the order the groups first appeared.
 #[derive(Default)]
 struct Groups {
-    index: HashMap<Vec<Value>, usize>,
+    index: ByteMap<usize>,
     keys: Vec<Vec<Value>>,
     states: Vec<Vec<AggState>>,
 }
@@ -108,24 +108,31 @@ impl BatchHashAggregate {
     /// The group of each row of `batch`, made in row order; a new group past
     /// the limit fails as in `HashAggregate::compute_grouped`.
     fn group_ids(&self, batch: &Batch, groups: &mut Groups) -> Result<Vec<usize>> {
-        let mut columns: Vec<std::vec::IntoIter<Value>> = self
+        let columns: Vec<Vec<Value>> = self
             .group_by
             .iter()
-            .map(|&c| column_values(batch.columns()[c].clone()).into_iter())
+            .map(|&c| column_values(batch.columns()[c].clone()))
             .collect();
         let mut ids = Vec::with_capacity(batch.row_count());
-        for _ in 0..batch.row_count() {
-            let key: Vec<Value> = columns
-                .iter_mut()
-                .map(|column| column.next().expect("a key column has every row"))
-                .collect();
-            let id = match groups.index.get(&key) {
+        // One buffer for every row's key; a key is copied only for a new group.
+        let mut key_bytes = Vec::new();
+        for row in 0..batch.row_count() {
+            key_bytes.clear();
+            for column in &columns {
+                encode_group_part(&column[row], &mut key_bytes);
+            }
+            let id = match groups.index.get(key_bytes.as_slice()) {
                 Some(&id) => id,
                 None => {
                     check_group_limit(groups.keys.len(), self.group_limit)?;
                     groups.states.push(self.new_states()?);
-                    groups.keys.push(key.clone());
-                    groups.index.insert(key, groups.keys.len() - 1);
+                    // The first-seen values are the output's key columns.
+                    groups
+                        .keys
+                        .push(columns.iter().map(|column| column[row].clone()).collect());
+                    groups
+                        .index
+                        .insert(key_bytes.clone(), groups.keys.len() - 1);
                     groups.keys.len() - 1
                 }
             };

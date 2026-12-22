@@ -115,6 +115,8 @@ fn side(count: impl Strategy<Value = usize>) -> impl Strategy<Value = Side> {
 enum Part {
     K1,
     K2,
+    /// The text column, a key as it is.
+    V,
     CastV,
 }
 
@@ -123,6 +125,7 @@ impl Part {
         match self {
             Part::K1 => Expression::Column(0),
             Part::K2 => Expression::Column(1),
+            Part::V => Expression::Column(2),
             Part::CastV => Expression::Cast {
                 input: Box::new(Expression::Column(2)),
                 to: ColumnType::Int32,
@@ -395,5 +398,143 @@ fn a_kept_table_serves_both_forms() {
         for outcome in [&first, &second, &third] {
             assert!(!outcome.1 && outcome.0 == alone.0, "{kind:?}");
         }
+    }
+}
+
+// DB-92, path 4. WHAT: joins on near-equal key values give the rows of a
+// reference: a nested loop that pairs an outer row and an inner row when no
+// key part is NULL and every part is `compare_sql`-equal. Int32 1, Int64 1,
+// Decimal 1.0 and 1.00 all join; 0.0 joins -0.0; NaN joins NaN; Char joins
+// Varchar of the same text; "a" does not join "a "; a NULL part joins
+// nothing. All four kinds, both models (the row `HashJoin` and the batch
+// join).
+// WHY: both models build their keys with `key_bytes`, so comparing one with
+// the other cannot see a wrong encoder; this reference uses neither the
+// encoder nor a hash table.
+// HOW: two-part keys (`k1`, a number or a float, and the text `v`) drawn from
+// small pools; `k2` is the row's own index, so every row is distinct.
+fn near_equal_number_part(numbers: bool) -> impl Strategy<Value = Value> {
+    let dec = |m: i64, scale: u8| Value::Decimal(Decimal::from_i64_with_scale(m, scale));
+    let pool: Vec<Value> = if numbers {
+        vec![
+            Value::Null,
+            Value::Int32(1),
+            Value::Int64(1),
+            dec(10, 1),
+            dec(100, 2),
+            dec(15, 1),
+            dec(150, 2),
+            Value::Int32(0),
+        ]
+    } else {
+        vec![
+            Value::Null,
+            Value::Float8(Float8(0.0)),
+            Value::Float8(Float8(-0.0)),
+            Value::Float8(Float8(f64::NAN)),
+            Value::Float8(Float8(-f64::NAN)),
+            Value::Float8(Float8(1.0)),
+        ]
+    };
+    proptest::sample::select(pool)
+}
+
+fn near_equal_text_part() -> impl Strategy<Value = Value> {
+    let texts = ["", "a", "a ", " a"];
+    proptest::sample::select(
+        texts
+            .iter()
+            .flat_map(|t| [Value::Varchar((*t).into()), Value::Char((*t).into())])
+            .chain([Value::Null])
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn near_equal_rows(numbers: bool) -> impl Strategy<Value = Vec<Tuple>> {
+    proptest::collection::vec(
+        (near_equal_number_part(numbers), near_equal_text_part()),
+        0..25,
+    )
+    .prop_map(|keys| {
+        keys.into_iter()
+            .enumerate()
+            .map(|(tag, (number, text))| vec![number, Value::Int32(tag as i32), text])
+            .collect()
+    })
+}
+
+fn drain_plain_rows(mut op: Box<dyn Executor>) -> Vec<Tuple> {
+    let mut rows = Vec::new();
+    while let Some(row) = op.next().unwrap() {
+        rows.push(row);
+    }
+    rows
+}
+
+fn drain_plain_batches(op: &mut BatchHashJoin) -> Vec<Tuple> {
+    let mut rows = Vec::new();
+    while let Some(batch) = op.next_batch().unwrap() {
+        rows.extend(batch.into_rows());
+    }
+    rows
+}
+
+/// The nested loop: the key parts are columns 0 and 2.
+fn reference_join(kind: JoinKind, outer: &[Tuple], inner: &[Tuple]) -> Vec<Tuple> {
+    let same = |a: &Tuple, b: &Tuple| {
+        [0, 2]
+            .iter()
+            .all(|&i| a[i].compare_sql(&b[i]) == Some(std::cmp::Ordering::Equal))
+    };
+    let mut out = Vec::new();
+    for o in outer {
+        let matches: Vec<&Tuple> = inner.iter().filter(|i| same(o, i)).collect();
+        match kind {
+            JoinKind::Inner | JoinKind::LeftOuter => {
+                for i in &matches {
+                    out.push([o.as_slice(), i.as_slice()].concat());
+                }
+                if matches.is_empty() && kind == JoinKind::LeftOuter {
+                    out.push([o.as_slice(), &vec![Value::Null; WIDTH]].concat());
+                }
+            }
+            JoinKind::Semi if !matches.is_empty() => out.push(o.clone()),
+            JoinKind::Anti if matches.is_empty() => out.push(o.clone()),
+            JoinKind::Semi | JoinKind::Anti => {}
+        }
+    }
+    out
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn joins_of_near_equal_keys_match_a_nested_loop(
+        kind in proptest::sample::select(vec![
+            JoinKind::Inner,
+            JoinKind::LeftOuter,
+            JoinKind::Semi,
+            JoinKind::Anti,
+        ]),
+        (outer, inner) in any::<bool>().prop_flat_map(|numbers| {
+            (near_equal_rows(numbers), near_equal_rows(numbers))
+        }),
+    ) {
+        let side = |rows: &Vec<Tuple>| Side {
+            batches: rows.chunks(7).map(<[Tuple]>::to_vec).collect(),
+            fails: false,
+            forms: None,
+        };
+        let case = Case {
+            kind,
+            parts: vec![Part::K1, Part::V],
+            residual: None,
+            outer: side(&outer),
+            inner: side(&inner),
+        };
+        let expected = reference_join(kind, &outer, &inner);
+        prop_assert_eq!(drain_plain_rows(row_join(&case, None)), expected.clone(), "row join");
+        prop_assert_eq!(drain_plain_batches(&mut batch_join(&case, None)), expected, "batch join");
     }
 }

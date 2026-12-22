@@ -206,7 +206,15 @@ fn aggregate() -> impl Strategy<Value = AggregateFn> {
 }
 
 fn group_by() -> impl Strategy<Value = Vec<usize>> {
-    proptest::sample::select(vec![vec![], vec![0], vec![1], vec![0, 1], vec![4]])
+    proptest::sample::select(vec![
+        vec![],
+        vec![0],
+        vec![1],
+        vec![0, 1],
+        vec![4],
+        vec![3],
+        vec![0, 3, 4],
+    ])
 }
 
 /// `rows` in canonical key order, ties of `compare_keys` put in one order by
@@ -346,5 +354,107 @@ fn a_sum_fails_where_a_partial_sum_overflows() {
             assert!(drain_rows(Box::new(row.unwrap())).1);
             assert!(drain_batches(&mut batch).1);
         }
+    }
+}
+
+// DB-92, path 4. WHAT: GROUP BY keys of near-equal values give the groups of a
+// reference that compares keys with `Value`'s `==`: Int32(1) and Int64(1) and
+// Decimal 1.0 and 1.00 are four groups, Char and Varchar of one text are two,
+// "a" and "a " are two, 0.0 and -0.0 one, every NaN one, NULL one.
+// WHY: the group index is a map of key bytes (`encode_group_part`), so a part
+// the encoder merges or splits wrongly changes the groups, and the row and
+// batch aggregates share that encoder, so only a reference outside both can
+// see it. HOW: rows of a number in `k1` and a text in `s`, drawn from small
+// pools of near-equal values, grouped by both columns with COUNT(*); a nested
+// loop over `==` makes the expected `(key, count)` pairs; both models must
+// give the same set (output order is `compare_keys`, ties checked elsewhere).
+fn near_equal_number() -> impl Strategy<Value = Value> {
+    let dec = |m: i64, scale: u8| Value::Decimal(Decimal::from_i64_with_scale(m, scale));
+    proptest::sample::select(vec![
+        Value::Null,
+        Value::Int32(1),
+        Value::Int64(1),
+        dec(10, 1),
+        dec(100, 2),
+        dec(15, 1),
+        dec(150, 2),
+        Value::Int32(0),
+        Value::Float8(Float8(0.0)),
+        Value::Float8(Float8(-0.0)),
+        Value::Float8(Float8(f64::NAN)),
+        Value::Float8(Float8(-f64::NAN)),
+        Value::Float8(Float8(1.0)),
+    ])
+}
+
+fn near_equal_text() -> impl Strategy<Value = Value> {
+    let texts = ["", "a", "a ", " a", "ab"];
+    proptest::sample::select(
+        texts
+            .iter()
+            .flat_map(|t| [Value::Varchar((*t).into()), Value::Char((*t).into())])
+            .chain([Value::Null])
+            .collect::<Vec<_>>(),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn groups_of_near_equal_keys_match_a_reference(
+        keys in proptest::collection::vec((near_equal_number(), near_equal_text()), 0..300),
+        size in 1..=BATCH_ROW_COUNT_MAX,
+    ) {
+        let rows: Vec<Tuple> = keys
+            .iter()
+            .map(|(number, text)| {
+                let mut row = vec![Value::Null; 7];
+                row[0] = number.clone();
+                row[4] = text.clone();
+                row
+            })
+            .collect();
+        let mut expected: Vec<(Vec<Value>, i64)> = Vec::new();
+        for (number, text) in &keys {
+            let key = vec![number.clone(), text.clone()];
+            match expected.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, count)) => *count += 1,
+                None => expected.push((key, 1)),
+            }
+        }
+        let sorted = |mut rows: Vec<Tuple>| {
+            rows.sort_by_key(|row| format!("{row:?}"));
+            rows
+        };
+        let expected = sorted(
+            expected
+                .into_iter()
+                .map(|(mut key, count)| {
+                    key.push(Value::Int64(count));
+                    key
+                })
+                .collect(),
+        );
+        let input = Input {
+            batches: rows.chunks(size).map(<[Tuple]>::to_vec).collect(),
+            fails: false,
+            forms: None,
+        };
+        let mut row_op =
+            HashAggregate::new(input.rows(), vec![0, 4], vec![AggregateFn::CountStar]).unwrap();
+        let mut got_rows = Vec::new();
+        while let Some(row) = row_op.next().unwrap() {
+            got_rows.push(row);
+        }
+        let mut batch_op =
+            BatchHashAggregate::new(input.batches(), vec![0, 4], vec![AggregateFn::CountStar])
+                .unwrap();
+        let mut got_batches = Vec::new();
+        while let Some(batch) = batch_op.next_batch().unwrap() {
+            got_batches.extend(batch.into_rows());
+        }
+        prop_assert_eq!(sorted(got_rows), expected.clone(), "row aggregate");
+        prop_assert_eq!(sorted(got_batches), expected, "batch aggregate");
     }
 }

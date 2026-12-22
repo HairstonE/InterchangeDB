@@ -29,6 +29,7 @@ pub mod batch_nested_loop_join;
 pub mod batch_operators;
 pub mod build;
 pub mod kernel;
+pub(crate) mod key_bytes;
 pub mod model;
 pub mod operators;
 pub mod push;

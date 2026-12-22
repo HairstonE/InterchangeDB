@@ -21,6 +21,9 @@ arrow-array = "=60.2.0"
 arrow-arith = "=60.2.0"
 arrow-ord = "=60.2.0"
 arrow-select = "=60.2.0"
+# DB-92: the hasher of the byte-key hash tables. Already in the build through
+# Arrow; it keeps a random key per process (default features).
+ahash = "0.8.17"
 
 [dev-dependencies]
 idb-storage = { path = "../idb-storage" }

@@ -4,10 +4,11 @@
 //! `AVG`, `string_agg`, `bool_and`, `bool_or`) over the child's full output. With `group_by` empty it emits
 //! exactly one row of aggregate results (even on empty input — SQL's
 //! whole-table rule). With `group_by` columns it buckets rows by key in
-//! a `HashMap<Vec<Value>, Vec<AggState>>` and emits one row per group —
+//! a map from the bytes of the key (`key_bytes::encode_group_part`) to one
+//! `Vec<AggState>` and emits one row per group —
 //! key values first, then aggregates — and zero rows on empty input.
-//! Derived `Eq` on `Value` makes `Null == Null`, so SQL's "NULLs form
-//! one group" rule falls out of the map for free.
+//! The key bytes are equal exactly when the `Value`s are equal under `Eq`
+//! (`Null == Null`), so SQL's "NULLs form one group" rule holds.
 //!
 //! Groups are emitted in canonical key order (NULL first, then
 //! `Value::compare_sql` — the same ordering Sort uses): SQL promises no
@@ -29,11 +30,12 @@
 //! accumulators, finalize to output rows, then drain that buffer across
 //! subsequent `next()` calls.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::catalog::{Schema, TableId};
 use crate::common::{Error, Result};
+use crate::execution::key_bytes::{encode_group_part, ByteMap};
 use crate::execution::{Executor, Tuple};
 use crate::sql::ir::expr::Expression;
 use crate::sql::ir::function::STRING_CHARS_MAX;
@@ -461,22 +463,35 @@ impl HashAggregate {
     /// aggregates), zero rows on empty input, canonical key order.
     fn compute_grouped(&mut self) -> Result<Vec<Tuple>> {
         let input_schema = self.child.schema().clone();
-        let mut groups: HashMap<Vec<Value>, Vec<AggState>> = HashMap::new();
+        // Groups in the order they first appeared, with the first-seen key
+        // values (the output's key columns); `index` finds a group by the
+        // bytes of its key (`encode_group_part`, DB-92).
+        let mut index = ByteMap::<usize>::default();
+        let mut keyed: Vec<(Vec<Value>, Vec<AggState>)> = Vec::new();
+        let mut key_bytes = Vec::new();
 
         while let Some(row) = self.child.next()? {
-            let key: Vec<Value> = self.group_by.iter().map(|&c| row[c].clone()).collect();
-            let group_count = groups.len();
-            let states = match groups.entry(key) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    check_group_limit(group_count, self.group_limit)?;
-                    v.insert(self.new_states(&input_schema)?)
+            key_bytes.clear();
+            for &c in &self.group_by {
+                encode_group_part(&row[c], &mut key_bytes);
+            }
+            let id = match index.get(key_bytes.as_slice()) {
+                Some(&id) => id,
+                None => {
+                    check_group_limit(keyed.len(), self.group_limit)?;
+                    let key: Vec<Value> = self.group_by.iter().map(|&c| row[c].clone()).collect();
+                    keyed.push((key, self.new_states(&input_schema)?));
+                    index.insert(key_bytes.clone(), keyed.len() - 1);
+                    keyed.len() - 1
                 }
             };
-            self.args.fold(&self.aggregates, states, &row)?;
+            self.args.fold(&self.aggregates, &mut keyed[id].1, &row)?;
         }
+        assert_eq!(index.len(), keyed.len());
 
-        let mut keyed: Vec<(Vec<Value>, Vec<AggState>)> = groups.into_iter().collect();
+        // NOTE (DB-92): keys that compare equal but are not equal (Int32(5)
+        // and Int64(5)) keep their first-appearance order; the `HashMap` this
+        // replaces gave them a random order, so no run could rely on one.
         keyed.sort_by(|(a, _), (b, _)| compare_keys(a, b));
 
         let mut output = Vec::with_capacity(keyed.len());

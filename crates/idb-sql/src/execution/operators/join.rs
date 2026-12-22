@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::Result;
+use crate::execution::key_bytes::encode_key_part;
 use crate::execution::{Executor, Tuple};
 use crate::sql::ir::logical::JoinKind;
 use crate::types::Value;
@@ -411,15 +412,16 @@ impl<E: crate::storage::StorageEngine + 'static, L: crate::layout::DataLayout> J
 pub type KeyFn = Box<dyn Fn(&Tuple) -> Value + Send>;
 
 /// A hash join's build side: the inner rows by key. A semi or anti join
-/// keeps the keys only, each with an empty row list (DB-60).
-pub type HashTable = std::collections::HashMap<Vec<Value>, Vec<crate::execution::Tuple>>;
+/// keeps the keys only, each with an empty row list (DB-60). The key is the
+/// bytes of `key_bytes::encode_key_part` for each part (DB-92); NULL has none.
+pub type HashTable = crate::execution::key_bytes::ByteMap<Vec<crate::execution::Tuple>>;
 
 /// Where a semi or anti join in a recursive step keeps the table it built in
 /// one round for the later rounds of the same statement (DB-60).
 pub type KeptHashTable = Arc<std::sync::OnceLock<Arc<HashTable>>>;
 
 /// Equi-join via hash table. The `inner` side is fully materialized into
-/// a `HashMap<Vec<Value>, Vec<Tuple>>` keyed by the inner key parts; the
+/// a `HashTable` keyed by the bytes of the inner key parts; the
 /// `outer` side is then iterated and each outer row probes the table
 /// once.
 ///
@@ -439,8 +441,8 @@ pub type KeptHashTable = Arc<std::sync::OnceLock<Arc<HashTable>>>;
 ///   emits it when its key is not, a key with a NULL part included (DB-60:
 ///   `x = NULL` is never true, so `NOT EXISTS` holds).
 /// - **NULL-skipping.** A NULL in any key part never matches (standard SQL
-///   equi-join semantics). The `HashMap` uses `Value`'s own `Hash` (derived
-///   in P13.3) on the `join_key_normalized` form of each part.
+///   equi-join semantics). The key bytes put each part in the form whose
+///   equality agrees with `join_key_normalized` (`key_bytes`, DB-92).
 /// - **In-memory only, no bound on the build side** (as before DB-55).
 ///   Spill-to-disk for oversized inner sides is Phase 20.
 ///
@@ -493,6 +495,8 @@ pub struct HashJoin {
     /// Whether the current outer row emitted any surviving pair — drives
     /// the LEFT OUTER pad (emit `outer ++ NULLs` iff this stayed false).
     emitted_current: bool,
+    /// The probe key of the current outer row, reused by every row (DB-92).
+    key_buffer: Vec<u8>,
 }
 
 impl HashJoin {
@@ -553,6 +557,7 @@ impl HashJoin {
             matches_for_current: Vec::new(),
             match_cursor: 0,
             emitted_current: false,
+            key_buffer: Vec::new(),
         }
     }
 
@@ -594,6 +599,7 @@ impl HashJoin {
             matches_for_current: Vec::new(),
             match_cursor: 0,
             emitted_current: false,
+            key_buffer: Vec::new(),
         }
     }
 
@@ -603,12 +609,19 @@ impl HashJoin {
     fn build_table(&mut self, mut inner: Box<dyn Executor>) -> Result<()> {
         assert!(self.inner_table.is_empty());
         let keys_only = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
-        let mut table = HashTable::new();
+        let mut table = HashTable::default();
+        let mut key = Vec::new();
         while let Some(row) = inner.next()? {
-            if let Some(key) = join_key(&self.inner_keys, &row) {
-                let rows = table.entry(key).or_default();
+            if join_key(&self.inner_keys, &row, &mut key) {
+                // Allocate the key only for a key the table has not seen.
+                if !table.contains_key(key.as_slice()) {
+                    table.insert(key.clone(), Vec::new());
+                }
                 if !keys_only {
-                    rows.push(row);
+                    table
+                        .get_mut(key.as_slice())
+                        .expect("inserted above")
+                        .push(row);
                 }
             }
         }
@@ -629,17 +642,25 @@ impl HashJoin {
 /// canonical form whose equality agrees with `Value::compare_sql` (Int32(5)
 /// joins Int64(5), 5 joins 5.00) — or the same query returns different rows
 /// under HashJoin than under NestedLoopJoin (strategy inequivalence, E11).
-/// `None` at the first NULL part: the row matches nothing, and the later
-/// parts are not evaluated (as in Postgres).
-fn join_key(keys: &[KeyFn], row: &Tuple) -> Option<Vec<Value>> {
-    let key = normalized_key(keys.iter().map(|part| part(row)))?;
-    assert_eq!(key.len(), keys.len());
-    Some(key)
+/// `false` at the first NULL part: the row matches nothing, and the later
+/// parts are not evaluated (as in Postgres). Otherwise `out` holds the key
+/// bytes (DB-92); `out` is cleared first, so one buffer serves every row.
+fn join_key(keys: &[KeyFn], row: &Tuple, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    for part in keys {
+        if !encode_key_part(&part(row), out) {
+            out.clear();
+            return false;
+        }
+    }
+    assert!(!out.is_empty(), "a key has a part, and a part has a tag");
+    true
 }
 
 /// The hash key of the key part values `parts`, read in order: `None` at
-/// the first NULL, so a lazy iterator evaluates no later part. The one key
-/// encoding of the row join and the batch join (`batch_join`).
+/// the first NULL. Since DB-92 only the proof of `key_bytes` uses it: the
+/// byte keys must be equal exactly when these keys are.
+#[cfg(test)]
 pub(crate) fn normalized_key(parts: impl Iterator<Item = Value>) -> Option<Vec<Value>> {
     let mut key = Vec::with_capacity(parts.size_hint().0);
     for value in parts {
@@ -697,8 +718,8 @@ impl Executor for HashJoin {
             // (semi) or not (anti); an empty table or a NULL part is "not".
             if matches!(self.kind, JoinKind::Semi | JoinKind::Anti) {
                 let found = !self.inner_table.is_empty()
-                    && join_key(&self.outer_keys, &row)
-                        .is_some_and(|key| self.inner_table.contains_key(&key));
+                    && join_key(&self.outer_keys, &row, &mut self.key_buffer)
+                    && self.inner_table.contains_key(self.key_buffer.as_slice());
                 if found == (self.kind == JoinKind::Semi) {
                     return Ok(Some(row));
                 }
@@ -712,9 +733,14 @@ impl Executor for HashJoin {
                 Vec::new()
             } else {
                 // Probe with the same canonical form the build side used.
-                join_key(&self.outer_keys, &row)
-                    .and_then(|key| self.inner_table.get(&key).cloned())
-                    .unwrap_or_default()
+                match join_key(&self.outer_keys, &row, &mut self.key_buffer) {
+                    true => self
+                        .inner_table
+                        .get(self.key_buffer.as_slice())
+                        .cloned()
+                        .unwrap_or_default(),
+                    false => Vec::new(),
+                }
             };
             self.match_cursor = 0;
             self.emitted_current = false;

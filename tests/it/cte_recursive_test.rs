@@ -317,3 +317,67 @@ fn a_step_with_subqueries_still_stops_at_the_work_table_limit() {
         );
     }
 }
+
+// ---- reuse under the batch model (DB-94) ----------------------------------------
+
+/// Recursive statements whose steps hold state a round could leave behind:
+/// a hash join with a base table (its kept scan, DB-76), a semi join (its
+/// kept hash table, DB-60), a left join with an anti join, and a walk with
+/// no ORDER BY (the union's own output order: start, then round by round).
+const REUSED: [&str; 4] = [
+    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL \
+     SELECT b.nxt FROM r JOIN base b ON b.id = r.n WHERE r.n < 50) SELECT n FROM r ORDER BY n",
+    "WITH RECURSIVE r(n) AS (SELECT 2 UNION ALL \
+     SELECT b.nxt + 1 FROM r JOIN base b ON b.id = r.n \
+     WHERE r.n < 50 AND b.id IN (SELECT id FROM flag)) SELECT n FROM r ORDER BY n",
+    "WITH RECURSIVE r(n, f) AS (SELECT 1, 0 UNION ALL \
+     SELECT b.nxt, CASE WHEN fl.id IS NULL THEN 0 ELSE 1 END FROM r \
+     JOIN base b ON b.id = r.n LEFT JOIN flag fl ON fl.id = b.nxt WHERE r.n < 40 \
+     AND NOT EXISTS (SELECT 1 FROM flag z WHERE z.id = r.n + 100)) \
+     SELECT n, f FROM r ORDER BY n",
+    "WITH RECURSIVE r(n, k) AS (SELECT id, 0 FROM flag WHERE id < 10 UNION ALL \
+     SELECT r.n + 1, r.k + 1 FROM r WHERE r.k < 5) SELECT n, k FROM r",
+];
+
+/// WHAT (path 2, the reuse check of design step 6): the same recursive
+/// statement run twice, and different recursive statements in sequence,
+/// give the row model's rows each time under `Batch`, and the batch run
+/// answers itself (no rerun under `Volcano`, decision 123).
+/// WHY: the batch recursive union rebuilds its step each round and keeps
+/// scans and semi or anti join tables for the statement; state that
+/// carried into the next round or the next statement would change a later
+/// answer, and a spurious batch error would hide behind the rerun.
+/// HOW: the row answers first, under `Volcano`; then a fixed sequence that
+/// repeats statements back to back and after others, under `Batch`.
+#[test]
+fn recursive_statements_run_again_under_batch_give_the_row_answers() {
+    use interchangedb::execution::model::batch_rerun_count;
+    let (mut s, _dir) = session();
+    s.execute("CREATE TABLE base (id INT PRIMARY KEY, nxt INT)")
+        .unwrap();
+    s.execute("CREATE TABLE flag (id INT PRIMARY KEY)").unwrap();
+    for id in 1..=60 {
+        s.execute(&format!("INSERT INTO base VALUES ({id}, {})", id + 1))
+            .unwrap();
+        if id % 2 == 0 {
+            s.execute(&format!("INSERT INTO flag VALUES ({id})"))
+                .unwrap();
+        }
+    }
+    s.set_execution_model(exec_model_by_name("volcano").unwrap());
+    let want: Vec<Vec<Vec<Value>>> = REUSED
+        .iter()
+        .map(|sql| rows(s.execute(sql).unwrap()))
+        .collect();
+    assert!(
+        want.iter().all(|rows| rows.len() > 3),
+        "every walk recurses"
+    );
+    s.set_execution_model(exec_model_by_name("batch").unwrap());
+    for index in [0, 0, 1, 1, 2, 3, 3, 0, 2, 1, 3] {
+        let reruns = batch_rerun_count();
+        let got = rows(s.execute(REUSED[index]).unwrap());
+        assert_eq!(got, want[index], "statement {index}");
+        assert_eq!(batch_rerun_count(), reruns, "statement {index} reran");
+    }
+}

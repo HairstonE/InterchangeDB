@@ -412,6 +412,25 @@ model from the first line of batch code.
    shows no state carries over between statements, and the repeated frame
    is measured. Spike 2 spent 5% of its time in this operator and 6% of
    its gain came from kept scans.
+   As built (DB-94): `BatchRecursiveUnion` and `BatchWorkTableScan` in
+   `execution/batch_recursive_union.rs`. The step is not built once and
+   reset: it is rebuilt every round from its plan, exactly as the row form
+   rebuilds it (`recursive_step` in `build.rs` serves both forms), so no
+   operator state of one round reaches the next. The rounds keep what the
+   row rounds keep, through the same `ReplaySource`: the resolved tables,
+   the base table scans (DB-76) and the semi or anti join tables (DB-60).
+   The work slot holds rows or batches (`WorkTable`), as the union that
+   filled it gives them; a scan of the other form converts, because a step
+   of one form can hold a scan of the other under a LIMIT. The caps and
+   their errors are the row form's; a batch that holds the row past a cap
+   is refused whole, so the batch form can emit fewer rows before the
+   error, and the rerun (decision 123) gives the row answer. The 2^20 cap
+   has a test at its real value (batches that share one array). The
+   derived scan store keeps a batch producer's result as flat batches
+   (`StoredResult`), so a batch reader takes them with no conversion and a
+   row reader converts once for itself; a row producer still stores rows.
+   The stored batches are flattened because a pick holds its whole base,
+   which the store's row bound does not count.
 7. Sort (rule 6), limit, row number, table function scan, and the batch
    decoder for scans. Until this step the input of a LIMIT is built in row
    form, because a batch reads ahead of the rows a LIMIT takes. The rerun

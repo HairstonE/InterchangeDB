@@ -1,0 +1,212 @@
+{
+  "task": 332,
+  "message": "DB-94: batch recursive union, work table scan, and a derived store of batches",
+  "parent": "9cc8218f03e058ae79d4c8193fb0c9971716050f",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/proptest-regressions/execution/batch_operators/tests.txt",
+    "crates/idb-sql/src/execution/batch.rs",
+    "crates/idb-sql/src/execution/batch_operators.rs",
+    "crates/idb-sql/src/execution/batch_operators/tests.rs",
+    "crates/idb-sql/src/execution/batch_recursive_union.rs",
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/mod.rs",
+    "crates/idb-sql/src/execution/operators/derived_scan.rs",
+    "crates/idb-sql/src/execution/operators/recursive_union.rs",
+    "docs/plan-batch-executor.md",
+    "tests/it/cte_recursive_test.rs"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 108.0,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 3.8,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 44.3,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 929.9,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 1264.9,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 124.7,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 2476.8,
+  "started_at": "2026-12-22T08:53:29Z",
+  "finished_at": "2026-12-22T09:34:46Z",
+  "diff_stat": {
+    "files": 11,
+    "insertions": 1030,
+    "deletions": 58
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-22T07:30:28+00:00",
+      "to": "2026-12-22T09:34:46+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 50,
+          "output": 14930,
+          "cache_write_5m": 0,
+          "cache_write_1h": 105077,
+          "cache_read": 2353724,
+          "responses": 22,
+          "usd": 2.7495768
+        },
+        "claude-sonnet-5-5": {
+          "input": 112,
+          "output": 49963,
+          "cache_write_5m": 350493,
+          "cache_write_1h": 0,
+          "cache_read": 8206655,
+          "responses": 56,
+          "usd": 2.196752
+        },
+        "claude-opus-5-5": {
+          "input": 30,
+          "output": 6753,
+          "cache_write_5m": 9981,
+          "cache_write_1h": 0,
+          "cache_read": 3263303,
+          "responses": 15,
+          "usd": 0.8377456000000001
+        }
+      },
+      "usd": 5.7840744
+    },
+    "droid": {
+      "runs": 2,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 58,
+          "output": 7917,
+          "cache_write_5m": 492259,
+          "cache_write_1h": 0,
+          "cache_read": 6322616,
+          "runs": 2,
+          "factory_credits": 0,
+          "usd": 3.8843902000000003
+        }
+      },
+      "usd": 3.8843902000000003,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 9.6684646,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "crates/idb-sql/src/execution/batch_recursive_union.rs",
+        "line": 187,
+        "summary": "The cap check refuses the whole batch that holds the row past the cap, so a consumer that stops early can fail under batch where the row form succeeds; only the Volcano rerun makes the answer correct.",
+        "failure_scenario": "WITH RECURSIVE r AS (...) SELECT ... FROM r LIMIT n, where round k's (2^20+1)-th row sits in the same batch as rows the LIMIT still needs. The row form returns its n rows before it ever pulls the row over the cap. The batch form returns RecursiveWorkTableLimit for that batch. The statement then reruns under Volcano (decision 123) and the client gets the right rows, at twice the cost. The answer is correct only because of the rerun, and no test covers this LIMIT-near-the-cap case."
+      }
+    ],
+    "droid_file": "results/droid/20261222T085329Z-task332-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 2.7980294000000003,
+    "input_tokens": 32,
+    "output_tokens": 4505
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      332
+    ],
+    "tested_tree": "c02313b7439331a7d42733a7b28115c137c346fc",
+    "position": 1
+  }
+}

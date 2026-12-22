@@ -205,6 +205,40 @@ enum Op {
     /// A filter, then a compute, then a projection of the compute's
     /// columns in reverse order.
     Chain(Predicate, Vec<Expression>),
+    /// A recursive union (DB-94) over the input as its start.
+    Recursive(Recursion),
+    /// Three derived scans of one shared plan over the input (DB-94), one
+    /// after the other: the first stores the result, the next two read it.
+    Shared(Sharing),
+}
+
+/// A recursive union of the contract (DB-94). Each round adds one to `c0`
+/// of every work row and keeps the rows with `-3 <= c0 < bound` on which
+/// `predicate` holds, so a row recurses at most `bound + 3` rounds: 0, 1
+/// or several rounds, a last round that is empty, and rows that leave at
+/// different rounds. `c0 + 1` overflows at `i32::MAX`, and the predicate
+/// may fail, in the middle of a round.
+#[derive(Clone, Debug)]
+struct Recursion {
+    predicate: Predicate,
+    bound: i32,
+    /// The start is the input twice, so the work table holds duplicates.
+    doubled: bool,
+    /// The batch step reads the work table through a row `WorkTableScan`
+    /// behind `RowToBatch`: the batch union's work table read as rows.
+    row_scan: bool,
+    work_table_limit: usize,
+    total_limit: usize,
+}
+
+/// The order of the producers of a shared derived plan (DB-94).
+#[derive(Clone, Debug)]
+struct Sharing {
+    /// The first scan, the one that stores the result, is a row scan (it
+    /// stores rows); else a batch scan (it stores batches).
+    row_first: bool,
+    /// The scan's row limit (`MAX_DERIVED_ROWS` or a low one).
+    limit: usize,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -217,7 +251,177 @@ fn op() -> impl Strategy<Value = Op> {
         (0..4usize).prop_map(Op::Union),
         (predicate(1), proptest::collection::vec(typed(), 1..4))
             .prop_map(|(predicate, exprs)| Op::Chain(predicate, exprs)),
+        recursion().prop_map(Op::Recursive),
+        (any::<bool>(), prop_oneof![Just(usize::MAX), 0..3000usize])
+            .prop_map(|(row_first, limit)| Op::Shared(Sharing { row_first, limit })),
     ]
+}
+
+fn recursion() -> impl Strategy<Value = Recursion> {
+    use crate::execution::operators::recursive_union::{MAX_RECURSIVE_ROWS, MAX_WORK_TABLE_ROWS};
+    let max = BATCH_ROW_COUNT_MAX;
+    let limit = |cap: usize| prop_oneof![Just(cap), Just(max), Just(max + 1), 0..3000usize];
+    (
+        prop_oneof![1 => predicate(1), 2 => Just(always())],
+        -3..=4i32,
+        any::<bool>(),
+        any::<bool>(),
+        limit(MAX_WORK_TABLE_ROWS),
+        limit(MAX_RECURSIVE_ROWS),
+    )
+        .prop_map(
+            |(predicate, bound, doubled, row_scan, work_table_limit, total_limit)| Recursion {
+                predicate,
+                bound,
+                doubled,
+                row_scan,
+                work_table_limit,
+                total_limit,
+            },
+        )
+}
+
+/// A predicate that holds on every row.
+fn always() -> Predicate {
+    Predicate::IsNull(Expression::Literal(Value::Null))
+}
+
+/// The step's predicate: `predicate AND -3 <= c0 AND c0 < bound`.
+fn step_predicate(recursion: &Recursion) -> Predicate {
+    use crate::sql::ir::expr::CompareOp;
+    let c0 = || Expression::Column(0);
+    let int = |value: i32| Expression::Literal(Value::Int32(value));
+    let range = Predicate::And(
+        Box::new(Predicate::Compare {
+            op: CompareOp::Gte,
+            left: c0(),
+            right: int(-3),
+        }),
+        Box::new(Predicate::Compare {
+            op: CompareOp::Lt,
+            left: c0(),
+            right: int(recursion.bound),
+        }),
+    );
+    Predicate::And(Box::new(recursion.predicate.clone()), Box::new(range))
+}
+
+/// The step's expressions: `c0 + 1`, then every other column as it is.
+fn step_exprs() -> Vec<Expression> {
+    let plus_one = Expression::BinaryOp {
+        op: BinaryOp::Add,
+        left: Box::new(Expression::Column(0)),
+        right: Box::new(Expression::Literal(Value::Int32(1))),
+    };
+    std::iter::once(plus_one)
+        .chain((1..WIDTH).map(Expression::Column))
+        .collect()
+}
+
+/// The row form and the batch form of a recursive union over `input`.
+fn build_recursion(recursion: &Recursion, input: &Input) -> Result<Built> {
+    use crate::execution::batch::RowToBatch;
+    use crate::execution::batch_recursive_union::{BatchRecursiveUnion, BatchWorkTableScan};
+    use crate::execution::operators::recursive_union::{RecursiveUnion, WorkSlot, WorkTableScan};
+    let columns = schema().columns;
+    let (predicate, exprs) = (step_predicate(recursion), step_exprs());
+    let start_rows = match recursion.doubled {
+        true => Box::new(UnionAll::new(vec![input.rows(), input.rows()])?),
+        false => input.rows(),
+    };
+    let start_batches: Box<dyn BatchOperator> = match recursion.doubled {
+        true => Box::new(BatchUnionAll::new(vec![input.batches(), input.batches()])?),
+        false => input.batches(),
+    };
+    let (row_slot, batch_slot) = (WorkSlot::default(), WorkSlot::default());
+    let (slot, step_columns, step_predicate) =
+        (row_slot.clone(), columns.clone(), predicate.clone());
+    let step_exprs = exprs.clone();
+    let row_step = move || -> Result<Box<dyn Executor>> {
+        let scan = Box::new(WorkTableScan::new("r", step_columns.clone(), slot.clone()));
+        let compute = Box::new(Compute::new(scan, step_exprs.clone())?);
+        let filter = step_predicate.clone().compile_with_subqueries(&[]);
+        Ok(Box::new(Filter::from_boxed(compute, filter)))
+    };
+    let (slot, step_columns, row_scan) = (batch_slot.clone(), columns.clone(), recursion.row_scan);
+    let batch_step = move || -> Result<Box<dyn BatchOperator>> {
+        let scan: Box<dyn BatchOperator> = match row_scan {
+            true => Box::new(RowToBatch::new(Box::new(WorkTableScan::new(
+                "r",
+                step_columns.clone(),
+                slot.clone(),
+            )))),
+            false => Box::new(BatchWorkTableScan::new(
+                "r",
+                step_columns.clone(),
+                slot.clone(),
+            )),
+        };
+        let compute = Box::new(BatchCompute::new(scan, exprs.clone(), &[], &[])?);
+        Ok(Box::new(BatchFilter::new(
+            compute,
+            predicate.clone(),
+            &[],
+            &[],
+        )))
+    };
+    let (work, total) = (recursion.work_table_limit, recursion.total_limit);
+    let row = RecursiveUnion::new(
+        "r",
+        columns.clone(),
+        row_slot,
+        start_rows,
+        Box::new(row_step),
+    )
+    .with_limits(work, total);
+    let batch = BatchRecursiveUnion::new(
+        "r",
+        columns,
+        batch_slot,
+        start_batches,
+        Box::new(batch_step),
+    )
+    .with_limits(work, total);
+    Ok((Box::new(row), Box::new(batch)))
+}
+
+/// The row form and the batch form of three uses of one shared derived
+/// plan over `input`: the row form is three unshared row scans; the batch
+/// form is the first producer (`sharing.row_first`), then a batch reader,
+/// then a row reader of the store, as one union.
+fn build_sharing(sharing: &Sharing, input: &Input) -> Result<Built> {
+    use crate::execution::batch::RowToBatch;
+    use crate::execution::build::DerivedStore;
+    let columns = schema().columns;
+    let row_scan = |child: SharedChild, shared: Option<SharedPlan>| {
+        DerivedScan::shared("d".into(), columns.clone(), child, shared)
+            .with_row_limit(sharing.limit)
+    };
+    let batch_scan = |shared: Option<SharedPlan>| {
+        let child = SharedChild::Built(input.batches());
+        let mut scan = BatchDerivedScan::new("d".into(), columns.clone(), child, shared);
+        scan.row_limit = sharing.limit;
+        Box::new(scan)
+    };
+    let reference: Vec<Box<dyn Executor>> = (0..3)
+        .map(|_| Box::new(row_scan(SharedChild::Built(input.rows()), None)) as Box<dyn Executor>)
+        .collect();
+    let store = DerivedStore::for_test();
+    let shared = || Some((store.clone(), b"plan".to_vec()));
+    let first: Box<dyn BatchOperator> = match sharing.row_first {
+        true => Box::new(RowToBatch::new(Box::new(row_scan(
+            SharedChild::Built(input.rows()),
+            shared(),
+        )))),
+        false => batch_scan(shared()),
+    };
+    let row_reader = row_scan(SharedChild::Built(input.rows()), shared());
+    let batch = BatchUnionAll::new(vec![
+        first,
+        batch_scan(shared()),
+        Box::new(RowToBatch::new(Box::new(row_reader))),
+    ])?;
+    Ok((Box::new(UnionAll::new(reference)?), Box::new(batch)))
 }
 
 type Built = (Box<dyn Executor>, Box<dyn BatchOperator>);
@@ -278,6 +482,8 @@ fn build(op: &Op, input: &Input) -> Result<Built> {
                 BatchProjection::new(batch, reverse),
             )?
         }
+        Op::Recursive(recursion) => build_recursion(recursion, input)?,
+        Op::Shared(sharing) => build_sharing(sharing, input)?,
     })
 }
 
@@ -440,4 +646,70 @@ fn declined() -> Vec<Expression> {
         // No column at all: a Decimal literal has no kernel.
         Expression::Literal(Value::Decimal(Decimal::from_i64_with_scale(12345, 2))),
     ]
+}
+
+// WHAT (DB-94, paths 1 and 4): the batch recursive union and work table
+// scan against the row forms, and the shared derived scan's store of
+// batches read by a batch scan and a row scan, more cases than their share
+// of the operator list above. WHY: the recursion's rounds (0, 1, several,
+// duplicates, rows that leave at different rounds, faults mid-round, both
+// caps) and the store's two forms are where a batch form drifts from the
+// row form. HOW: the contract's own `check`, over `recursion()` and both
+// producer orders.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn recursive_union_equals_the_row_union(recursion in recursion(), input in input()) {
+        check(&Op::Recursive(recursion), &input)?;
+    }
+
+    #[test]
+    fn shared_derived_scans_equal_unshared_row_scans(
+        row_first in any::<bool>(),
+        limit in prop_oneof![Just(usize::MAX), 0..3000usize],
+        input in input(),
+    ) {
+        check(&Op::Shared(Sharing { row_first, limit }), &input)?;
+    }
+}
+
+// WHAT: one fixed recursion runs the rounds the generator means: start rows
+// with c0 = -2, 0 and NULL under bound 3 recurse 4, 2 and 0 rounds, with
+// picked-row start batches, and both forms give the same 9 rows.
+// WHY: guards the property above from passing vacuously (every case
+// failing, or no case recursing). HOW: the row form's row count is
+// checked by hand, then the contract's `check`.
+#[test]
+fn a_fixed_recursion_runs_several_rounds_in_both_forms() {
+    let row = |c0: Value| {
+        let mut row = vec![Value::Null; WIDTH];
+        row[0] = c0;
+        row[WIDTH - 1] = Value::Decimal(Decimal::from_i64_with_scale(15, 1));
+        row
+    };
+    let input = Input {
+        batches: vec![vec![
+            row(Value::Int32(-2)),
+            row(Value::Int32(0)),
+            row(Value::Null),
+        ]],
+        fails: false,
+        forms: Some(7),
+    };
+    let recursion = Recursion {
+        predicate: always(),
+        bound: 3,
+        doubled: false,
+        row_scan: false,
+        // Far above the 9 rows, so a form that recursed on fails fast.
+        work_table_limit: 1000,
+        total_limit: 1000,
+    };
+    let (row_form, _) = build_recursion(&recursion, &input).unwrap();
+    let (bytes, failed) = drain_rows(row_form);
+    let rows: Vec<Tuple> = bincode::deserialize(&bytes).unwrap();
+    // Start 3; then -1 and 1; then 0 and 2; then 1; then 2.
+    assert_eq!((rows.len(), failed), (9, false));
+    check(&Op::Recursive(recursion), &input).unwrap();
 }

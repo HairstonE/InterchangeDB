@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
-use crate::execution::build::DerivedStore;
+use crate::execution::batch::Batch;
+use crate::execution::build::{DerivedStore, StoredResult};
 use crate::execution::{Executor, Tuple};
 
 /// Explicit bound on the rows a derived table materializes (limit on
@@ -144,13 +145,25 @@ impl DerivedScan {
         let Some(sharing) = &self.sharing else {
             return Ok(Rows::Owned(self.materialize()?.into_iter()));
         };
-        if let Some(rows) = sharing.store.rows(&sharing.key) {
-            self.child = None;
-            return Ok(Rows::Stored { rows, next: 0 });
+        match sharing.store.rows(&sharing.key) {
+            Some(StoredResult::Rows(rows)) => {
+                self.child = None;
+                return Ok(Rows::Stored { rows, next: 0 });
+            }
+            // A batch producer stored columns (DB-94): this row reader
+            // converts them once, for itself.
+            Some(StoredResult::Batches(batches)) => {
+                self.child = None;
+                let rows = batches.iter().cloned().flat_map(Batch::into_rows);
+                return Ok(Rows::Owned(rows.collect::<Vec<_>>().into_iter()));
+            }
+            None => {}
         }
         let rows = Arc::new(self.materialize()?);
         let sharing = self.sharing.as_ref().expect("checked above");
-        sharing.store.offer(&sharing.key, &rows);
+        sharing
+            .store
+            .offer(&sharing.key, StoredResult::Rows(rows.clone()));
         Ok(Rows::Stored { rows, next: 0 })
     }
 }

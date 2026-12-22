@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
+use crate::execution::batch::{Batch, BATCH_ROW_COUNT_MAX};
 use crate::execution::build::{TableSource, MAX_STORED_DERIVED_ROWS};
 use crate::execution::{Executor, KeptHashTable, KeptScans, Tuple};
 use crate::table::IndexHandle;
@@ -53,9 +54,56 @@ pub fn recursive_union_rows() -> u64 {
     ROWS.with(|count| count.get())
 }
 
+/// Count one recursive union that starts to run (`recursive_union_executions`);
+/// the batch form (`BatchRecursiveUnion`, DB-94) counts as the row form does.
+pub(crate) fn count_execution() {
+    EXECUTIONS.with(|count| count.set(count.get() + 1));
+}
+
+/// Count `rows` rows a recursive union emitted (`recursive_union_rows`).
+pub(crate) fn count_rows(rows: usize) {
+    ROWS.with(|count| count.set(count.get() + rows as u64));
+}
+
+/// The previous round's rows, as the union that filled the slot holds them:
+/// rows from the row form, batches from the batch form (DB-94). A reader of
+/// the other form converts (a row step may sit inside a batch step, under a
+/// LIMIT, and the other way round).
+pub enum WorkTable {
+    Rows(Vec<Tuple>),
+    Batches(Vec<Batch>),
+}
+
+impl Default for WorkTable {
+    fn default() -> Self {
+        WorkTable::Rows(Vec::new())
+    }
+}
+
+impl WorkTable {
+    /// The rows, in order: a batch reader's batches converted.
+    pub(crate) fn into_rows(self) -> Vec<Tuple> {
+        match self {
+            WorkTable::Rows(rows) => rows,
+            WorkTable::Batches(batches) => batches.into_iter().flat_map(Batch::into_rows).collect(),
+        }
+    }
+
+    /// The batches, in order: rows cut into batches of `BATCH_ROW_COUNT_MAX`.
+    pub(crate) fn into_batches(self) -> Vec<Batch> {
+        match self {
+            WorkTable::Batches(batches) => batches,
+            WorkTable::Rows(rows) => rows
+                .chunks(BATCH_ROW_COUNT_MAX)
+                .map(Batch::from_rows)
+                .collect(),
+        }
+    }
+}
+
 /// The rows the step's `WorkTableScan` reads; the `RecursiveUnion` fills it
 /// before each round.
-pub type WorkSlot = Arc<Mutex<Vec<Tuple>>>;
+pub type WorkSlot = Arc<Mutex<WorkTable>>;
 
 /// Builds the step's executor tree for one round.
 pub type StepFactory = Box<dyn FnMut() -> Result<Box<dyn Executor>> + Send>;
@@ -91,7 +139,9 @@ impl Executor for WorkTableScan {
     fn next(&mut self) -> Result<Option<Tuple>> {
         let slot = &self.slot;
         let rows = self.rows.get_or_insert_with(|| {
-            std::mem::take(&mut *slot.lock().expect("work table lock")).into_iter()
+            std::mem::take(&mut *slot.lock().expect("work table lock"))
+                .into_rows()
+                .into_iter()
         });
         Ok(rows.next())
     }
@@ -162,12 +212,13 @@ impl RecursiveUnion {
     fn begin_round(&mut self) -> Result<()> {
         if !self.started {
             self.started = true;
-            EXECUTIONS.with(|count| count.set(count.get() + 1));
+            count_execution();
             self.current = self.start.take();
         } else if self.next_work.is_empty() {
             self.done = true;
         } else {
-            *self.slot.lock().expect("work table lock") = std::mem::take(&mut self.next_work);
+            *self.slot.lock().expect("work table lock") =
+                WorkTable::Rows(std::mem::take(&mut self.next_work));
             // The slot is full before the build: a join drains its inputs, the
             // work table among them, while it is constructed.
             self.current = Some((self.rebuild_step)()?);
@@ -201,7 +252,7 @@ impl Executor for RecursiveUnion {
                 });
             }
             self.total_rows += 1;
-            ROWS.with(|count| count.set(count.get() + 1));
+            count_rows(1);
             self.next_work.push(row.clone());
             return Ok(Some(row));
         }

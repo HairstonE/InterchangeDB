@@ -28,9 +28,10 @@ use crate::execution::batch_nested_loop_join::BatchNestedLoopJoin;
 use crate::execution::batch_operators::{
     BatchCompute, BatchDerivedScan, BatchFilter, BatchProjection, BatchUnionAll,
 };
+use crate::execution::batch_recursive_union::{BatchRecursiveUnion, BatchWorkTableScan};
 use crate::execution::build::{
-    build_operator, check_join_on, derived_child, kept_join_table, translate_aggregate_spec, Form,
-    TableSource,
+    build_operator, check_join_on, derived_child, kept_join_table, recursive_step,
+    translate_aggregate_spec, Form, TableSource,
 };
 use crate::execution::{Executor, Tuple};
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
@@ -265,6 +266,13 @@ impl Batch {
         self.columns
     }
 
+    /// The batch with every column flat (`Column::flatten`).
+    pub(crate) fn flatten(self) -> Batch {
+        let row_count = self.row_count;
+        let columns = self.columns.into_iter().map(Column::flatten).collect();
+        Batch::from_columns(columns, row_count)
+    }
+
     /// The rows of the batch, in order.
     pub fn into_rows(self) -> Vec<Tuple> {
         assert!(self.row_count <= BATCH_ROW_COUNT_MAX);
@@ -469,7 +477,9 @@ impl Executor for BatchToRow {
 }
 
 /// Build `plan` as a batch operator. Filter, projection, compute, derived
-/// scan and union all have batch forms (DB-84, `batch_operators`), whose
+/// scan and union all have batch forms (DB-84, `batch_operators`), as do
+/// the joins, the hash aggregate, and the recursive union with its work
+/// table scan (DB-94, `batch_recursive_union`), whose
 /// batch inputs are built here in turn, so batches flow between adjacent
 /// batch operators without a bridge. Every other operator runs as its row
 /// form behind `RowToBatch`, its children built behind `BatchToRow`.
@@ -594,6 +604,34 @@ where
                 on.clone(),
                 *kind,
                 subqueries,
+            ))
+        }
+        PhysOp::WorkTableScan { alias, schema } => Box::new(BatchWorkTableScan::new(
+            alias,
+            schema.clone(),
+            catalog.work_slot()?,
+        )),
+        PhysOp::RecursiveUnion {
+            alias,
+            start,
+            step,
+            schema,
+        } => {
+            let start = input(start)?;
+            let (slot, rebuild) = recursive_step(
+                step,
+                engine,
+                catalog,
+                subqueries,
+                correlated,
+                build_batch::<E>,
+            )?;
+            Box::new(BatchRecursiveUnion::new(
+                alias,
+                schema.clone(),
+                slot,
+                start,
+                rebuild,
             ))
         }
         _ => {

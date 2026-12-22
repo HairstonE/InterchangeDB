@@ -27,6 +27,7 @@ pub mod batch_aggregate;
 pub mod batch_join;
 pub mod batch_nested_loop_join;
 pub mod batch_operators;
+pub mod batch_recursive_union;
 pub mod build;
 pub mod kernel;
 pub(crate) mod key_bytes;

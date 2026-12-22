@@ -20,6 +20,7 @@ use arrow_select::filter::prep_null_mask_filter;
 use crate::catalog::{ColumnDef, Schema, TableId};
 use crate::common::{Error, Result};
 use crate::execution::batch::{Batch, BatchOperator, Column, BATCH_ROW_COUNT_MAX};
+use crate::execution::build::StoredResult;
 use crate::execution::kernel::{ColumnExpression, RowsOnce};
 use crate::execution::operators::compute::build_compute_schema;
 use crate::execution::operators::derived_scan::{SharedChild, SharedPlan, MAX_DERIVED_ROWS};
@@ -223,20 +224,26 @@ impl BatchOperator for BatchUnionAll {
     }
 }
 
-/// What a batch derived scan yields: its own batches, or the stored rows of
-/// its plan, cut into batches as they are read.
+/// What a batch derived scan yields: its own batches, the stored batches of
+/// its plan, or the stored rows of its plan (a row producer's), cut into
+/// batches as they are read.
 enum Output {
     Owned(std::vec::IntoIter<Batch>),
-    Stored { rows: Arc<Vec<Tuple>>, next: usize },
+    Batches {
+        batches: Arc<Vec<Batch>>,
+        next: usize,
+    },
+    Rows {
+        rows: Arc<Vec<Tuple>>,
+        next: usize,
+    },
 }
 
 /// The batch form of `DerivedScan`: materializes its input, then yields it.
-/// A shared plan (DB-62) stores and reads rows, as the row form does, so a
-/// row form and a batch form of one statement share one result.
-///
-/// NOTE: the store stays a store of rows, so a shared scan turns its batches
-/// into rows once to offer them, and a reader of stored rows turns them back
-/// into batches. A store of batches is a later lever.
+/// A shared plan (DB-62) stores its batches (DB-94), so a batch reader of
+/// the result gets them with no conversion; a row form of the same plan in
+/// the statement reads them as rows, converted at that reader, and a result
+/// a row form stored is read here as rows cut into batches.
 pub struct BatchDerivedScan {
     schema: Schema,
     child: Option<SharedChild<Box<dyn BatchOperator>>>,
@@ -294,15 +301,30 @@ impl BatchDerivedScan {
         let Some((store, key)) = &self.shared else {
             return Ok(Output::Owned(self.materialize()?.into_iter()));
         };
-        if let Some(rows) = store.rows(key) {
-            self.child = None;
-            return Ok(Output::Stored { rows, next: 0 });
+        match store.rows(key) {
+            Some(StoredResult::Batches(batches)) => {
+                self.child = None;
+                return Ok(Output::Batches { batches, next: 0 });
+            }
+            Some(StoredResult::Rows(rows)) => {
+                self.child = None;
+                return Ok(Output::Rows { rows, next: 0 });
+            }
+            None => {}
         }
-        let batches = self.materialize()?;
-        let rows: Vec<Tuple> = batches.iter().cloned().flat_map(Batch::into_rows).collect();
+        // NOTE (DB-94): the stored columns are flat. A picked column holds
+        // its whole base alive, so a stored pick could hold far more values
+        // than the store's row bound counts; flattening also does the work
+        // once for every reader instead of once per reader.
+        let batches: Vec<Batch> = self
+            .materialize()?
+            .into_iter()
+            .map(Batch::flatten)
+            .collect();
+        let batches = Arc::new(batches);
         let (store, key) = self.shared.as_ref().expect("checked above");
-        store.offer(key, &Arc::new(rows));
-        Ok(Output::Owned(batches.into_iter()))
+        store.offer(key, StoredResult::Batches(batches.clone()));
+        Ok(Output::Batches { batches, next: 0 })
     }
 }
 
@@ -313,7 +335,12 @@ impl BatchOperator for BatchDerivedScan {
         }
         match self.output.as_mut().expect("filled above") {
             Output::Owned(batches) => Ok(batches.next()),
-            Output::Stored { rows, next } => {
+            Output::Batches { batches, next } => {
+                let batch = batches.get(*next).cloned();
+                *next += usize::from(batch.is_some());
+                Ok(batch)
+            }
+            Output::Rows { rows, next } => {
                 let end = rows.len().min(*next + BATCH_ROW_COUNT_MAX);
                 if *next == end {
                     return Ok(None);

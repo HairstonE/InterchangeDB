@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 
 use crate::catalog::{Catalog, Schema};
 use crate::common::{Error, Result};
-use crate::execution::batch::{build_batch, BatchToRow};
+use crate::execution::batch::{build_batch, Batch, BatchToRow};
 use crate::execution::operators::derived_scan::{SharedChild, SharedPlan};
 use crate::execution::operators::recursive_union::{StepSource, WorkSlot};
 use crate::execution::{
@@ -149,8 +149,8 @@ struct StoreState {
     tables: HashMap<String, TableFacts>,
     /// The keys of the derived plans whose first use is built.
     built: std::collections::HashSet<Vec<u8>>,
-    /// The complete rows of each derived plan that has run, by key.
-    rows: HashMap<Vec<u8>, Arc<Vec<Tuple>>>,
+    /// The complete result of each derived plan that has run, by key.
+    rows: HashMap<Vec<u8>, StoredResult>,
     /// The rows in `rows`, at most `MAX_STORED_DERIVED_ROWS`.
     stored_row_count: usize,
     /// Whether the recursive steps of the statement keep their base table
@@ -162,6 +162,24 @@ struct StoreState {
     /// How many `DerivedScan`s of the statement's plan have each key. A key
     /// of one use is not shared: nothing would read its rows again.
     uses: HashMap<Vec<u8>, usize>,
+}
+
+/// The complete result of a derived plan in the store, in the form its
+/// producer gave it: rows from a row operator, flat batches from a batch
+/// operator (DB-94). A reader of the other form converts.
+#[derive(Clone)]
+pub(crate) enum StoredResult {
+    Rows(Arc<Vec<Tuple>>),
+    Batches(Arc<Vec<Batch>>),
+}
+
+impl StoredResult {
+    pub(crate) fn row_count(&self) -> usize {
+        match self {
+            StoredResult::Rows(rows) => rows.len(),
+            StoredResult::Batches(batches) => batches.iter().map(Batch::row_count).sum(),
+        }
+    }
 }
 
 /// The results of the derived tables of one statement execution (DB-62).
@@ -182,6 +200,14 @@ pub struct DerivedStore {
 }
 
 impl DerivedStore {
+    /// An empty store, for a test that shares plans by hand.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Arc<DerivedStore> {
+        Arc::new(DerivedStore {
+            state: Mutex::new(StoreState::default()),
+        })
+    }
+
     pub(crate) fn keeps_base_scans(&self) -> bool {
         self.state.lock().keep_base_scans
     }
@@ -191,21 +217,23 @@ impl DerivedStore {
         self.state.lock().built.insert(key.to_vec())
     }
 
-    /// The complete rows of the plan with `key`, if a use has stored them.
-    pub(crate) fn rows(&self, key: &[u8]) -> Option<Arc<Vec<Tuple>>> {
+    /// The complete result of the plan with `key`, if a use has stored it.
+    pub(crate) fn rows(&self, key: &[u8]) -> Option<StoredResult> {
         self.state.lock().rows.get(key).cloned()
     }
 
-    /// Store the complete rows of the plan with `key`, unless they pass the
-    /// store's bound. Only a materialization that ran to its end calls this.
-    pub(crate) fn offer(&self, key: &[u8], rows: &Arc<Vec<Tuple>>) {
+    /// Store the complete result of the plan with `key`, unless its rows
+    /// pass the store's bound. Only a materialization that ran to its end
+    /// calls this.
+    pub(crate) fn offer(&self, key: &[u8], result: StoredResult) {
+        let row_count = result.row_count();
         let mut state = self.state.lock();
         assert!(!state.rows.contains_key(key), "a stored plan ran again");
-        if state.stored_row_count + rows.len() > MAX_STORED_DERIVED_ROWS {
+        if state.stored_row_count + row_count > MAX_STORED_DERIVED_ROWS {
             return;
         }
-        state.stored_row_count += rows.len();
-        state.rows.insert(key.to_vec(), rows.clone());
+        state.stored_row_count += row_count;
+        state.rows.insert(key.to_vec(), result);
     }
 }
 
@@ -978,25 +1006,22 @@ where
             step,
             schema,
         } => {
-            // A trial build now records the tables the step resolves; each
-            // round then rebuilds from the record (see the `recursive_union`
-            // module comment for the cost). Every round shares the statement's
-            // subquery sets and correlated evaluators, resolved once (DB-48 B).
             let start_ex = build_executor(start, engine, catalog)?;
-            let source = StepSource::new(catalog);
-            build_child(step, engine, &source, subqueries, correlated, form)?;
-            let slot = source.slot();
-            let source = source.detach();
-            let (engine, step) = (engine.clone(), (**step).clone());
-            let (subqueries, correlated) = (subqueries.to_vec(), correlated.to_vec());
-            let rebuild =
-                move || build_child(&step, &engine, &source, &subqueries, &correlated, form);
+            let build = move |plan: &PhysOp,
+                              engine: &Arc<E>,
+                              source: &dyn TableSource,
+                              subqueries: &[InSubquerySet],
+                              correlated: &[CorrelatedEvaluator]| {
+                build_child(plan, engine, source, subqueries, correlated, form)
+            };
+            let (slot, rebuild) =
+                recursive_step(step, engine, catalog, subqueries, correlated, build)?;
             Ok(Box::new(RecursiveUnion::new(
                 alias,
                 schema.clone(),
                 slot,
                 start_ex,
-                Box::new(rebuild),
+                rebuild,
             )))
         }
         PhysOp::Insert { table, rows } => {
@@ -1065,6 +1090,45 @@ where
         }))
     };
     Ok((child, Some((store, key))))
+}
+
+/// The work slot of a recursive union's step and the factory that builds
+/// the step for each round, in the form `build` gives (the row form or the
+/// batch form, DB-94). A trial build now records the tables the step
+/// resolves; each round then rebuilds from the record (see the
+/// `recursive_union` module comment for the cost). Every round shares the
+/// statement's subquery sets and correlated evaluators, resolved once
+/// (DB-48 B).
+#[allow(clippy::type_complexity)]
+pub(crate) fn recursive_step<E, T, F>(
+    step: &PhysOp,
+    engine: &Arc<E>,
+    catalog: &dyn TableSource,
+    subqueries: &[InSubquerySet],
+    correlated: &[CorrelatedEvaluator],
+    build: F,
+) -> Result<(WorkSlot, Box<dyn FnMut() -> Result<T> + Send>)>
+where
+    E: StorageEngine + 'static,
+    T: 'static,
+    F: Fn(
+            &PhysOp,
+            &Arc<E>,
+            &dyn TableSource,
+            &[InSubquerySet],
+            &[CorrelatedEvaluator],
+        ) -> Result<T>
+        + Send
+        + 'static,
+{
+    let source = StepSource::new(catalog);
+    build(step, engine, &source, subqueries, correlated)?;
+    let slot = source.slot();
+    let source = source.detach();
+    let (engine, step) = (engine.clone(), step.clone());
+    let (subqueries, correlated) = (subqueries.to_vec(), correlated.to_vec());
+    let rebuild = move || build(&step, &engine, &source, &subqueries, &correlated);
+    Ok((slot, Box::new(rebuild)))
 }
 
 /// Where the semi or anti join over `inner` on `inner_keys` keeps its table
@@ -1159,6 +1223,7 @@ mod tests {
     use crate::buffer::BufferPoolManager;
     use crate::catalog::{ColumnDef, Schema, TableId};
     use crate::engines::btree::BTreeEngine;
+    use crate::execution::batch::BATCH_ROW_COUNT_MAX;
     use crate::sql::ir::expr::{CompareOp, Expression, Predicate};
     use crate::storage::FileDiskManager;
     use crate::types::{ColumnType, Value};
@@ -1385,12 +1450,44 @@ mod tests {
         let store = DerivedStore {
             state: Mutex::new(StoreState::default()),
         };
-        let rows = |count: usize| Arc::new(vec![Vec::new(); count]);
-        store.offer(b"big", &rows(MAX_STORED_DERIVED_ROWS + 1));
+        let rows = |count: usize| StoredResult::Rows(Arc::new(vec![Vec::new(); count]));
+        store.offer(b"big", rows(MAX_STORED_DERIVED_ROWS + 1));
         assert!(store.rows(b"big").is_none());
-        store.offer(b"fits", &rows(MAX_STORED_DERIVED_ROWS));
+        store.offer(b"fits", rows(MAX_STORED_DERIVED_ROWS));
         assert!(store.rows(b"fits").is_some());
-        store.offer(b"after", &rows(1));
+        store.offer(b"after", rows(1));
+        assert!(store.rows(b"after").is_none(), "the bound counts all keys");
+    }
+
+    // DB-94, the bound over stored batches: the store counts the rows of
+    // the batches, the rows of every batch. HOW: zero-width batches of 1024
+    // rows cost no values; one row past the bound is refused, exactly at
+    // the bound is stored, and a row more after that is refused.
+    #[test]
+    fn store_bound_counts_the_rows_of_stored_batches() {
+        let store = DerivedStore {
+            state: Mutex::new(StoreState::default()),
+        };
+        let full = BATCH_ROW_COUNT_MAX;
+        let batches = |count: usize| {
+            let mut batches = vec![Batch::from_columns(vec![], full); count / full];
+            if count % full > 0 {
+                batches.push(Batch::from_columns(vec![], count % full));
+            }
+            StoredResult::Batches(Arc::new(batches))
+        };
+        assert_eq!(
+            batches(MAX_STORED_DERIVED_ROWS + 1).row_count(),
+            MAX_STORED_DERIVED_ROWS + 1
+        );
+        store.offer(b"big", batches(MAX_STORED_DERIVED_ROWS + 1));
+        assert!(store.rows(b"big").is_none());
+        store.offer(b"fits", batches(MAX_STORED_DERIVED_ROWS));
+        assert!(matches!(
+            store.rows(b"fits"),
+            Some(StoredResult::Batches(_))
+        ));
+        store.offer(b"after", batches(1));
         assert!(store.rows(b"after").is_none(), "the bound counts all keys");
     }
 

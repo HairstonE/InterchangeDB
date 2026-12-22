@@ -27,7 +27,7 @@ use crate::catalog::constraints::{
 };
 use crate::catalog::Schema;
 use crate::common::{ConstraintRule, Error, Result};
-use crate::layout::{DataLayout, LayoutCtx};
+use crate::layout::{DataLayout, LayoutCtx, RowLayout};
 use crate::storage::StorageEngine;
 use crate::types::{keyenc, ColumnType, Value};
 
@@ -532,6 +532,16 @@ impl<E: StorageEngine, L: DataLayout> Table<E, L> {
 
     fn column_types_vec(&self) -> Vec<ColumnType> {
         self.schema.column_types()
+    }
+}
+
+impl<E: StorageEngine> Table<E, RowLayout> {
+    /// The stored tuple bytes of every row, in PK order, for a reader that
+    /// decodes them itself (the batch scan, DB-87).
+    pub fn scan_tuples(&self) -> impl Iterator<Item = Result<Vec<u8>>> + '_ {
+        self.layout
+            .scan_entries(&*self.engine, self.schema.table_id)
+            .map(|entry| entry.map(|(_key, tuple)| tuple))
     }
 }
 

@@ -676,6 +676,26 @@ Decimal and date and needs the owner's answer.
 between. It is a decode surface and needs its own proptest against the
 row decoder.
 
+As built (DB-87). `BatchScan` (`execution/batch_scan.rs`) is the batch form
+of a base table scan. Every `SeqScan` plan node in a batch plan now builds
+it, so no scan case keeps the `RowToBatch` bridge; `Table` over `RowLayout`
+is the only layout the builder makes. It reads the whole table when it is
+built, as `SeqScan::new` does, so a corrupt row fails at the same point and
+a LIMIT above the scan cannot hide it. It decodes with
+`tuple::decode_cells`, now the one decode loop: `tuple::decode` is the same
+loop with a sink that collects `Value`s, so the checks and the error texts
+cannot differ. Int32, Int64, Float8, Boolean, Varchar and Bytes go from the
+tuple bytes into Arrow builders with no `Value` between; Decimal, Numeric,
+Char, Date and Timestamp are built as `Value` lists, and an all-NULL column
+is a `NullArray`, as `Batch::from_rows` gives. `KeptScans::scan_batches`
+keeps the batches of a base table across the rounds of a recursive step,
+under the same row limit and the same read count. Frame time (release, batch
+model, load about 4.8, so noisy), median wall of 20 runs, three alternating
+passes, `idb-pgserver-fd6aed6` against the DB-87 binary: 0.281 / 0.282 /
+0.280 s against 0.254 / 0.247 / 0.257 s, about 10% less. Tests:
+`tests/it/batch_scan_decoder_test.rs` (batch scan against the row scan on
+both engines, snapshots under `TxnEngine`, corrupt bytes).
+
 ### What the items add up to
 
 These are estimates from profile shares, not measurements. After DB-95

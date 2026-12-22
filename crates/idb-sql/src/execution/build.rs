@@ -1208,7 +1208,7 @@ fn reads_one_table(plan: &PhysOp) -> bool {
 /// Resolve a table name to a `RowLayout` table handle plus its index handles.
 /// Returns the indexes alongside so callers that need a specific index can
 /// pick it without a second catalog read.
-fn resolve_table<E>(
+pub(crate) fn resolve_table<E>(
     name: &str,
     engine: &Arc<E>,
     catalog: &dyn TableSource,

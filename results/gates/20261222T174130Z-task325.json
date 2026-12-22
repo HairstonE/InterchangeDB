@@ -1,0 +1,191 @@
+{
+  "task": 325,
+  "message": "DB-87: batch scan source that decodes stored rows into arrays",
+  "parent": "fd6aed6ab5902a3b1d7392ebeaaf2a2b5d72c302",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-core/src/types/tuple.rs",
+    "crates/idb-sql/src/execution/batch.rs",
+    "crates/idb-sql/src/execution/batch_scan.rs",
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/mod.rs",
+    "crates/idb-sql/src/execution/operators/seq_scan.rs",
+    "crates/idb-sql/src/layout/row.rs",
+    "crates/idb-sql/src/table/mod.rs",
+    "docs/plan-batch-executor.md",
+    "tests/it/batch_scan_decoder_test.rs",
+    "tests/it/main.rs",
+    "tests/proptest-regressions/batch_scan_decoder_test.txt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 59.1,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.7,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 28.2,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 550.2,
+      "command": "cargo test --workspace --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 730.9,
+      "command": "cargo test --workspace --release --no-fail-fast -j 2",
+      "packages": {
+        "ran": "workspace",
+        "skipped": []
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 66.3,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 1436.9,
+  "started_at": "2026-12-22T17:41:30Z",
+  "finished_at": "2026-12-22T18:05:27Z",
+  "diff_stat": {
+    "files": 12,
+    "insertions": 1084,
+    "deletions": 92
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-22T15:10:36+00:00",
+      "to": "2026-12-22T18:05:27+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 70,
+          "output": 25622,
+          "cache_write_5m": 0,
+          "cache_write_1h": 200505,
+          "cache_read": 4277478,
+          "responses": 29,
+          "usd": 5.0890156
+        },
+        "claude-sonnet-5-5": {
+          "input": 336,
+          "output": 93018,
+          "cache_write_5m": 319169,
+          "cache_write_1h": 0,
+          "cache_read": 22313600,
+          "responses": 168,
+          "usd": 3.9601345
+        }
+      },
+      "usd": 9.0491501
+    },
+    "droid": {
+      "runs": 1,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 12,
+          "output": 3831,
+          "cache_write_5m": 263709,
+          "cache_write_1h": 0,
+          "cache_read": 1313732,
+          "runs": 1,
+          "factory_credits": 0,
+          "usd": 1.6579594
+        }
+      },
+      "usd": 1.6579594,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 10.7071095,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "major",
+        "file": "docs/plan-batch-executor.md",
+        "line": 692,
+        "summary": "The 'Done when' line asks for the repeated frame to be measured under both volcano and batch, but the diff only records batch-model timings: the fd6aed6 binary against the DB-87 binary at load about 4.8. It has no volcano numbers, and the quiet numbers the task text says will follow are not there.",
+        "failure_scenario": "Someone checking the end state against the task finds no volcano measurement of the repeated frame after the change. So it cannot be confirmed that batch now matches or beats volcano (0.24 s quiet before the change), which was the reason for the task. The only numbers given were taken on a loaded machine and the doc itself calls them noisy."
+      },
+      {
+        "severity": "note",
+        "file": "crates/idb-sql/src/execution/operators/seq_scan.rs",
+        "line": 93,
+        "summary": "KeptScans keeps row-form and batch-form copies of the same table in separate maps but counts both against one row_count. A table read both ways in one statement is stored twice and fills the limit twice as fast.",
+        "failure_scenario": "Inside a recursive step, one subtree falls back to row form (the RowToBatch fallback in build_batch) and scans table t, while another subtree scans t as a batch scan. Both copies are kept and both rows totals are added to row_count, so a later table that would have fit is re-read each round. This costs time and memory only; the results are still correct."
+      }
+    ],
+    "droid_file": "results/droid/20261222T174130Z-task325-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 2.4490864000000006,
+    "input_tokens": 12,
+    "output_tokens": 3831
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      325
+    ],
+    "tested_tree": "2bd2f1f7ce570f975b74acf004a43a46b9d2675a",
+    "position": 1
+  }
+}

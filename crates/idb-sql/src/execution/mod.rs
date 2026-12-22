@@ -28,6 +28,7 @@ pub mod batch_join;
 pub mod batch_nested_loop_join;
 pub mod batch_operators;
 pub mod batch_recursive_union;
+pub mod batch_scan;
 pub mod batch_sort;
 pub mod batch_table_function;
 pub mod build;

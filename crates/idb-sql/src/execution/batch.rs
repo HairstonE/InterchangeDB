@@ -29,11 +29,12 @@ use crate::execution::batch_operators::{
     BatchCompute, BatchDerivedScan, BatchFilter, BatchProjection, BatchUnionAll,
 };
 use crate::execution::batch_recursive_union::{BatchRecursiveUnion, BatchWorkTableScan};
+use crate::execution::batch_scan::BatchScan;
 use crate::execution::batch_sort::{BatchLimit, BatchRowNumber, BatchSort};
 use crate::execution::batch_table_function::BatchTableFunctionScan;
 use crate::execution::build::{
-    build_operator, check_join_on, derived_child, kept_join_table, recursive_step, sort_keys,
-    translate_aggregate_spec, Form, TableSource,
+    build_operator, check_join_on, derived_child, kept_join_table, recursive_step, resolve_table,
+    sort_keys, translate_aggregate_spec, Form, TableSource,
 };
 use crate::execution::{Executor, Tuple};
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
@@ -630,6 +631,13 @@ where
             call.clone(),
             schema.clone(),
         )),
+        PhysOp::SeqScan { table } => {
+            let (tbl, _indexes) = resolve_table(table, engine, catalog)?;
+            match catalog.kept_scans() {
+                Some(kept) => Box::new(kept.scan_batches(table, &tbl)?),
+                None => Box::new(BatchScan::new(&tbl)?),
+            }
+        }
         PhysOp::WorkTableScan { alias, schema } => Box::new(BatchWorkTableScan::new(
             alias,
             schema.clone(),

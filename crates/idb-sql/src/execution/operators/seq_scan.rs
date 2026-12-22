@@ -29,8 +29,10 @@ use parking_lot::Mutex;
 
 use crate::catalog::Schema;
 use crate::common::Result;
+use crate::execution::batch::Batch;
+use crate::execution::batch_scan::BatchScan;
 use crate::execution::{Executor, Tuple};
-use crate::layout::DataLayout;
+use crate::layout::{DataLayout, RowLayout};
 use crate::storage::StorageEngine;
 use crate::table::Table;
 
@@ -43,6 +45,11 @@ thread_local! {
 /// recursive step made, as opposed to the ones it answered from kept rows.
 pub fn seq_scan_table_reads() -> u64 {
     TABLE_READS.with(|count| count.get())
+}
+
+/// Count one read of a table from the engine, by a row or batch scan.
+pub(crate) fn note_table_read() {
+    TABLE_READS.with(|count| count.set(count.get() + 1));
 }
 
 enum Rows {
@@ -61,7 +68,7 @@ impl SeqScan {
     /// Construct a SeqScan over `table`. Performs the full scan and
     /// collects the rows. Cost is paid once, here.
     pub fn new<E: StorageEngine, L: DataLayout>(table: &Table<E, L>) -> Result<Self> {
-        TABLE_READS.with(|count| count.set(count.get() + 1));
+        note_table_read();
         let rows = table.scan()?;
         let schema = Arc::new(table.schema().clone());
         Ok(Self {
@@ -83,6 +90,8 @@ pub struct KeptScans {
 #[derive(Default)]
 struct KeptState {
     rows: HashMap<String, Arc<Vec<Tuple>>>,
+    /// The batch scans' kept batches (DB-87), within the same `row_count`.
+    batches: HashMap<String, Arc<Vec<Batch>>>,
     row_count: usize,
 }
 
@@ -122,6 +131,31 @@ impl KeptScans {
         assert!(first.is_none(), "a kept table was read again");
         scan.rows = Rows::Kept(rows, 0);
         Ok(scan)
+    }
+}
+
+impl KeptScans {
+    /// `scan` for the batch model: a `BatchScan` of `table`, with the same
+    /// keeping and the same limit.
+    pub fn scan_batches<E: StorageEngine>(
+        &self,
+        name: &str,
+        table: &Table<E, RowLayout>,
+    ) -> Result<BatchScan> {
+        if let Some(batches) = self.state.lock().batches.get(name).cloned() {
+            return Ok(BatchScan::kept(table, batches));
+        }
+        let batches = BatchScan::read(table)?;
+        let row_count: usize = batches.iter().map(Batch::row_count).sum();
+        let mut state = self.state.lock();
+        if state.row_count + row_count > self.limit {
+            return Ok(BatchScan::owned(table, batches));
+        }
+        state.row_count += row_count;
+        let batches = Arc::new(batches);
+        let first = state.batches.insert(name.to_string(), batches.clone());
+        assert!(first.is_none(), "a kept table was read again");
+        Ok(BatchScan::kept(table, batches))
     }
 }
 

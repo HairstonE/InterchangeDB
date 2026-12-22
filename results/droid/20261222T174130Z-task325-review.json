@@ -1,0 +1,111 @@
+{
+  "started_at": "2026-12-22T17:41:30Z",
+  "finished_at": "2026-12-22T17:42:29Z",
+  "model": "claude-opus-5-5",
+  "task": 325,
+  "kind": "review",
+  "droid": {
+    "duration_api_ms": 56360,
+    "stop_reason": "end_turn",
+    "session_id": "f1914e77-275e-4e63-b685-7028fffeb878",
+    "total_cost_usd": 2.4490864000000006,
+    "usage": {
+      "input_tokens": 12,
+      "cache_creation_input_tokens": 263709,
+      "cache_read_input_tokens": 1313732,
+      "output_tokens": 3831,
+      "output_tokens_details": {
+        "thinking_tokens": 2391
+      },
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": "standard",
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 263709,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": "global",
+      "iterations": [
+        {
+          "input_tokens": 2,
+          "output_tokens": 523,
+          "cache_read_input_tokens": 265775,
+          "cache_creation_input_tokens": 1244,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 1244
+          },
+          "type": "message"
+        }
+      ],
+      "speed": "standard",
+      "fallback_credit": null
+    },
+    "modelUsage": {
+      "claude-opus-5-5": {
+        "inputTokens": 12,
+        "outputTokens": 3831,
+        "cacheReadInputTokens": 1313732,
+        "cacheCreationInputTokens": 263709,
+        "webSearchRequests": 0,
+        "costUSD": 2.4490864000000006,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "thinkingTokens": 2391,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 263709,
+        "canonicalModel": "claude-opus-5-5",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "fast_mode_disabled_reason": "sdk_opt_in_required",
+    "subagent_stats": {
+      "spawned": 0,
+      "requested": {
+        "background": 0,
+        "foreground": 0,
+        "unset": 0
+      },
+      "started_in_background": 0,
+      "max_depth": 0,
+      "spawned_by_subagents": 0,
+      "completed": 0,
+      "failed": 0,
+      "killed": {
+        "parent": 0,
+        "user": 0,
+        "system": 0
+      },
+      "refused": {
+        "depth_limit": 0,
+        "concurrency_limit": 0,
+        "budget": 0
+      },
+      "by_type": {}
+    },
+    "safety_stops": 0,
+    "is_error": false,
+    "num_turns": 7,
+    "subtype": "success",
+    "api_error_status": null,
+    "result": "{\"verdict\": \"pass\", \"findings\": [{\"severity\": \"major\", \"file\": \"docs/plan-batch-executor.md\", \"line\": 692, \"summary\": \"The 'Done when' line asks for the repeated frame to be measured under both volcano and batch, but the diff only records batch-model timings: the fd6aed6 binary against the DB-87 binary at load about 4.8. It has no volcano numbers, and the quiet numbers the task text says will follow are not there.\", \"failure_scenario\": \"Someone checking the end state against the task finds no volcano measurement of the repeated frame after the change. So it cannot be confirmed that batch now matches or beats volcano (0.24 s quiet before the change), which was the reason for the task. The only numbers given were taken on a loaded machine and the doc itself calls them noisy.\"}, {\"severity\": \"note\", \"file\": \"crates/idb-sql/src/execution/operators/seq_scan.rs\", \"line\": 93, \"summary\": \"KeptScans keeps row-form and batch-form copies of the same table in separate maps but counts both against one row_count. A table read both ways in one statement is stored twice and fills the limit twice as fast.\", \"failure_scenario\": \"Inside a recursive step, one subtree falls back to row form (the RowToBatch fallback in build_batch) and scans table t, while another subtree scans t as a batch scan. Both copies are kept and both rows totals are added to row_count, so a later table that would have fit is re-read each round. This costs time and memory only; the results are still correct.\"}]}",
+    "ttft_ms": 10191,
+    "type": "result",
+    "duration_ms": 56658,
+    "uuid": "ef391ba8-04ea-488b-8850-88280e9e093f",
+    "ttft_stream_ms": 7286,
+    "time_to_request_ms": 168,
+    "first_content_frame_ms": 7287,
+    "queued_turn_count": 0,
+    "result_index": 0,
+    "credential_expires_at": "2027-01-13T13:33:13.512Z"
+  },
+  "backend": "claude",
+  "second_review_owed": true
+}

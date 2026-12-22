@@ -16,7 +16,7 @@
 use crate::catalog::TableId;
 use crate::common::{Error, Result};
 use crate::layout::{DataLayout, LayoutCtx, RowScan};
-use crate::storage::StorageEngine;
+use crate::storage::{ScanIterator, StorageEngine};
 use crate::types::{tuple, Value};
 
 /// Row-oriented layout: one engine entry per row.                                                    
@@ -33,6 +33,28 @@ fn make_row_key(table_id: TableId, pk_encoded: &[u8]) -> Vec<u8> {
     key.extend_from_slice(&table_id.0.to_be_bytes());
     key.extend_from_slice(pk_encoded);
     key
+}
+
+impl RowLayout {
+    /// The stored `(storage_key, tuple bytes)` of every row of `table_id`, in
+    /// PK order: `scan_table` before its decode, and the source of the batch
+    /// scan's decoder (DB-87).
+    pub fn scan_entries<'a, E: StorageEngine>(
+        &self,
+        engine: &'a E,
+        table_id: TableId,
+    ) -> Box<dyn ScanIterator + 'a> {
+        // Build the half-open prefix range [tid | …] .. [tid+1 | …].
+        // tid+1 can overflow u32; surface that as an immediate error item
+        // rather than panicking inside the iterator.
+        let next_tid = match table_id.next() {
+            Ok(t) => t,
+            Err(e) => return Box::new(std::iter::once(Err(e))),
+        };
+        let start = make_row_key(table_id, &[]);
+        let end = make_row_key(next_tid, &[]);
+        Box::new(engine.scan(start..end))
+    }
 }
 
 impl DataLayout for RowLayout {
@@ -151,17 +173,8 @@ impl DataLayout for RowLayout {
     }
 
     fn scan_table<'a, E: StorageEngine>(&self, engine: &'a E, ctx: LayoutCtx<'a>) -> RowScan<'a> {
-        // Build the half-open prefix range [tid | …] .. [tid+1 | …].
-        // tid+1 can overflow u32; surface that as an immediate error item
-        // rather than panicking inside the iterator.
-        let next_tid = match ctx.table_id.next() {
-            Ok(t) => t,
-            Err(e) => return Box::new(std::iter::once(Err(e))),
-        };
-        let start = make_row_key(ctx.table_id, &[]);
-        let end = make_row_key(next_tid, &[]);
         let column_types = ctx.column_types;
-        let iter = engine.scan(start..end).map(move |result| {
+        let iter = self.scan_entries(engine, ctx.table_id).map(move |result| {
             let (storage_key, blob) = result?;
             // Strip the 4-byte table_id prefix to recover the encoded PK.
             let pk_encoded = storage_key[4..].to_vec();

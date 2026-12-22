@@ -69,6 +69,52 @@ pub fn encode(types: &[ColumnType], values: &[Value]) -> Result<Vec<u8>> {
 
 /// Decode a tuple back into a vector of values.
 pub fn decode(types: &[ColumnType], bytes: &[u8]) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(types.len());
+    decode_cells(types, bytes, |_, cell| out.push(cell.into_value()))?;
+    assert_eq!(out.len(), types.len());
+    Ok(out)
+}
+
+/// One decoded column of a tuple. The six types a batch holds as Arrow
+/// arrays (DB-87) come out as plain numbers or slices of the tuple bytes,
+/// so a reader can copy them to their place without a `Value` between; any
+/// other type comes as its `Value`.
+#[derive(Debug)]
+pub enum Cell<'a> {
+    Null,
+    Int32(i32),
+    Int64(i64),
+    Float8(f64),
+    Boolean(bool),
+    Varchar(&'a str),
+    Bytes(&'a [u8]),
+    Other(Value),
+}
+
+impl Cell<'_> {
+    fn into_value(self) -> Value {
+        match self {
+            Cell::Null => Value::Null,
+            Cell::Int32(n) => Value::Int32(n),
+            Cell::Int64(n) => Value::Int64(n),
+            Cell::Float8(x) => Value::Float8(Float8(x)),
+            Cell::Boolean(b) => Value::Boolean(b),
+            Cell::Varchar(s) => Value::Varchar(s.to_owned()),
+            Cell::Bytes(b) => Value::Bytes(b.to_vec()),
+            Cell::Other(value) => value,
+        }
+    }
+}
+
+/// Decode a tuple column by column, giving each to `sink` with its index.
+/// The one decode loop: `decode` is this with a sink that collects values, so
+/// the checks and errors are the same. On an error the sink has seen the
+/// columns before the bad one.
+pub fn decode_cells<'a>(
+    types: &[ColumnType],
+    bytes: &'a [u8],
+    mut sink: impl FnMut(usize, Cell<'a>),
+) -> Result<()> {
     let n = types.len();
     let bitmap_len = bitmap_byte_count(n);
     if bytes.len() < bitmap_len {
@@ -80,15 +126,14 @@ pub fn decode(types: &[ColumnType], bytes: &[u8]) -> Result<Vec<Value>> {
     }
     let bitmap = &bytes[..bitmap_len];
     let mut cursor = bitmap_len;
-    let mut out = Vec::with_capacity(n);
 
     for (i, ty) in types.iter().enumerate() {
         if is_null_bit_set(bitmap, i) {
-            out.push(Value::Null);
+            sink(i, Cell::Null);
             continue;
         }
-        let (value, consumed) = decode_value(ty, &bytes[cursor..])?;
-        out.push(value);
+        let (cell, consumed) = decode_cell(ty, &bytes[cursor..])?;
+        sink(i, cell);
         cursor += consumed;
     }
     if cursor != bytes.len() {
@@ -97,7 +142,7 @@ pub fn decode(types: &[ColumnType], bytes: &[u8]) -> Result<Vec<Value>> {
             bytes.len() - cursor
         )));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Decode a single column out of a tuple without materializing the others.
@@ -273,7 +318,7 @@ fn encode_value(ty: &ColumnType, value: &Value, out: &mut Vec<u8>) -> Result<()>
     }
 }
 
-fn decode_value(ty: &ColumnType, bytes: &[u8]) -> Result<(Value, usize)> {
+fn decode_cell<'a>(ty: &ColumnType, bytes: &'a [u8]) -> Result<(Cell<'a>, usize)> {
     match ty {
         ColumnType::Int32 => {
             if bytes.len() < 4 {
@@ -282,7 +327,93 @@ fn decode_value(ty: &ColumnType, bytes: &[u8]) -> Result<(Value, usize)> {
                 ));
             }
             let n = i32::from_le_bytes(bytes[..4].try_into().unwrap());
-            Ok((Value::Int32(n), 4))
+            Ok((Cell::Int32(n), 4))
+        }
+        ColumnType::Int64 => {
+            if bytes.len() < 8 {
+                return Err(Error::StorageCorrupted(
+                    "tuple::decode Int64: need 8 bytes".into(),
+                ));
+            }
+            let n = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+            Ok((Cell::Int64(n), 8))
+        }
+        ColumnType::Boolean => {
+            if bytes.is_empty() {
+                return Err(Error::StorageCorrupted(
+                    "tuple::decode Boolean: need 1 byte".into(),
+                ));
+            }
+            match bytes[0] {
+                0x00 => Ok((Cell::Boolean(false), 1)),
+                0x01 => Ok((Cell::Boolean(true), 1)),
+                b => Err(Error::StorageCorrupted(format!(
+                    "tuple::decode Boolean: invalid byte 0x{:02x}",
+                    b
+                ))),
+            }
+        }
+        ColumnType::Float8 => {
+            if bytes.len() < 8 {
+                return Err(Error::StorageCorrupted(
+                    "tuple::decode Float8: need 8 bytes".into(),
+                ));
+            }
+            let bits = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            Ok((Cell::Float8(f64::from_bits(bits)), 8))
+        }
+        ColumnType::Varchar(_) => {
+            if bytes.len() < 2 {
+                return Err(Error::StorageCorrupted(
+                    "tuple::decode Varchar: need length prefix".into(),
+                ));
+            }
+            let len = u16::from_le_bytes(bytes[..2].try_into().unwrap()) as usize;
+            if bytes.len() < 2 + len {
+                return Err(Error::StorageCorrupted(format!(
+                    "tuple::decode Varchar: need {} bytes after prefix, got {}",
+                    len,
+                    bytes.len() - 2
+                )));
+            }
+            let s = std::str::from_utf8(&bytes[2..2 + len]).map_err(|e| {
+                Error::StorageCorrupted(format!("tuple::decode Varchar: invalid UTF-8: {}", e))
+            })?;
+            Ok((Cell::Varchar(s), 2 + len))
+        }
+        ColumnType::Bytes(_) => {
+            if bytes.len() < 2 {
+                return Err(Error::StorageCorrupted(
+                    "tuple::decode Bytes: need length prefix".into(),
+                ));
+            }
+            let len = u16::from_le_bytes(bytes[..2].try_into().unwrap()) as usize;
+            if bytes.len() < 2 + len {
+                return Err(Error::StorageCorrupted(format!(
+                    "tuple::decode Bytes: need {} bytes after prefix, got {}",
+                    len,
+                    bytes.len() - 2
+                )));
+            }
+            Ok((Cell::Bytes(&bytes[2..2 + len]), 2 + len))
+        }
+        other => {
+            let (value, size) = decode_value(other, bytes)?;
+            Ok((Cell::Other(value), size))
+        }
+    }
+}
+
+fn decode_value(ty: &ColumnType, bytes: &[u8]) -> Result<(Value, usize)> {
+    match ty {
+        ColumnType::Int32
+        | ColumnType::Int64
+        | ColumnType::Boolean
+        | ColumnType::Float8
+        | ColumnType::Varchar(_)
+        | ColumnType::Bytes(_) => {
+            let (cell, size) = decode_cell(ty, bytes)?;
+            Ok((cell.into_value(), size))
         }
         ColumnType::Date => {
             if bytes.len() < 4 {
@@ -292,30 +423,6 @@ fn decode_value(ty: &ColumnType, bytes: &[u8]) -> Result<(Value, usize)> {
             }
             let days = i32::from_le_bytes(bytes[..4].try_into().unwrap());
             Ok((Value::Date(days), 4))
-        }
-        ColumnType::Int64 => {
-            if bytes.len() < 8 {
-                return Err(Error::StorageCorrupted(
-                    "tuple::decode Int64: need 8 bytes".into(),
-                ));
-            }
-            let n = i64::from_le_bytes(bytes[..8].try_into().unwrap());
-            Ok((Value::Int64(n), 8))
-        }
-        ColumnType::Boolean => {
-            if bytes.is_empty() {
-                return Err(Error::StorageCorrupted(
-                    "tuple::decode Boolean: need 1 byte".into(),
-                ));
-            }
-            match bytes[0] {
-                0x00 => Ok((Value::Boolean(false), 1)),
-                0x01 => Ok((Value::Boolean(true), 1)),
-                b => Err(Error::StorageCorrupted(format!(
-                    "tuple::decode Boolean: invalid byte 0x{:02x}",
-                    b
-                ))),
-            }
         }
         ColumnType::Timestamp => {
             if bytes.len() < 8 {
@@ -355,15 +462,6 @@ fn decode_value(ty: &ColumnType, bytes: &[u8]) -> Result<(Value, usize)> {
                 .map_err(|e| Error::StorageCorrupted(format!("tuple::decode Numeric: {e}")))?;
             Ok((Value::Decimal(decimal), size))
         }
-        ColumnType::Float8 => {
-            if bytes.len() < 8 {
-                return Err(Error::StorageCorrupted(
-                    "tuple::decode Float8: need 8 bytes".into(),
-                ));
-            }
-            let bits = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            Ok((Value::Float8(Float8(f64::from_bits(bits))), 8))
-        }
         ColumnType::Char(n) => {
             let len = *n as usize;
             if bytes.len() < len {
@@ -381,41 +479,6 @@ fn decode_value(ty: &ColumnType, bytes: &[u8]) -> Result<(Value, usize)> {
                 Error::StorageCorrupted(format!("tuple::decode Char: invalid UTF-8: {}", e))
             })?;
             Ok((Value::Char(s), len))
-        }
-        ColumnType::Varchar(_) => {
-            if bytes.len() < 2 {
-                return Err(Error::StorageCorrupted(
-                    "tuple::decode Varchar: need length prefix".into(),
-                ));
-            }
-            let len = u16::from_le_bytes(bytes[..2].try_into().unwrap()) as usize;
-            if bytes.len() < 2 + len {
-                return Err(Error::StorageCorrupted(format!(
-                    "tuple::decode Varchar: need {} bytes after prefix, got {}",
-                    len,
-                    bytes.len() - 2
-                )));
-            }
-            let s = String::from_utf8(bytes[2..2 + len].to_vec()).map_err(|e| {
-                Error::StorageCorrupted(format!("tuple::decode Varchar: invalid UTF-8: {}", e))
-            })?;
-            Ok((Value::Varchar(s), 2 + len))
-        }
-        ColumnType::Bytes(_) => {
-            if bytes.len() < 2 {
-                return Err(Error::StorageCorrupted(
-                    "tuple::decode Bytes: need length prefix".into(),
-                ));
-            }
-            let len = u16::from_le_bytes(bytes[..2].try_into().unwrap()) as usize;
-            if bytes.len() < 2 + len {
-                return Err(Error::StorageCorrupted(format!(
-                    "tuple::decode Bytes: need {} bytes after prefix, got {}",
-                    len,
-                    bytes.len() - 2
-                )));
-            }
-            Ok((Value::Bytes(bytes[2..2 + len].to_vec()), 2 + len))
         }
     }
 }

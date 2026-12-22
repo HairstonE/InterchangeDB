@@ -67,6 +67,27 @@ fn float() -> BoxedStrategy<f64> {
         Just(1e-300),
         Just(2147483647.5),
         Just(9.3e18),
+        // DB-98: both sides of each Int32 limit, and halves that round.
+        proptest::sample::select(vec![
+            2147483646.5,
+            2147483647.0,
+            2147483647.4999,
+            2147483648.0,
+            -2147483647.5,
+            -2147483648.0,
+            -2147483648.5,
+            -2147483648.4999,
+            -2147483649.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+        ]),
+        // NaN with a payload, both signs.
+        proptest::sample::select(vec![0x7ff8_0000_0000_0001u64, 0xfff8_0000_0000_00ffu64])
+            .prop_map(f64::from_bits),
     ]
     .boxed()
 }
@@ -434,6 +455,71 @@ proptest! {
         check(&function(id, vec![column(argument)]), &rows, true)?;
     }
 
+    // DB-98: the typed casts and functions equal `cast_value` and
+    // `function::call` per row (NULL, NaN, infinities, -0.0, the Int32 limits,
+    // halves), and none declines unless the row evaluator raises.
+    #[test]
+    fn db98_float_to_int32_cast(rows in rows()) {
+        let cast = Expression::Cast { input: Box::new(column(4)), to: ColumnType::Int32 };
+        check(&cast, &rows, true)?;
+    }
+
+    #[test]
+    fn db98_int32_to_float8_cast(rows in rows()) {
+        let cast = Expression::Cast { input: Box::new(column(0)), to: ColumnType::Float8 };
+        check(&cast, &rows, true)?;
+    }
+
+    #[test]
+    fn db98_text_to_varchar_cast(max in prop_oneof![Just(65535u16), Just(1), Just(3), 0..40u16], rows in rows()) {
+        let cast = Expression::Cast { input: Box::new(column(7)), to: ColumnType::Varchar(max) };
+        // A cast to a short VARCHAR may truncate: the kernel declines then.
+        check(&cast, &rows, max == u16::MAX)?;
+    }
+
+    #[test]
+    fn db98_cos_sin_floor_on_float(id in proptest::sample::select(vec![
+        FunctionId::Cos, FunctionId::Sin, FunctionId::Floor,
+    ]), rows in rows()) {
+        check(&function(id, vec![column(4)]), &rows, true)?;
+    }
+
+    #[test]
+    fn db98_greatest_least_of_two(
+        id in proptest::sample::select(vec![FunctionId::Greatest, FunctionId::Least]),
+        pair in proptest::sample::select(vec![(0, 1), (2, 3), (4, 5), (0, 2), (0, 4), (7, 7)]),
+        with_literal in any::<bool>(),
+        rows in rows(),
+    ) {
+        let (left, right) = pair;
+        let right = match with_literal {
+            true => literal(Value::Int32(0)),
+            false => column(right),
+        };
+        // Equal types have a kernel; the rest (and a literal against a
+        // float or a bigint) decline and the row evaluator answers.
+        let complete = !with_literal && matches!(pair, (0, 1) | (2, 3) | (4, 5));
+        check(&function(id, vec![column(left), right]), &rows, complete)?;
+    }
+
+    // A literal cast once, here a Decimal to float, and a literal cast that
+    // fails (the row evaluator raises it in the first row).
+    #[test]
+    fn db98_cast_of_a_literal(
+        literal_value in prop_oneof![
+            (any::<i64>(), 0..10u8).prop_map(|(x, scale)| Value::Decimal(Decimal::from_i64_with_scale(x, scale))),
+            Just(Value::Null),
+            Just(Value::Varchar("x".into())),
+            Just(Value::Float8(Float8(f64::NAN))),
+        ],
+        to in proptest::sample::select(vec![ColumnType::Float8, ColumnType::Int32]),
+        rows in rows(),
+    ) {
+        let expression = Expression::Cast { input: Box::new(literal(literal_value.clone())), to };
+        let complete = matches!(literal_value, Value::Decimal(_) | Value::Null);
+        check(&expression, &rows, complete)?;
+    }
+
     // Rule 7: the right side of AND / OR, a CASE result, and a later
     // COALESCE argument run only on the rows the row evaluator runs them on,
     // so `100 / c0` never divides by zero here.
@@ -648,4 +734,34 @@ fn a_plain_expression_is_narrowed_to_its_columns() {
     assert_eq!(kernel.narrow, Some(vec![2, 7]));
     let constant = ColumnExpression::new(literal(Value::Int32(1)), &[], &[]);
     assert_eq!(constant.narrow, Some(vec![]));
+}
+
+/// DB-98: a text cast to VARCHAR(max) passes through when every value fits
+/// `max` bytes and declines when one does not (65536 bytes is the error of
+/// `fit_text`; 3 chars of multibyte text is a truncation).
+#[test]
+fn a_text_cast_that_could_change_a_value_declines() {
+    let row = |text: String| vec![Value::Varchar(text)];
+    for (max, text) in [
+        (u16::MAX, "a".repeat(65535)),
+        (u16::MAX, "a".repeat(65536)),
+        (3, "abc".to_string()),
+        (3, "abcd".to_string()),
+        (3, "\u{e9}\u{e9}".to_string()),
+        (3, "\u{e9}\u{e9}\u{e9}".to_string()),
+    ] {
+        let rows = vec![row("x".into()), row(text.clone())];
+        let cast = Expression::Cast {
+            input: Box::new(column(0)),
+            to: ColumnType::Varchar(max),
+        };
+        let fits = text.len() <= usize::from(max);
+        let batch = Batch::from_rows(&rows);
+        assert_eq!(
+            evaluate(&cast, &Input::of(&batch)).is_ok(),
+            fits,
+            "{max} {text:.5}"
+        );
+        check(&cast, &rows, false).unwrap();
+    }
 }

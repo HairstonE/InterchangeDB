@@ -635,6 +635,18 @@ limits and the halves that round.
 
 Expected gain: 4% to 6% of the frame.
 
+As built (DB-98): `per_element` runs `cast_value` or `function::call` on one
+element at a time over the Arrow buffer, for cast Float64 to Int32, cast Int32
+to Float8, and `cos`, `sin` and `floor` on Float64. A cast of Utf8 to
+`VARCHAR(max)` passes the array through when no value is longer than `max`
+bytes (bytes bound characters, so `fit_text` cannot truncate or fail), and
+declines otherwise. `greatest` and `least` of two columns of one type (Int32,
+Int64, Float64) call `function::call` per row; an all-NULL side gives the other
+side. A cast of a literal runs once and is repeated. Any row that errors
+declines the whole batch, as before. Proofs: the `db98_*` property tests in
+`execution/kernel/tests.rs`, with the Int32 limits, halves and NaN payloads
+added to the float generator.
+
 ### Item 4: Char as a typed column
 
 A Char column becomes an Arrow text array with a mark that its values

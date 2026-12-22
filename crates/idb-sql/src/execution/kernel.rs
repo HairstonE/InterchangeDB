@@ -22,8 +22,10 @@
 //! 2. integer arithmetic uses only the checked Arrow kernels (`arithmetic`);
 //! 3. a float comparison runs the engine comparator per row (`compare`);
 //! 4. a CAST runs `cast_value` per row, so float to integer rounds half to
-//!    even with the engine range check (`per_row`);
-//! 5. a one-argument function runs `function::call` per row (`per_row`);
+//!    even with the engine range check (`per_row`, and `per_element` for the
+//!    hot casts of DB-98);
+//! 5. a function runs `function::call` per row (`per_row`, and
+//!    `per_element` and `extreme_pair` for the hot functions of DB-98);
 //! 7. AND, OR, CASE and COALESCE evaluate each later operand only on the rows
 //!    the earlier ones leave open (`kleene`, `case`, `coalesce`).
 
@@ -31,9 +33,10 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use arrow_arith::{boolean, numeric};
+use arrow_array::types::{Float64Type, Int32Type};
 use arrow_array::{
-    new_null_array, Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, NullArray,
-    UInt32Array,
+    new_null_array, Array, ArrayRef, ArrowPrimitiveType, BooleanArray, Float64Array, Int32Array,
+    Int64Array, NullArray, PrimitiveArray, StringArray, UInt32Array,
 };
 use arrow_ord::cmp;
 use arrow_select::{interleave::interleave, take::take};
@@ -45,7 +48,7 @@ use crate::sql::ir::expr::{
     Expression, InSubquerySet, Predicate,
 };
 use crate::sql::ir::function::{self, FunctionId};
-use crate::types::{Float8, Tuple, Value};
+use crate::types::{ColumnType, Float8, Tuple, Value};
 
 /// A kernel declines this input: an uncovered expression or type, or a row
 /// that fails. The entry point then runs the row evaluator.
@@ -327,9 +330,7 @@ fn evaluate(expression: &Expression, input: &Input) -> Result<ArrayRef, Fallback
         Expression::Literal(value) => {
             // One row, repeated by `take`: `from_values` of the whole batch
             // would build a row per value (measured 4 times the row path).
-            let one = arrow_of(vec![value.clone()])?;
-            let zeros = UInt32Array::from(vec![0; input.row_count]);
-            take(one.as_ref(), &zeros, None).expect("row 0 of a one-row array")
+            repeat(value.clone(), input.row_count)?
         }
         Expression::BinaryOp { op, left, right } => {
             arithmetic(*op, &evaluate(left, input)?, &evaluate(right, input)?)?
@@ -339,9 +340,7 @@ fn evaluate(expression: &Expression, input: &Input) -> Result<ArrayRef, Fallback
             branches,
             else_expr,
         } => case(branches, else_expr.as_deref(), input)?,
-        Expression::Cast { input: inner, to } => {
-            per_row(&evaluate(inner, input)?, |value| cast_value(value, to))?
-        }
+        Expression::Cast { input: inner, to } => cast(inner, to, input)?,
         Expression::Function {
             id: FunctionId::Coalesce,
             args,
@@ -349,9 +348,23 @@ fn evaluate(expression: &Expression, input: &Input) -> Result<ArrayRef, Fallback
         // Every one-argument function is pure (`NextValue` takes three).
         Expression::Function { id, args } if args.len() == 1 => {
             let def = function::def_of(*id);
-            per_row(&evaluate(&args[0], input)?, |value| {
-                function::call(def, &[value])
-            })?
+            let array = evaluate(&args[0], input)?;
+            match (id, array.as_any().downcast_ref::<Float64Array>()) {
+                (FunctionId::Cos | FunctionId::Sin | FunctionId::Floor, Some(floats)) => {
+                    per_element::<Float64Type, Float64Type>(floats, |value| {
+                        function::call(def, &[value])
+                    })?
+                }
+                _ => per_row(&array, |value| function::call(def, &[value]))?,
+            }
+        }
+        Expression::Function {
+            id: id @ (FunctionId::Greatest | FunctionId::Least),
+            args,
+        } if args.len() == 2 => {
+            let def = function::def_of(*id);
+            let (left, right) = (evaluate(&args[0], input)?, evaluate(&args[1], input)?);
+            extreme_pair(def, &left, &right)?
         }
         _ => return Err(Fallback),
     };
@@ -359,13 +372,180 @@ fn evaluate(expression: &Expression, input: &Input) -> Result<ArrayRef, Fallback
     Ok(array)
 }
 
+/// `value` in each of `row_count` rows.
+fn repeat(value: Value, row_count: usize) -> Result<ArrayRef, Fallback> {
+    let one = arrow_of(vec![value])?;
+    let zeros = UInt32Array::from(vec![0; row_count]);
+    Ok(take(one.as_ref(), &zeros, None).expect("row 0 of a one-row array"))
+}
+
+/// Rule 4 (DB-98). The hot casts run `cast_value` on one element at a time
+/// over the Arrow buffer, with no column of `Value` in between; the rest go
+/// through `per_row`.
+fn cast(inner: &Expression, to: &ColumnType, input: &Input) -> Result<ArrayRef, Fallback> {
+    if let Expression::Literal(value) = inner {
+        // A literal cast is one cast, repeated; a failing cast declines.
+        let cast = cast_value(value.clone(), to).map_err(|_| Fallback)?;
+        return repeat(cast, input.row_count);
+    }
+    let array = evaluate(inner, input)?;
+    let to_value = |value| cast_value(value, to);
+    if let (Some(floats), ColumnType::Int32) = (array.as_any().downcast_ref::<Float64Array>(), to) {
+        return per_element::<Float64Type, Int32Type>(floats, to_value);
+    }
+    if let (Some(ints), ColumnType::Float8) = (array.as_any().downcast_ref::<Int32Array>(), to) {
+        return per_element::<Int32Type, Float64Type>(ints, to_value);
+    }
+    // A text cast to VARCHAR(max) changes nothing when no value is longer
+    // than `max` bytes: `fit_text` neither truncates nor fails (the bytes
+    // bound the characters from above). A longer value declines.
+    if let (Some(texts), ColumnType::Varchar(max)) =
+        (array.as_any().downcast_ref::<StringArray>(), to)
+    {
+        let fits = texts
+            .iter()
+            .flatten()
+            .all(|text| text.len() <= usize::from(*max));
+        return if fits { Ok(array) } else { Err(Fallback) };
+    }
+    per_row(&array, to_value)
+}
+
+/// A native element of an Arrow primitive array that has a `Value` form.
+trait Element: Sized {
+    fn wrap(self) -> Value;
+    fn unwrap(value: Value) -> Self;
+}
+
+impl Element for f64 {
+    fn wrap(self) -> Value {
+        Value::Float8(Float8(self))
+    }
+    fn unwrap(value: Value) -> f64 {
+        match value {
+            Value::Float8(Float8(f)) => f,
+            other => unreachable!("a float8 result, not {other:?}"),
+        }
+    }
+}
+
+impl Element for i32 {
+    fn wrap(self) -> Value {
+        Value::Int32(self)
+    }
+    fn unwrap(value: Value) -> i32 {
+        match value {
+            Value::Int32(n) => n,
+            other => unreachable!("an int32 result, not {other:?}"),
+        }
+    }
+}
+
+impl Element for i64 {
+    fn wrap(self) -> Value {
+        Value::Int64(self)
+    }
+    fn unwrap(value: Value) -> i64 {
+        match value {
+            Value::Int64(n) => n,
+            other => unreachable!("an int64 result, not {other:?}"),
+        }
+    }
+}
+
+/// DB-98: `f` (the row evaluator's own function) on each non-NULL element of
+/// `array`, over the buffer. NULL stays NULL, as `cast_value` and a strict
+/// function give. Any error declines, and the row path raises it.
+fn per_element<T, R>(
+    array: &PrimitiveArray<T>,
+    f: impl Fn(Value) -> crate::common::Result<Value>,
+) -> Result<ArrayRef, Fallback>
+where
+    T: ArrowPrimitiveType,
+    R: ArrowPrimitiveType,
+    T::Native: Element,
+    R::Native: Element,
+{
+    let result = array
+        .iter()
+        .map(|element| match element {
+            None => Ok(None),
+            Some(native) => match f(native.wrap()) {
+                Ok(value) => Ok(Some(R::Native::unwrap(value))),
+                Err(_) => Err(Fallback),
+            },
+        })
+        .collect::<Result<PrimitiveArray<R>, Fallback>>()?;
+    Ok(Arc::new(result))
+}
+
+/// DB-98: `greatest` or `least` of two columns of one number type, `call`
+/// per row with a NULL passed as `Value::Null` (the functions are not strict).
+/// Two types, or a type not listed, decline.
+fn extreme_pair(
+    def: &function::FunctionDef,
+    left: &ArrayRef,
+    right: &ArrayRef,
+) -> Result<ArrayRef, Fallback> {
+    fn pairs<T>(
+        def: &function::FunctionDef,
+        left: &PrimitiveArray<T>,
+        right: &PrimitiveArray<T>,
+    ) -> Result<ArrayRef, Fallback>
+    where
+        T: ArrowPrimitiveType,
+        T::Native: Element,
+    {
+        let argument = |array: &PrimitiveArray<T>, row: usize| match array.is_null(row) {
+            true => Value::Null,
+            false => array.value(row).wrap(),
+        };
+        let mut result = Vec::with_capacity(left.len());
+        for row in 0..left.len() {
+            match function::call(def, &[argument(left, row), argument(right, row)]) {
+                Ok(Value::Null) => result.push(None),
+                Ok(value) => result.push(Some(T::Native::unwrap(value))),
+                Err(_) => return Err(Fallback),
+            }
+        }
+        Ok(Arc::new(PrimitiveArray::<T>::from_iter(result)))
+    }
+    assert_eq!(left.len(), right.len());
+    // An all-NULL side leaves the other side's value in every row.
+    if is_null_array(left) {
+        return Ok(right.clone());
+    }
+    if is_null_array(right) {
+        return Ok(left.clone());
+    }
+    if let (Some(left), Some(right)) = (
+        left.as_any().downcast_ref::<Int32Array>(),
+        right.as_any().downcast_ref::<Int32Array>(),
+    ) {
+        return pairs(def, left, right);
+    }
+    if let (Some(left), Some(right)) = (
+        left.as_any().downcast_ref::<Int64Array>(),
+        right.as_any().downcast_ref::<Int64Array>(),
+    ) {
+        return pairs(def, left, right);
+    }
+    if let (Some(left), Some(right)) = (
+        left.as_any().downcast_ref::<Float64Array>(),
+        right.as_any().downcast_ref::<Float64Array>(),
+    ) {
+        return pairs(def, left, right);
+    }
+    Err(Fallback)
+}
+
 /// Rules 4 and 5: `f` (the row evaluator's own function) on each row.
 ///
 /// NOTE (design deviation): the design asks for a loop over the Arrow
 /// buffers; this one goes through `Value` (`column_values`, then
 /// `Column::from_values`), which is exact by construction for every CAST and
-/// every one-argument function, at the cost of a `Value` per row. A typed
-/// loop is a later optimization, measured in step 3.
+/// every one-argument function, at the cost of a `Value` per row. The hot
+/// forms have a typed loop (`per_element`, DB-98).
 fn per_row(
     array: &ArrayRef,
     f: impl Fn(Value) -> crate::common::Result<Value>,

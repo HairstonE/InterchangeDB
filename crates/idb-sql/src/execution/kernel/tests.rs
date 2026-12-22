@@ -507,9 +507,12 @@ proptest! {
 
     // `Column::Values` columns (Decimal, Char, Date, Timestamp, mixed
     // variants) have no kernel: the row evaluator runs, with equal results.
+    // DB-93: the row evaluator runs over the referenced columns only, so the
+    // shapes read one column, one twice, several out of order, the last
+    // column of a wide batch (c7, after three Int32 pads), and none.
     #[test]
     fn values_columns_fall_back_to_the_row_evaluator(
-        shape in 0..5u8,
+        shape in 0..10u8,
         rows in row_count().prop_flat_map(|count| proptest::collection::vec(
             (
                 prop_oneof![1 => Just(Value::Null), 3 => (-99_999_999_999_999_999..=99_999_999_999_999_999i64, 0..=4u8)
@@ -521,7 +524,12 @@ proptest! {
                     any::<i32>().prop_map(Value::Int32),
                     any::<i64>().prop_map(Value::Int64),
                 ],
-            ).prop_map(|(a, b, c, d)| vec![a, b, c, d]),
+                (cell(Ty::I32), cell(Ty::I32), cell(Ty::I32)),
+                // Small and of scale 0, so that a sum with the wide first
+                // Decimal stays within 18 digits.
+                prop_oneof![1 => Just(Value::Null), 3 => (-999_999..=999_999i64)
+                    .prop_map(|m| Value::Decimal(Decimal::from_i64_with_scale(m, 0)))],
+            ).prop_map(|(a, b, c, d, (p, q, r), e)| vec![a, b, c, d, p, q, r, e]),
             count,
         )),
     ) {
@@ -530,7 +538,22 @@ proptest! {
             1 => Expression::Cast { input: Box::new(column(0)), to: ColumnType::Float8 },
             2 => Expression::Predicate(Box::new(compare(CompareOp::Lt, column(1), column(1)))),
             3 => function(FunctionId::Coalesce, vec![column(2), column(2)]),
-            _ => binary(BinaryOp::Mul, column(3), column(3)),
+            4 => binary(BinaryOp::Mul, column(3), column(3)),
+            // The last column, then the first: remapped to 1 and 0.
+            5 => binary(BinaryOp::Add, column(7), column(0)),
+            6 => function(FunctionId::Coalesce, vec![column(7), column(0), column(7)]),
+            7 => Expression::Predicate(Box::new(compare(CompareOp::Lt, column(7), column(0)))),
+            // Three columns out of order, a pad between the Decimals.
+            8 => binary(
+                BinaryOp::Add,
+                binary(BinaryOp::Add, column(7), Expression::Cast {
+                    input: Box::new(column(4)),
+                    to: ColumnType::Numeric,
+                }),
+                column(0),
+            ),
+            // No column at all, and no kernel.
+            _ => literal(Value::Decimal(Decimal::from_i64_with_scale(12345, 2))),
         };
         check(&expression, &rows, false)?;
     }
@@ -566,4 +589,63 @@ fn the_first_failing_row_raises_its_error() {
         let fault = got.1.expect("a row fails");
         assert!(fault.contains(error), "{fault}");
     }
+}
+
+// WHAT: an expression with a correlated scalar subquery keeps the full row,
+// and gives the row evaluator's values. WHY (DB-93): a correlated form reads
+// the outer tuple by `outer_cols`, not through `Expression::Column`, so
+// narrowing the row to the referenced columns would hand it the wrong
+// columns (or none). The rule: `expr_contains_correlated` means no narrowing.
+// HOW: the evaluator returns one row holding the first outer value it is
+// given; the expression compares it with `Column(3)`, and its `outer_cols`
+// are `[3, 1]`, columns that narrowing would have moved. A Decimal column
+// makes the batch decline the kernels.
+#[test]
+fn a_correlated_expression_keeps_the_full_row() {
+    let evaluator: CorrelatedEvaluator =
+        Arc::new(|outer: &[Value]| Ok(vec![vec![outer[0].clone()]]));
+    let expression = Expression::Predicate(Box::new(compare(
+        CompareOp::Eq,
+        Expression::CorrelatedScalar {
+            subquery: 0,
+            outer_cols: vec![3, 1],
+        },
+        column(3),
+    )));
+    let rows: Vec<Tuple> = (0..6i64)
+        .map(|i| {
+            vec![
+                Value::Decimal(Decimal::from_i64_with_scale(i, 2)),
+                Value::Int64(i),
+                Value::Int64(-i),
+                match i % 3 {
+                    0 => Value::Null,
+                    _ => Value::Int64(i),
+                },
+            ]
+        })
+        .collect();
+    let kernel = ColumnExpression::new(expression.clone(), &[], std::slice::from_ref(&evaluator));
+    assert!(kernel.narrow.is_none(), "a correlated form is not narrowed");
+    let row = expression.compile_value(&[], std::slice::from_ref(&evaluator));
+    let expected: Vec<Value> = rows.iter().map(row).collect();
+    let got = column_values(kernel.evaluate(&Batch::from_rows(&rows)));
+    assert_eq!(got, expected);
+    assert!(got.contains(&Value::Boolean(true)));
+}
+
+// WHAT: the narrowing rule on a plain expression: the referenced columns,
+// ascending and once each. WHY: `evaluate_narrow` indexes the batch by this
+// list, so a wrong list reads wrong columns.
+#[test]
+fn a_plain_expression_is_narrowed_to_its_columns() {
+    let expression = binary(
+        BinaryOp::Add,
+        column(7),
+        binary(BinaryOp::Add, column(2), column(7)),
+    );
+    let kernel = ColumnExpression::new(expression, &[], &[]);
+    assert_eq!(kernel.narrow, Some(vec![2, 7]));
+    let constant = ColumnExpression::new(literal(Value::Int32(1)), &[], &[]);
+    assert_eq!(constant.narrow, Some(vec![]));
 }

@@ -38,11 +38,11 @@ use arrow_array::{
 use arrow_ord::cmp;
 use arrow_select::{interleave::interleave, take::take};
 
-use crate::execution::batch::{column_values, take_rows, Batch, Column};
+use crate::execution::batch::{column_values, take_rows, Batch, Column, PICKED_NULL};
 use crate::sql::ir::cast::cast_value;
 use crate::sql::ir::expr::{
-    eval_compare, float8_op, BinaryOp, CompareOp, CorrelatedEvaluator, Expression, InSubquerySet,
-    Predicate,
+    eval_compare, expr_contains_correlated, float8_op, BinaryOp, CompareOp, CorrelatedEvaluator,
+    Expression, InSubquerySet, Predicate,
 };
 use crate::sql::ir::function::{self, FunctionId};
 use crate::types::{Float8, Tuple, Value};
@@ -56,6 +56,16 @@ struct Fallback;
 /// they fall back to.
 pub struct ColumnExpression {
     expression: Expression,
+    /// The batch columns `row` reads, ascending, when `row` was compiled from
+    /// the expression with its columns renumbered to 0..k in that order
+    /// (DB-93); `None` when `row` reads the full row.
+    ///
+    /// Safety rule: an expression is narrowed only when
+    /// `expr_contains_correlated` is false. A correlated form reads the outer
+    /// tuple by `outer_cols`, not through `Column`, so it keeps the full row.
+    /// Every other node reads the tuple only through `Expression::Column`
+    /// (`InSubquery` sets are captured by index, not by row).
+    narrow: Option<Vec<usize>>,
     row: Box<dyn Fn(&Tuple) -> Value + Send>,
 }
 
@@ -68,8 +78,30 @@ impl ColumnExpression {
         subqueries: &[InSubquerySet],
         correlated: &[CorrelatedEvaluator],
     ) -> ColumnExpression {
-        let row = expression.clone().compile_value(subqueries, correlated);
-        ColumnExpression { expression, row }
+        if expr_contains_correlated(&expression) {
+            let row = expression.clone().compile_value(subqueries, correlated);
+            return ColumnExpression {
+                expression,
+                narrow: None,
+                row,
+            };
+        }
+        let mut narrowed = expression.clone();
+        let mut referenced = Vec::new();
+        narrowed.for_each_column(&mut |index| referenced.push(*index));
+        referenced.sort_unstable();
+        referenced.dedup();
+        narrowed.for_each_column(&mut |index| {
+            *index = referenced
+                .binary_search(index)
+                .expect("a column read was listed");
+        });
+        let row = narrowed.compile_value(subqueries, correlated);
+        ColumnExpression {
+            expression,
+            narrow: Some(referenced),
+            row,
+        }
     }
 
     /// The value of the expression for each row of `batch`, in row order.
@@ -86,11 +118,77 @@ impl ColumnExpression {
             assert_eq!(array.len(), batch.row_count(), "a kernel keeps every row");
             return Column::Arrow(array);
         }
-        let rows = rows.of(batch);
-        assert_eq!(rows.len(), batch.row_count(), "the rows are this batch's");
-        let column = Column::from_values(rows.iter().map(|row| (self.row)(row)).collect());
+        let values = match &self.narrow {
+            Some(referenced) => self.evaluate_narrow(batch, referenced),
+            None => {
+                let rows = rows.of(batch);
+                assert_eq!(rows.len(), batch.row_count(), "the rows are this batch's");
+                rows.iter().map(|row| (self.row)(row)).collect()
+            }
+        };
+        let column = Column::from_values(values);
         assert_eq!(column.len(), batch.row_count());
         column
+    }
+
+    /// The row evaluator over the referenced columns only: one scratch tuple
+    /// of `referenced.len()` values, each row's values cloned into it.
+    fn evaluate_narrow(&self, batch: &Batch, referenced: &[usize]) -> Vec<Value> {
+        // A batch of zero rows has zero columns (see `evaluate`).
+        if batch.row_count() == 0 {
+            return Vec::new();
+        }
+        let sources: Vec<ValueSource> = referenced
+            .iter()
+            .map(|&index| {
+                let column = batch.columns().get(index).expect("a referenced column");
+                assert_eq!(column.len(), batch.row_count(), "a column has every row");
+                ValueSource::of(column)
+            })
+            .collect();
+        let mut scratch: Tuple = vec![Value::Null; sources.len()];
+        (0..batch.row_count())
+            .map(|row| {
+                for (slot, source) in scratch.iter_mut().zip(&sources) {
+                    slot.clone_from(source.get(row));
+                }
+                (self.row)(&scratch)
+            })
+            .collect()
+    }
+}
+
+/// The values of one column, read by row without a copy of the column where
+/// it is already a list of `Value`.
+enum ValueSource<'a> {
+    List(&'a [Value]),
+    Picked(&'a [Value], &'a [u32]),
+    /// An Arrow column (or a pick of one), made into values once.
+    Owned(Vec<Value>),
+}
+
+impl<'a> ValueSource<'a> {
+    fn of(column: &'a Column) -> ValueSource<'a> {
+        match column {
+            Column::Values(values) => ValueSource::List(values),
+            Column::Picked(picked) => match picked.base() {
+                Column::Values(values) => ValueSource::Picked(values, picked.rows()),
+                _ => ValueSource::Owned(column_values(column.clone())),
+            },
+            Column::Arrow(_) => ValueSource::Owned(column_values(column.clone())),
+        }
+    }
+
+    fn get(&self, row: usize) -> &Value {
+        static NULL: Value = Value::Null;
+        match self {
+            ValueSource::List(values) => &values[row],
+            ValueSource::Picked(values, rows) => match rows[row] {
+                PICKED_NULL => &NULL,
+                base_row => &values[base_row as usize],
+            },
+            ValueSource::Owned(values) => &values[row],
+        }
     }
 }
 

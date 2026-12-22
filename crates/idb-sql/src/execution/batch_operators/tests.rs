@@ -403,5 +403,41 @@ fn declined() -> Vec<Expression> {
             id: FunctionId::Greatest,
             args: vec![Expression::Column(0), Expression::Column(1)],
         },
+        // DB-93, the narrowed row form. Several columns out of order (c5, then
+        // the last column c8, then c4): the closure sees them as 0, 2 and 1.
+        Expression::BinaryOp {
+            op: BinaryOp::Add,
+            left: Box::new(Expression::Column(5)),
+            right: Box::new(Expression::BinaryOp {
+                op: BinaryOp::Add,
+                left: Box::new(Expression::Cast {
+                    input: decimal(),
+                    to: ColumnType::Float8,
+                }),
+                right: Box::new(Expression::Column(4)),
+            }),
+        },
+        // The same two columns twice, the Decimal column first.
+        Expression::BinaryOp {
+            op: BinaryOp::Add,
+            left: Box::new(Expression::Cast {
+                input: decimal(),
+                to: ColumnType::Float8,
+            }),
+            right: Box::new(Expression::BinaryOp {
+                op: BinaryOp::Add,
+                left: Box::new(Expression::Column(4)),
+                right: Box::new(Expression::BinaryOp {
+                    op: BinaryOp::Add,
+                    left: Box::new(Expression::Column(4)),
+                    right: Box::new(Expression::Cast {
+                        input: decimal(),
+                        to: ColumnType::Float8,
+                    }),
+                }),
+            }),
+        },
+        // No column at all: a Decimal literal has no kernel.
+        Expression::Literal(Value::Decimal(Decimal::from_i64_with_scale(12345, 2))),
     ]
 }

@@ -1278,6 +1278,44 @@ pub enum SubquerySlice {
 }
 
 impl Expression {
+    /// Call `f` on every `Column(i)` read in this expression, so a caller can
+    /// list the columns it reads and renumber them (DB-93). It does NOT visit
+    /// the `outer_cols` of a correlated form: those index the tuple too, so
+    /// a caller must refuse an expression for which `expr_contains_correlated`
+    /// holds.
+    pub fn for_each_column(&mut self, f: &mut dyn FnMut(&mut usize)) {
+        match self {
+            Expression::Column(index) => f(index),
+            Expression::Literal(_)
+            | Expression::Parameter(_)
+            | Expression::TypedParameter { .. }
+            | Expression::SubqueryResult(_)
+            | Expression::OuterRef { .. }
+            | Expression::CorrelatedScalar { .. } => {}
+            Expression::BinaryOp { left, right, .. } => {
+                left.for_each_column(f);
+                right.for_each_column(f);
+            }
+            Expression::ExtractYear(input)
+            | Expression::Substring { input, .. }
+            | Expression::Cast { input, .. } => input.for_each_column(f),
+            Expression::Function { args, .. } => args.iter_mut().for_each(|a| a.for_each_column(f)),
+            Expression::Predicate(p) => p.for_each_column(f),
+            Expression::Case {
+                branches,
+                else_expr,
+            } => {
+                for (condition, result) in branches {
+                    condition.for_each_column(f);
+                    result.for_each_column(f);
+                }
+                if let Some(e) = else_expr {
+                    e.for_each_column(f);
+                }
+            }
+        }
+    }
+
     /// Call `f` on every runtime subquery slot in this expression, so the
     /// session can renumber a derived plan's slots into the statement-global
     /// slices. Scalar slots (`SubqueryResult`) are per-Select and baked to
@@ -1319,6 +1357,29 @@ impl Expression {
 }
 
 impl Predicate {
+    /// Call `f` on every `Column(i)` read in this predicate; see
+    /// `Expression::for_each_column`.
+    pub fn for_each_column(&mut self, f: &mut dyn FnMut(&mut usize)) {
+        match self {
+            Predicate::Compare { left, right, .. } => {
+                left.for_each_column(f);
+                right.for_each_column(f);
+            }
+            Predicate::And(a, b) | Predicate::Or(a, b) => {
+                a.for_each_column(f);
+                b.for_each_column(f);
+            }
+            Predicate::Not(p) => p.for_each_column(f),
+            Predicate::Like { expr, .. } | Predicate::IsNull(expr) => expr.for_each_column(f),
+            Predicate::InSubquery { expr, .. } => {
+                if let Some(e) = expr {
+                    e.for_each_column(f);
+                }
+            }
+            Predicate::CorrelatedExists { .. } => {}
+        }
+    }
+
     /// Call `f` on every runtime subquery slot in this predicate; see
     /// `Expression::for_each_subquery_slot`.
     pub fn for_each_subquery_slot(&mut self, f: &mut dyn FnMut(SubquerySlice, &mut usize)) {

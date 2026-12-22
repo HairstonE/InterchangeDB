@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use crate::catalog::{Catalog, Schema};
 use crate::common::Result;
-use crate::execution::build::{build_child, Form, SharingSource, TableCache, TableSource};
+use crate::execution::build::{
+    build_child, Form, ShareKeys, SharingSource, TableCache, TableSource,
+};
 use crate::execution::Tuple;
 use crate::sql::ir::cast::{record_cast_fault, take_cast_fault};
 use crate::sql::ir::expr::{CorrelatedEvaluator, InSubquerySet};
@@ -229,7 +231,11 @@ impl ExecModel {
     /// execution, derived tables with equal shareable plans are computed
     /// once and their rows reused. The caller vouches that no write of the
     /// statement happens while the plan runs: it is a SELECT, or a read the
-    /// statement finishes before its first write.
+    /// statement finishes before its first write. `share_keys`, if given,
+    /// were computed from this `plan` value (a kept plan's, DB-96).
+    // CLIPPY-ALLOW(too_many_arguments): `execute`'s inputs plus the two
+    // switches of sharing (DB-76 kept scans, DB-96 kept keys).
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_read<E, CatE>(
         &self,
         plan: &PhysOp,
@@ -238,6 +244,7 @@ impl ExecModel {
         subqueries: &[InSubquerySet],
         correlated: &[CorrelatedEvaluator],
         keep_base_scans: bool,
+        share_keys: Option<&ShareKeys>,
     ) -> Result<(Schema, Vec<Tuple>)>
     where
         E: StorageEngine + 'static,
@@ -253,14 +260,14 @@ impl ExecModel {
         // Each run has its own store: the rerun shares nothing with the
         // failed run.
         let read = |form| {
-            let source = SharingSource::new(catalog, plan, keep_base_scans);
+            let source = SharingSource::new(catalog, plan, keep_base_scans, share_keys);
             execute_volcano(plan, engine, &source, subqueries, correlated, form)
         };
         match self {
             ExecModel::Volcano => read(Form::Row),
             ExecModel::Batch => run_batch(|| read(Form::Batch), || read(Form::Row)),
             ExecModel::Push => {
-                let source = SharingSource::new(catalog, plan, keep_base_scans);
+                let source = SharingSource::new(catalog, plan, keep_base_scans, share_keys);
                 crate::execution::push::execute_push(plan, engine, &source, subqueries, correlated)
             }
         }

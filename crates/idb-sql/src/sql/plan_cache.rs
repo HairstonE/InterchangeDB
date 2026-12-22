@@ -5,11 +5,21 @@
 //!
 //! - The `LogicalPlan` after parse and bind. It depends on the text and on
 //!   the schema only, so it is valid while the schema version is unchanged.
-//! - The `PhysOp` after planning, but only when planning was free of per
-//!   execution state: no scalar subquery was run and spliced in as a literal
-//!   (that value is data), and the statement is not an INSERT (the planner
-//!   evaluates the VALUES expressions, so `nextval` and `now()` would be
-//!   frozen). Operators are built from the `PhysOp` at every execution.
+//! - The `PhysOp` after planning, unless the statement is an INSERT (the
+//!   planner evaluates the VALUES expressions, so `nextval` and `now()`
+//!   would be frozen), or a scalar subquery value in it was a stand-in (the
+//!   NULL of a subquery under LIMIT 0 that did not run). Operators are built
+//!   from the `PhysOp` at every execution.
+//! - With it, the values of the scalar subqueries that were spliced into it
+//!   as literals (DB-96). Those values are data: every execution runs the
+//!   subqueries again, under its own snapshot, and uses the kept plan only
+//!   if each value is identical to the kept one (`values_identical`).
+//!   Otherwise it plans again and the new plan and values replace the kept
+//!   ones. The planner is a function of the bound plan with the literals in
+//!   it and of the schema, so equal values give the plan it would make.
+//! - With it, the keys of its shared derived tables (`ShareKeys`, DB-96),
+//!   computed at its first execution that shares: they depend on the plan
+//!   alone.
 //!
 //! ## Key and validity
 //!
@@ -33,6 +43,8 @@ use parking_lot::Mutex;
 use super::ir::logical::LogicalPlan;
 use super::ir::physical::PhysOp;
 use super::planner::Planner;
+use crate::execution::build::ShareKeys;
+use crate::types::Value;
 
 /// Most entries held. When a new entry would pass it, the cache is cleared:
 /// the simplest policy that bounds the memory.
@@ -47,9 +59,68 @@ pub const PLAN_CACHE_SQL_BYTES_MAX: usize = 16 * 1024;
 pub struct CachedPhysical {
     pub physop: PhysOp,
     /// Whether subqueries must still be resolved at each execution, to get
-    /// the IN/EXISTS sets and the correlated evaluators the plan refers to
-    /// by slot. False when the statement has none.
+    /// the scalar values to compare with `scalars`, the IN/EXISTS sets and
+    /// the correlated evaluators the plan refers to by slot. False when the
+    /// statement has none.
     pub resolves_subqueries: bool,
+    /// The scalar subquery values spliced into `physop` as literals, in
+    /// resolution order (DB-96). None of them is a stand-in.
+    pub scalars: Vec<Value>,
+    share_keys: OnceLock<ShareKeys>,
+}
+
+impl CachedPhysical {
+    pub fn new(physop: PhysOp, resolves_subqueries: bool, scalars: Vec<Value>) -> Self {
+        assert!(resolves_subqueries || scalars.is_empty());
+        Self {
+            physop,
+            resolves_subqueries,
+            scalars,
+            share_keys: OnceLock::new(),
+        }
+    }
+
+    /// The keys of the shared derived tables of `physop`, computed at the
+    /// first call. They are for this plan value (the memo is by node
+    /// address), which never moves: the entry holds it in an `Arc`.
+    pub fn share_keys(&self) -> &ShareKeys {
+        self.share_keys.get_or_init(|| ShareKeys::of(&self.physop))
+    }
+}
+
+/// Whether the scalar values resolved now are those spliced into a kept
+/// plan: the same count, and each the same variant with the same bits.
+/// `Value`'s `==` is not enough: it holds `-0.0` equal to `0.0` and every
+/// NaN equal to every other, whose plans differ (`-0.0` prints `-0`).
+pub fn values_identical(kept: &[Value], resolved: &[Value]) -> bool {
+    kept.len() == resolved.len()
+        && kept
+            .iter()
+            .zip(resolved)
+            .all(|(kept, resolved)| value_identical(kept, resolved))
+}
+
+fn value_identical(kept: &Value, resolved: &Value) -> bool {
+    // Every variant is named, so a new one cannot be missed: the derived
+    // `==` is exact for all but `Float8` (a `Decimal` compares mantissa
+    // and scale, so 1.5 and 1.50 differ).
+    match (kept, resolved) {
+        (Value::Float8(kept), Value::Float8(resolved)) => kept.0.to_bits() == resolved.0.to_bits(),
+        (
+            Value::Int32(_)
+            | Value::Int64(_)
+            | Value::Varchar(_)
+            | Value::Char(_)
+            | Value::Bytes(_)
+            | Value::Decimal(_)
+            | Value::Timestamp(_)
+            | Value::Boolean(_)
+            | Value::Null
+            | Value::Date(_)
+            | Value::Float8(_),
+            _,
+        ) => kept == resolved,
+    }
 }
 
 /// One cached statement.
@@ -58,7 +129,7 @@ pub struct PlanEntry {
     config: u64,
     version: u64,
     pub logical: LogicalPlan,
-    physical: OnceLock<CachedPhysical>,
+    physical: Mutex<Option<Arc<CachedPhysical>>>,
 }
 
 impl PlanEntry {
@@ -69,18 +140,23 @@ impl PlanEntry {
             config,
             version,
             logical,
-            physical: OnceLock::new(),
+            physical: Mutex::new(None),
         }
     }
 
-    pub fn physical(&self) -> Option<&CachedPhysical> {
-        self.physical.get()
+    /// The kept plan. It and its scalar values are one immutable value, so
+    /// an execution compares its values with those the plan was made from,
+    /// whatever another session keeps meanwhile.
+    pub fn physical(&self) -> Option<Arc<CachedPhysical>> {
+        self.physical.lock().clone()
     }
 
-    /// Keep the plan of the first execution that could. A later call is
-    /// ignored (two sessions racing on one entry plan the same statement).
+    /// Keep `physical`, in place of any plan kept before: the latest plan's
+    /// scalar values are the likeliest at the next execution (DB-96). Two
+    /// sessions racing on one entry each keep a plan that is valid for the
+    /// values kept with it.
     pub fn set_physical(&self, physical: CachedPhysical) {
-        let _ = self.physical.set(physical);
+        *self.physical.lock() = Some(Arc::new(physical));
     }
 }
 

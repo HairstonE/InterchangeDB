@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6f5aaddb0a451095a831f098fe891f148546441bbc16aa801cc33dfd920a7621 # shrinks to model = "volcano", steps = [Step { session_b: false, sql: "SELECT a.id, a.gv, b.gv FROM tv a JOIN tv b ON a.id = b.id ORDER BY a.id" }, Step { session_b: false, sql: "UPDATE src SET v = 4 WHERE id = 1" }, Step { session_b: false, sql: "SELECT a.id, a.gv, b.gv FROM tv a JOIN tv b ON a.id = b.id ORDER BY a.id" }]
+cc 84406326d02f7e0e5c87a42006617be9310ff50dcb62950cba6bd8c135282308 # shrinks to model = "volcano", steps = [Step { session_b: false, sql: "SELECT id, (SELECT f FROM src WHERE k = 1) FROM t ORDER BY id" }, Step { session_b: false, sql: "UPDATE src SET f = '-0' WHERE id = 1" }, Step { session_b: false, sql: "SELECT id, (SELECT f FROM src WHERE k = 1) FROM t ORDER BY id" }]

@@ -49,8 +49,8 @@ use crate::sql::ir::expr::{Expression, SubquerySlice, MORE_THAN_ONE_ROW};
 use crate::sql::ir::logical::{DerivedTable, LogicalPlan, TableFunctionCall};
 use crate::sql::ir::physical::PhysOp;
 use crate::sql::plan_cache::{
-    is_cacheable_shape, keeps_physical, planner_fingerprint, CachedPhysical, PlanCacheStats,
-    PlanEntry, PLAN_CACHE_SQL_BYTES_MAX,
+    is_cacheable_shape, keeps_physical, planner_fingerprint, values_identical, CachedPhysical,
+    PlanCacheStats, PlanEntry, PLAN_CACHE_SQL_BYTES_MAX,
 };
 use crate::sql::planner::{PhysicalPlan, Planner};
 use crate::sql::workload_log::WorkloadLog;
@@ -158,9 +158,25 @@ pub struct Session<E: StorageEngine + 'static> {
     /// Whether `execute` uses the database's plan cache (DB-70). On unless a
     /// test or an ablation turns it off.
     plan_cache_enabled: bool,
-    /// How many scalar subqueries were run and spliced into a plan as
-    /// literals. A plan made while this rose holds data, so it is not cached.
-    scalars_baked: AtomicU64,
+    /// How many times this session planned a statement itself, not the
+    /// inner query of one of its subqueries (DB-96). Read by
+    /// `statement_plan_count`.
+    statement_plans: u64,
+}
+
+/// The scalar subquery values one resolution splices into a plan as
+/// literals, in resolution order over every SELECT of that plan (its own,
+/// its derived tables', its union branches', its recursive parts').
+/// NOTE (DB-96): the values inside a subquery's own inner query (a scalar
+/// in a scalar) are not here: they go into that query's plan, which is made
+/// at every execution, and reach the kept plan only through the outer
+/// value, which is here.
+#[derive(Default)]
+struct BakedScalars {
+    values: Vec<Value>,
+    /// Whether a NULL stood in for a scalar subquery that did not run (one
+    /// under LIMIT 0). A plan with a stand-in is never kept nor reused.
+    stand_in: bool,
 }
 
 impl<E: StorageEngine + 'static> Session<E> {
@@ -180,7 +196,7 @@ impl<E: StorageEngine + 'static> Session<E> {
             keep_base_scans: true,
             planner_fingerprint: planner_fingerprint(&Planner::default()),
             plan_cache_enabled: true,
-            scalars_baked: AtomicU64::new(0),
+            statement_plans: 0,
         }
     }
 
@@ -209,6 +225,12 @@ impl<E: StorageEngine + 'static> Session<E> {
         )
             .hash(&mut hasher);
         hasher.finish()
+    }
+
+    /// How many times this session planned a statement itself (DB-96): the
+    /// proof that a kept plan was used.
+    pub fn statement_plan_count(&self) -> u64 {
+        self.statement_plans
     }
 
     /// How many times this session planned a correlated subquery's inner
@@ -286,7 +308,7 @@ impl<E: StorageEngine + 'static> Session<E> {
         if use_cache {
             if let Some(entry) = self.catalog.plan_cache().get(sql, config, version) {
                 return match entry.physical() {
-                    Some(cached) => self.execute_planned(&entry, cached),
+                    Some(cached) => self.execute_planned(&entry, &cached),
                     None => self.execute_logical(entry.logical.clone(), Some(entry.clone())),
                 };
             }
@@ -452,9 +474,12 @@ impl<E: StorageEngine + 'static> Session<E> {
     }
 
     /// Run a statement from its plan cache entry, which holds the physical
-    /// plan (DB-70): no bind, no plan. Subqueries are resolved again only to
-    /// get the IN/EXISTS sets and correlated evaluators the plan refers to;
-    /// the plan has no scalar subquery value in it (see `PlanEntry`). The
+    /// plan (DB-70): no bind, and no plan unless a scalar value moved.
+    /// Subqueries are resolved again, as at every execution, for the
+    /// IN/EXISTS sets and correlated evaluators the plan refers to, and for
+    /// the scalar values (DB-96): the kept plan is used only if they are
+    /// identical to the values spliced into it; else the statement is
+    /// planned again from this resolution and the new plan is kept. The
     /// engine handle is made now, so the statement reads the snapshot of the
     /// current transaction, not that of the execution that made the entry.
     fn execute_planned(
@@ -466,15 +491,34 @@ impl<E: StorageEngine + 'static> Session<E> {
         let is_select_shape = matches!(&entry.logical, LogicalPlan::Select { .. });
         let (txn_id, implicit, engine_handle) = self.statement_handle(is_write(&entry.logical))?;
         let result = (|| {
-            let (in_sets, correlated) = if cached.resolves_subqueries {
-                let (_, in_sets, correlated) =
-                    self.resolve_subqueries(entry.logical.clone(), &engine_handle, false)?;
-                (in_sets, correlated)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            self.finish_query(
-                &cached.physop,
+            if !cached.resolves_subqueries {
+                assert!(cached.scalars.is_empty());
+                return self.finish_query(
+                    &cached.physop,
+                    is_select_shape,
+                    &engine_handle,
+                    &[],
+                    &[],
+                    Some(cached),
+                );
+            }
+            let mut baked = BakedScalars::default();
+            let (logical, in_sets, correlated) =
+                self.resolve_subqueries(entry.logical.clone(), &engine_handle, false, &mut baked)?;
+            if !baked.stand_in && values_identical(&cached.scalars, &baked.values) {
+                return self.finish_query(
+                    &cached.physop,
+                    is_select_shape,
+                    &engine_handle,
+                    &in_sets,
+                    &correlated,
+                    Some(cached),
+                );
+            }
+            let physical = self.plan_statement(logical)?;
+            keep_plan(entry, &physical, baked, &in_sets, &correlated);
+            self.run_physical(
+                physical,
                 is_select_shape,
                 &engine_handle,
                 &in_sets,
@@ -554,9 +598,9 @@ impl<E: StorageEngine + 'static> Session<E> {
             &logical,
             LogicalPlan::Select { .. } | LogicalPlan::Update { .. } | LogicalPlan::Delete { .. }
         );
-        let scalars_before = self.scalars_baked.load(Ordering::Relaxed);
+        let mut baked = BakedScalars::default();
         let (logical, in_sets, correlated) = if carries_subqueries {
-            match self.resolve_subqueries(logical, &engine_handle, false) {
+            match self.resolve_subqueries(logical, &engine_handle, false, &mut baked) {
                 Ok(triple) => triple,
                 Err(e) => {
                     if implicit {
@@ -569,7 +613,7 @@ impl<E: StorageEngine + 'static> Session<E> {
             (logical, Vec::new(), Vec::new())
         };
 
-        let physical = match self.planner.plan(logical, &self.catalog) {
+        let physical = match self.plan_statement(logical) {
             Ok(p) => p,
             Err(e) => {
                 if implicit {
@@ -579,14 +623,9 @@ impl<E: StorageEngine + 'static> Session<E> {
             }
         };
 
-        // DB-70: keep the plan of this statement, unless a scalar subquery
-        // value went into it.
-        if let (Some(entry), PhysicalPlan::Query(physop)) = (&cached, &physical) {
-            if keeps_plan && self.scalars_baked.load(Ordering::Relaxed) == scalars_before {
-                entry.set_physical(CachedPhysical {
-                    physop: physop.clone(),
-                    resolves_subqueries: !in_sets.is_empty() || !correlated.is_empty(),
-                });
+        if let Some(entry) = &cached {
+            if keeps_plan {
+                keep_plan(entry, &physical, baked, &in_sets, &correlated);
             }
         }
 
@@ -609,6 +648,12 @@ impl<E: StorageEngine + 'static> Session<E> {
         result
     }
 
+    /// Plan the statement itself, not a subquery's inner query (DB-96).
+    fn plan_statement(&mut self, logical: LogicalPlan) -> Result<PhysicalPlan> {
+        self.statement_plans += 1;
+        self.planner.plan(logical, &self.catalog)
+    }
+
     fn run_physical<H>(
         &self,
         physical: PhysicalPlan,
@@ -621,9 +666,14 @@ impl<E: StorageEngine + 'static> Session<E> {
         H: StorageEngine + 'static,
     {
         match physical {
-            PhysicalPlan::Query(physop) => {
-                self.finish_query(&physop, is_select_shape, engine, subqueries, correlated)
-            }
+            PhysicalPlan::Query(physop) => self.finish_query(
+                &physop,
+                is_select_shape,
+                engine,
+                subqueries,
+                correlated,
+                None,
+            ),
             PhysicalPlan::Explain(text) => Ok(QueryResult::Explain(text)),
             // DDL / TC variants are handled in execute_logical before plan()
             // is even called — they shouldn't reach here.
@@ -634,7 +684,8 @@ impl<E: StorageEngine + 'static> Session<E> {
         }
     }
 
-    /// Run a query plan: a SELECT's rows, or a write's count.
+    /// Run a query plan: a SELECT's rows, or a write's count. `cached` is
+    /// the plan cache's value that holds `physop`, if it is a kept plan.
     fn finish_query<H>(
         &self,
         physop: &PhysOp,
@@ -642,11 +693,12 @@ impl<E: StorageEngine + 'static> Session<E> {
         engine: &Arc<H>,
         subqueries: &[InSubquerySet],
         correlated: &[CorrelatedEvaluator],
+        cached: Option<&CachedPhysical>,
     ) -> Result<QueryResult>
     where
         H: StorageEngine + 'static,
     {
-        let (schema, rows) = self.execute_query(physop, engine, subqueries, correlated)?;
+        let (schema, rows) = self.execute_query(physop, engine, subqueries, correlated, cached)?;
         if is_select_shape {
             Ok(QueryResult::Rows { schema, rows })
         } else {
@@ -666,12 +718,15 @@ impl<E: StorageEngine + 'static> Session<E> {
     /// NOTE (DB-62): outside a transaction a read sees the latest committed
     /// state at each scan (`AUTO_COMMIT`), so two unshared uses could see
     /// different commits; shared uses read one run, so they agree.
+    /// A kept plan (`cached`, which holds `physop`) shares with the keys
+    /// kept with it, instead of walking the plan again (DB-96).
     fn execute_query<H>(
         &self,
         physop: &PhysOp,
         engine: &Arc<H>,
         subqueries: &[InSubquerySet],
         correlated: &[CorrelatedEvaluator],
+        cached: Option<&CachedPhysical>,
     ) -> Result<(Schema, Vec<Tuple>)>
     where
         H: StorageEngine + 'static,
@@ -680,6 +735,7 @@ impl<E: StorageEngine + 'static> Session<E> {
             physop,
             PhysOp::Insert { .. } | PhysOp::Update { .. } | PhysOp::Delete { .. }
         );
+        assert!(cached.is_none_or(|cached| std::ptr::eq(&cached.physop, physop)));
         let model = self.execution_model;
         if self.share_derived && !writes {
             model.execute_read(
@@ -689,6 +745,7 @@ impl<E: StorageEngine + 'static> Session<E> {
                 subqueries,
                 correlated,
                 self.keep_base_scans,
+                cached.map(CachedPhysical::share_keys),
             )
         } else {
             model.execute(physop, engine, &self.catalog, subqueries, correlated)
@@ -725,6 +782,7 @@ impl<E: StorageEngine + 'static> Session<E> {
         logical: LogicalPlan,
         engine: &Arc<H>,
         returns_no_row: bool,
+        baked: &mut BakedScalars,
     ) -> Result<(LogicalPlan, Vec<InSubquerySet>, Vec<CorrelatedEvaluator>)>
     where
         H: StorageEngine + 'static,
@@ -733,7 +791,7 @@ impl<E: StorageEngine + 'static> Session<E> {
         // SELECT (the FROM items to its left) may.
         if let LogicalPlan::TableFunction { input, call } = logical {
             let (input, in_sets, correlated) =
-                self.resolve_subqueries(*input, engine, returns_no_row)?;
+                self.resolve_subqueries(*input, engine, returns_no_row, baked)?;
             let logical = LogicalPlan::TableFunction {
                 input: Box::new(input),
                 call,
@@ -743,7 +801,7 @@ impl<E: StorageEngine + 'static> Session<E> {
         // A window (DB-53) has no subqueries of its own; its input may.
         if let LogicalPlan::RowNumber { input, partition } = logical {
             let (input, in_sets, correlated) =
-                self.resolve_subqueries(*input, engine, returns_no_row)?;
+                self.resolve_subqueries(*input, engine, returns_no_row, baked)?;
             let logical = LogicalPlan::RowNumber {
                 input: Box::new(input),
                 partition,
@@ -757,7 +815,7 @@ impl<E: StorageEngine + 'static> Session<E> {
             let mut resolved = Vec::with_capacity(branches.len());
             for branch in branches {
                 let (mut branch, b_in, b_corr) =
-                    self.resolve_subqueries(branch, engine, returns_no_row)?;
+                    self.resolve_subqueries(branch, engine, returns_no_row, baked)?;
                 renumber_subquery_slots(&mut branch, &mut in_sets, &mut correlated, b_in, b_corr);
                 resolved.push(branch);
             }
@@ -775,9 +833,9 @@ impl<E: StorageEngine + 'static> Session<E> {
         // and a correlated one runs per step row, as it does per outer row.
         if let LogicalPlan::RecursiveUnion { start, step } = logical {
             let (start, mut in_sets, mut correlated) =
-                self.resolve_subqueries(*start, engine, returns_no_row)?;
+                self.resolve_subqueries(*start, engine, returns_no_row, baked)?;
             let (mut step, step_in, step_corr) =
-                self.resolve_subqueries(*step, engine, returns_no_row)?;
+                self.resolve_subqueries(*step, engine, returns_no_row, baked)?;
             renumber_subquery_slots(&mut step, &mut in_sets, &mut correlated, step_in, step_corr);
             let logical = LogicalPlan::RecursiveUnion {
                 start: Box::new(start),
@@ -789,7 +847,7 @@ impl<E: StorageEngine + 'static> Session<E> {
             returns_no_row || matches!(logical, LogicalPlan::Select { limit: Some(0), .. });
         // 1. THIS Select's OWN scalars (baked to literals) + OWN IN/EXISTS sets.
         let (mut logical, mut in_sets) =
-            self.resolve_select_subqueries(logical, engine, returns_no_row)?;
+            self.resolve_select_subqueries(logical, engine, returns_no_row, baked)?;
         // 2. THIS Select's OWN correlated templates → per-outer-row evaluators.
         let mut correlated = self.build_correlated_evaluators(&logical, engine);
 
@@ -804,7 +862,7 @@ impl<E: StorageEngine + 'static> Session<E> {
             let mut resolved_derived = Vec::with_capacity(derived.len());
             for d in derived {
                 let (mut dp, d_in, d_corr) =
-                    self.resolve_subqueries(*d.plan, engine, returns_no_row)?;
+                    self.resolve_subqueries(*d.plan, engine, returns_no_row, baked)?;
                 renumber_subquery_slots(&mut dp, &mut in_sets, &mut correlated, d_in, d_corr);
                 resolved_derived.push(DerivedTable {
                     alias: d.alias,
@@ -825,8 +883,9 @@ impl<E: StorageEngine + 'static> Session<E> {
     /// snapshot the outer query reads): run each scalar subquery and substitute
     /// its single value as a literal, and materialize each IN/EXISTS subquery
     /// into an `InSubquerySet`. Returns the substituted plan (planners then see
-    /// literals) and the slot-indexed IN/EXISTS sets. Recurses: an inner query
-    /// resolves its OWN subqueries through `run_subquery` before it runs.
+    /// literals) and the slot-indexed IN/EXISTS sets, and adds the scalar
+    /// values to `baked`. Recurses: an inner query resolves its OWN
+    /// subqueries through `run_subquery` before it runs.
     /// A non-SELECT plan, or a SELECT with no subqueries, is returned unchanged
     /// with empty sets.
     fn resolve_select_subqueries<H>(
@@ -834,6 +893,7 @@ impl<E: StorageEngine + 'static> Session<E> {
         logical: LogicalPlan,
         engine: &Arc<H>,
         returns_no_row: bool,
+        baked: &mut BakedScalars,
     ) -> Result<(LogicalPlan, Vec<InSubquerySet>)>
     where
         H: StorageEngine + 'static,
@@ -846,18 +906,14 @@ impl<E: StorageEngine + 'static> Session<E> {
             _ => return Ok((logical, Vec::new())),
         };
 
-        // A scalar value goes into the plan as a literal, so the plan holds
-        // data (or the NULL stand-in below): the plan cache must not keep it.
-        if !scalar_plans.is_empty() {
-            self.scalars_baked.fetch_add(1, Ordering::Relaxed);
-        }
-
         // A SELECT under LIMIT 0 (its own, or an enclosing one) returns no row,
         // so its subqueries are not run (DB-01b D4, as Postgres: a division by
         // zero inside one must not fail the statement). Each scalar slot stands
         // in as NULL and each IN/EXISTS set as empty only so the plan builds;
         // the LIMIT pulls no row on either execution model.
         if returns_no_row {
+            // DB-96: a stand-in is no resolved value, so the plan is not kept.
+            baked.stand_in |= !scalar_plans.is_empty();
             let nulls = vec![Value::Null; scalar_plans.len()];
             let empty_sets = vec![InSubquerySet::default(); in_plans.len()];
             return Ok((logical.substitute_subquery_results(&nulls)?, empty_sets));
@@ -873,6 +929,9 @@ impl<E: StorageEngine + 'static> Session<E> {
             let rows = self.run_subquery(plan, engine)?;
             scalar_values.push(scalar_value_of(rows)?);
         }
+        // DB-96: each value goes into the plan as a literal, so a kept plan
+        // is valid only for these values.
+        baked.values.extend(scalar_values.iter().cloned());
         let logical = logical.substitute_subquery_results(&scalar_values)?;
 
         // IN/EXISTS subqueries: materialize each into a set, slot-indexed to
@@ -1007,11 +1066,15 @@ impl<E: StorageEngine + 'static> Session<E> {
     where
         H: StorageEngine + 'static,
     {
-        let (resolved, in_sets, correlated) = self.resolve_subqueries(logical, engine, false)?;
+        // The inner query's values go into its own plan, made here at every
+        // execution, so they are not the enclosing plan's `BakedScalars`.
+        let (resolved, in_sets, correlated) =
+            self.resolve_subqueries(logical, engine, false, &mut BakedScalars::default())?;
         let physical = self.planner.plan(resolved, &self.catalog)?;
         match physical {
             PhysicalPlan::Query(physop) => {
-                let (_schema, rows) = self.execute_query(&physop, engine, &in_sets, &correlated)?;
+                let (_schema, rows) =
+                    self.execute_query(&physop, engine, &in_sets, &correlated, None)?;
                 Ok(rows)
             }
             other => Err(Error::SqlParse(format!(
@@ -1372,6 +1435,31 @@ fn literal_rows(rows: Vec<Tuple>) -> Vec<Vec<Expression>> {
     rows.into_iter()
         .map(|row| row.into_iter().map(Expression::Literal).collect())
         .collect()
+}
+
+/// Keep `physical` as the plan of `entry` (DB-70), with the scalar values
+/// spliced into it (DB-96), unless a stand-in was one of them. The caller
+/// has checked that the statement's shape keeps its plan.
+fn keep_plan(
+    entry: &PlanEntry,
+    physical: &PhysicalPlan,
+    baked: BakedScalars,
+    in_sets: &[InSubquerySet],
+    correlated: &[CorrelatedEvaluator],
+) {
+    let PhysicalPlan::Query(physop) = physical else {
+        unreachable!("a SELECT, UPDATE or DELETE plans to a query");
+    };
+    if baked.stand_in {
+        return;
+    }
+    let resolves_subqueries =
+        !baked.values.is_empty() || !in_sets.is_empty() || !correlated.is_empty();
+    entry.set_physical(CachedPhysical::new(
+        physop.clone(),
+        resolves_subqueries,
+        baked.values,
+    ));
 }
 
 fn is_write(plan: &LogicalPlan) -> bool {

@@ -321,22 +321,69 @@ pub(crate) struct SharingSource<'a> {
     memo: KeyMemo,
 }
 
+/// What `DerivedStore::analyze` leaves in a fresh store for one plan value
+/// (DB-96): the interned ids, the use counts and the key memo. The walk
+/// reads the plan and nothing else (no table, no row, no session state), so
+/// these are a function of the plan, and the plan cache keeps them with a
+/// kept plan. Each execution starts its store from a copy, so it starts
+/// exactly as a fresh analysis would leave it. The memo is by node address:
+/// the keys are for the one plan value they were computed from.
+#[derive(Clone)]
+pub struct ShareKeys {
+    plan_address: usize,
+    interned: HashMap<Vec<u8>, u32>,
+    uses: HashMap<Vec<u8>, usize>,
+    memo: HashMap<usize, Option<Vec<u8>>>,
+}
+
+impl ShareKeys {
+    pub fn of(plan: &PhysOp) -> ShareKeys {
+        let store = DerivedStore {
+            state: Mutex::new(StoreState::default()),
+        };
+        let memo = KeyMemo::default();
+        store.analyze(plan, &memo, true);
+        let state = store.state.into_inner();
+        assert!(state.tables.is_empty() && state.rows.is_empty() && state.built.is_empty());
+        ShareKeys {
+            plan_address: plan as *const PhysOp as usize,
+            interned: state.interned,
+            uses: state.uses,
+            memo: memo.0.into_inner(),
+        }
+    }
+}
+
 impl<'a> SharingSource<'a> {
     /// A source for the execution of `plan`: its derived tables' keys and
-    /// use counts are computed here, once (DB-69).
-    pub(crate) fn new(parent: &'a dyn TableSource, plan: &PhysOp, keep_base_scans: bool) -> Self {
-        let source = Self {
+    /// use counts are computed here, once (DB-69), or copied from `keys`,
+    /// computed before from this same plan value (DB-96).
+    pub(crate) fn new(
+        parent: &'a dyn TableSource,
+        plan: &PhysOp,
+        keep_base_scans: bool,
+        keys: Option<&ShareKeys>,
+    ) -> Self {
+        let keys = match keys {
+            Some(keys) => keys.clone(),
+            None => ShareKeys::of(plan),
+        };
+        assert_eq!(
+            keys.plan_address, plan as *const PhysOp as usize,
+            "share keys of another plan value"
+        );
+        Self {
             parent,
             store: Arc::new(DerivedStore {
                 state: Mutex::new(StoreState {
                     keep_base_scans,
+                    interned: keys.interned,
+                    uses: keys.uses,
                     ..StoreState::default()
                 }),
             }),
-            memo: KeyMemo::default(),
-        };
-        source.store.analyze(plan, &source.memo, true);
-        source
+            memo: KeyMemo(Mutex::new(keys.memo)),
+        }
     }
 }
 

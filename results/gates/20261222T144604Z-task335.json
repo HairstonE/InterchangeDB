@@ -1,0 +1,206 @@
+{
+  "task": 335,
+  "message": "DB-96: keep plans with scalar subquery values, reuse when identical",
+  "parent": "5ee7c1896897b5c6e8f8658ac0fdc6eb4330eda9",
+  "tier": "code",
+  "changed_paths": [
+    "crates/idb-sql/src/execution/build.rs",
+    "crates/idb-sql/src/execution/model.rs",
+    "crates/idb-sql/src/sql/plan_cache.rs",
+    "src/session.rs",
+    "tests/it/main.rs",
+    "tests/it/plan_cache_scalars_test.rs",
+    "tests/proptest-regressions/plan_cache_scalars_test.txt"
+  ],
+  "gates": [
+    {
+      "name": "review",
+      "status": "pass",
+      "seconds": 87.9,
+      "command": "claude -p (blind review)"
+    },
+    {
+      "name": "pyunit",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "fmt",
+      "status": "pass",
+      "seconds": 1.5,
+      "command": "cargo fmt --all --check"
+    },
+    {
+      "name": "clippy",
+      "status": "pass",
+      "seconds": 18.0,
+      "command": "cargo clippy --workspace --all-targets -j 2 -- -D warnings && cargo clippy --features shuttle --all-targets -j 2 -- -D warnings"
+    },
+    {
+      "name": "test-debug",
+      "status": "pass",
+      "seconds": 490.5,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "test-release",
+      "status": "pass",
+      "seconds": 727.0,
+      "command": "cargo test -p idb-pgserver -p idb-sql -p interchangedb -p testkit --release --no-fail-fast -j 2  # skipped, the change cannot reach them: idb-core, idb-storage, idb-txn, idb-wal",
+      "packages": {
+        "ran": [
+          "idb-pgserver",
+          "idb-sql",
+          "interchangedb",
+          "testkit"
+        ],
+        "skipped": [
+          "idb-core",
+          "idb-storage",
+          "idb-txn",
+          "idb-wal"
+        ]
+      }
+    },
+    {
+      "name": "shuttle",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "teeth",
+      "status": "pass",
+      "seconds": 143.1,
+      "command": "teeth/run.sh Q-43; teeth/run.sh Q-42; teeth/run.sh Q-63; teeth/run.sh T-4; teeth/run.sh Q-56"
+    },
+    {
+      "name": "answers",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "mutants",
+      "status": "not_built",
+      "seconds": 0.0,
+      "command": ""
+    },
+    {
+      "name": "perf",
+      "status": "skipped",
+      "seconds": 0.0,
+      "command": "paused"
+    }
+  ],
+  "seconds_total": 1468.5,
+  "started_at": "2026-12-22T14:46:04Z",
+  "finished_at": "2026-12-22T15:10:32Z",
+  "diff_stat": {
+    "files": 7,
+    "insertions": 724,
+    "deletions": 77
+  },
+  "cost": {
+    "window": {
+      "from": "2026-12-22T14:14:52+00:00",
+      "to": "2026-12-22T15:10:32+00:00",
+      "task": null
+    },
+    "claude_code": {
+      "by_model": {
+        "claude-fable-5-2": {
+          "input": 38,
+          "output": 8969,
+          "cache_write_5m": 0,
+          "cache_write_1h": 21650,
+          "cache_read": 1731113,
+          "responses": 15,
+          "usd": 1.0516866
+        },
+        "claude-opus-5-5": {
+          "input": 26,
+          "output": 6885,
+          "cache_write_5m": 7895,
+          "cache_write_1h": 0,
+          "cache_read": 2591515,
+          "responses": 12,
+          "usd": 0.695582
+        }
+      },
+      "usd": 1.7472686
+    },
+    "droid": {
+      "runs": 2,
+      "by_model": {
+        "claude-opus-5-5": {
+          "input": 40,
+          "output": 10301,
+          "cache_write_5m": 91140,
+          "cache_write_1h": 0,
+          "cache_read": 739450,
+          "runs": 2,
+          "factory_credits": 0,
+          "usd": 0.80977
+        }
+      },
+      "usd": 0.80977,
+      "factory_credits": 0
+    },
+    "unpriced": [],
+    "usd_api_equivalent": 2.5570386,
+    "prices_retrieved": "2026-12-06",
+    "skipped_lines": 0
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "verdict": "pass",
+    "findings": [
+      {
+        "severity": "minor",
+        "file": "src/session.rs",
+        "line": 485,
+        "summary": "The Done-when line asks for the planner share of the frame profile to be under 1 percent, for the quiet frame to be measured for both models, and for the tick rate to be measured; the as-built report gives only timings under load 2 to 2.5 (stated as not quiet) and no profile share or tick rate, so this part of the end state is not shown.",
+        "failure_scenario": "A reader checks the task's Done-when items against the report. They find no planner-share profile number, no quiet-frame measurement for batch or volcano, and no tick-rate measurement. The code path (no planning when the values are equal) looks right, but the measured criteria are unverified."
+      },
+      {
+        "severity": "note",
+        "file": "tests/it/plan_cache_scalars_test.rs",
+        "line": 380,
+        "summary": "The new property test drives only the default planner; the selinger and memo planner configurations (a different planner fingerprint, so different entries) are not covered for scalar plan reuse, as the report itself says.",
+        "failure_scenario": "A planner whose plan depends on something other than the bound plan with literals and the schema would reuse a kept plan with a stale choice, and this test would not catch it, because it never runs that planner. No such dependence was found in the reviewed code, so this is test coverage only."
+      }
+    ],
+    "droid_file": "results/droid/20261222T144604Z-task335-review.json",
+    "backend": "claude",
+    "second_review_owed": true,
+    "usd": 0.5806490000000001,
+    "input_tokens": 20,
+    "output_tokens": 5955
+  },
+  "perf": {
+    "verdict": "paused"
+  },
+  "batch": {
+    "tasks": [
+      335
+    ],
+    "tested_tree": "5c641a99b1101231151911d2630e94b29c950bbd",
+    "position": 1
+  }
+}
